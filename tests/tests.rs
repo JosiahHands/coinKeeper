@@ -1,7 +1,7 @@
 //! All tests. Each module covers one part of the app; `#[ignore]`d ones need the real game.
 
 mod settings {
-    use coinkeeper::types::{PlayMode, Settings};
+    use coinkeeper::types::{PlayMode, STOP_HOTKEYS, Settings};
 
     #[test]
     fn defaults_round_trip_through_toml() {
@@ -46,6 +46,41 @@ mod settings {
             (d.tick_ms, d.pixel_tolerance)
         );
         assert_eq!(s.stuck_restart_secs, d.stuck_restart_secs);
+    }
+
+    #[test]
+    fn reset_advanced_keeps_basic_tab_and_gui_fields() {
+        let mut s = Settings {
+            idle_after_secs: 600,
+            stop_hotkey: "Pause".into(),
+            setup_done: true,
+            game_path: Some("D:/Games/ShopTitan.exe".into()),
+            click_delay_ms: 1,
+            ..Settings::default()
+        };
+        s.reset_advanced();
+        assert_eq!(s.idle_after_secs, 600);
+        assert_eq!(s.stop_hotkey, "Pause");
+        assert!(s.setup_done);
+        assert!(s.game_path.is_some());
+        assert_eq!(s.click_delay_ms, Settings::default().click_delay_ms);
+    }
+
+    #[test]
+    fn old_settings_files_show_getting_started_and_get_a_stop_hotkey() {
+        let s: Settings = toml::from_str("use_market = false").unwrap();
+        assert!(!s.setup_done);
+        assert_eq!(s.stop_hotkey, STOP_HOTKEYS[0]);
+    }
+
+    #[test]
+    fn stop_hotkey_choices_are_valid_hotkeys() {
+        use global_hotkey::hotkey::HotKey;
+        assert_eq!(Settings::default().stop_hotkey, STOP_HOTKEYS[0]);
+        for (i, key) in STOP_HOTKEYS.iter().enumerate() {
+            assert!(key.parse::<HotKey>().is_ok(), "{key} doesn't parse");
+            assert!(!STOP_HOTKEYS[..i].contains(key), "{key} listed twice");
+        }
     }
 }
 
@@ -245,11 +280,28 @@ mod bot {
     //! - pass_popup_1280x673: an event pass offer (red X, and a gem "Unlock" never to click).
     //! - city_market_1280x673: the city view with Market in its bottom bar.
     //! - market_1280x673: the market's listings (red X).
+    //!
+    //! Captured at the game's own 1600x900:
+    //! - inventory_1600x900: the inventory (item cards laid out like the crafting menu's, red X;
+    //!   gold 29.86M, gems 347).
+    //! - refuse_warning_1600x900: "Warning! You will not earn any coins... Are you sure?" with
+    //!   No and Yes, over the out-of-stock dialog after Refuse (energy 118/290).
+    //!
+    //! Captured at 1600x900 and stored at the 960x540 the bot reads them at:
+    //! - gift_960x540: a customer bringing a free gift (Refuse, Accept, Wait).
+    //! - furniture_960x540: a piece of furniture selected by a stray tap (Back and Edit
+    //!   bottom right).
+    //! - story_960x540: a letterboxed story dialog between its blinking "more" markers.
+    //! - reward_960x540: "Champion Coins Received!" with Continue at the bottom.
+    //! - item_received_960x540: "ITEM RECEIVED!" (a gift's content) with OK at the bottom.
+    //! - crafts_ready_960x540: the shop with all four crafting slots "Ready" (green slots;
+    //!   the Craft badge shows "+", buying a slot with gems, which is never tapped).
 
     use coinkeeper::bot::vision::{
-        self, Bubble, BubbleKind, Button, Canvas, Dir, Image, Library, Reading, Rect, work_size,
+        self, Bubble, BubbleKind, Button, Canvas, Dir, Image, Library, Reading, Rect, parse_amount,
+        parse_energy, work_size,
     };
-    use coinkeeper::bot::{Action, Brain, DISCOUNT_BELOW_PCT, Rng, to_window};
+    use coinkeeper::bot::{Action, Brain, Intent, Rng, Thumb, to_window};
     use coinkeeper::game::screen::Frame;
     use coinkeeper::types::Settings;
     use std::collections::HashMap;
@@ -265,9 +317,17 @@ mod bot {
         ("craft_ready_1280x673", 2346, 1280, 673),
         ("craft_ready_pulse_1280x673", 3019, 1280, 673),
         ("craft_running_1280x673", 3692, 1280, 673),
+        ("crafts_ready_960x540", 14623, 960, 540),
         ("dialog_1280x673", 4365, 1280, 673),
+        ("furniture_960x540", 12463, 960, 540),
+        ("gift_960x540", 11923, 960, 540),
+        ("inventory_1600x900", 10123, 1600, 900),
+        ("item_received_960x540", 14083, 960, 540),
         ("market_1280x673", 5038, 1280, 673),
         ("pass_popup_1280x673", 5711, 1280, 673),
+        ("refuse_warning_1600x900", 11023, 1600, 900),
+        ("reward_960x540", 13543, 960, 540),
+        ("story_960x540", 13003, 960, 540),
         ("sell_1280x673", 6384, 1280, 673),
         ("sell_discounted_1280x673", 7057, 1280, 673),
         ("sell_out_of_stock_1280x673", 7730, 1280, 673),
@@ -539,9 +599,9 @@ mod bot {
         ] {
             assert!(lib.knows(b), "{b:?}");
         }
-        // Not captured yet: the game shows no "craft again" button, and market collecting
-        // needs a sold listing. Restarting crafts stays off until CraftAgain is known.
-        assert!(!lib.knows(Button::CraftAgain));
+        // Craftable cards in the crafting menu are found by the menu's layout.
+        assert!(lib.knows(Button::CraftAgain));
+        // Not captured yet: market collecting needs a sold listing.
         assert!(!lib.knows(Button::CollectMarket));
     }
 
@@ -576,6 +636,10 @@ mod bot {
         Button::Surcharge,
         Button::Discount,
         Button::Refuse,
+        Button::ConfirmRefuse,
+        Button::Accept,
+        Button::Back,
+        Button::Continue,
         Button::Close,
         Button::CollectCraft,
         Button::CraftAgain,
@@ -588,7 +652,7 @@ mod bot {
 
     fn clicked(a: Action) -> ((u32, u32), String) {
         match a {
-            Action::Click { at, why } => (at, why),
+            Action::Click { at, why, .. } => (at, why),
             other => panic!("expected a click, got {other:?}"),
         }
     }
@@ -673,6 +737,30 @@ mod bot {
     }
 
     #[test]
+    fn skips_bubbles_that_open_something_else() {
+        // A bubble that opens a popup instead of a customer's dialog (the shopkeeper's
+        // achievement medal opens Achievements) is passed over once the popup is closed.
+        let shop = read("shop_958x1000.png");
+        let popup = read("pass_popup_1280x673.png");
+        let t0 = Instant::now();
+        let mut b = real_brain(Settings::default());
+        let (first, _) = clicked(b.decide(&shop, t0));
+        let (_, why) = clicked(b.decide(&popup, t0 + Duration::from_secs(1)));
+        assert!(why.contains("Closing"), "{why}");
+        b.reacted(first);
+        let (next, _) = clicked(b.decide(&shop, t0 + Duration::from_secs(10)));
+        assert!(!near(next, first, 30), "tapped {first:?} again");
+        // A bubble that opened a real customer's dialog stays a customer.
+        let mut b = real_brain(Settings::default());
+        let (first, _) = clicked(b.decide(&shop, t0));
+        b.decide(&read("sell_1280x673.png"), t0 + Duration::from_secs(1));
+        b.decide(&popup, t0 + Duration::from_secs(2));
+        b.reacted(first);
+        let (next, _) = clicked(b.decide(&shop, t0 + Duration::from_secs(10)));
+        assert_eq!(next, first);
+    }
+
+    #[test]
     fn sells_in_a_real_sell_dialog() {
         // Energy 32%: neither surcharge (80%) nor discount (<25%), so a plain sale.
         let mut b = real_brain(Settings::default());
@@ -681,14 +769,14 @@ mod bot {
         assert!(why.contains("Selling"), "{why}");
         // Energy is low enough to discount when the threshold is above it.
         let r = Reading {
-            energy_pct: Some(DISCOUNT_BELOW_PCT - 1),
+            energy_pct: Some(Settings::default().discount_below_energy_pct - 1),
             ..read("sell_1280x673.png")
         };
         let (at, _) = clicked(real_brain(Settings::default()).decide(&r, Instant::now()));
         assert!(near(at, (610, 209), 6), "discount at {at:?}");
         // Once discounted (Discount greyed out), it finishes the sale instead of re-clicking it.
         let r = Reading {
-            energy_pct: Some(DISCOUNT_BELOW_PCT - 1),
+            energy_pct: Some(Settings::default().discount_below_energy_pct - 1),
             ..read("sell_discounted_1280x673.png")
         };
         let (at, _) = clicked(real_brain(Settings::default()).decide(&r, Instant::now()));
@@ -713,6 +801,12 @@ mod bot {
         let r = read("craft_ready_1280x673.png");
         let (at, why) = clicked(real_brain(Settings::default()).decide(&r, Instant::now()));
         assert!(near(at, (846, 477), 6), "{at:?}");
+        assert!(why.contains("craft"), "{why}");
+        // At the game's own 1600x900, over the green slots of a newer game version.
+        let r = read("crafts_ready_960x540.png");
+        assert!(!r.craft_slot_free, "the + badge is not a free slot");
+        let (at, why) = clicked(real_brain(Settings::default()).decide(&r, Instant::now()));
+        assert!(near(at, (840, 511), 6), "{at:?}");
         assert!(why.contains("craft"), "{why}");
     }
 
@@ -803,7 +897,7 @@ mod bot {
     #[test]
     fn discounts_when_energy_is_low() {
         let mut b = brain_with(settings(80), ALL);
-        let low = DISCOUNT_BELOW_PCT - 1;
+        let low = Settings::default().discount_below_energy_pct - 1;
         let (at, why) = clicked(b.decide(&sell_dialog(Some(low)), Instant::now()));
         assert_eq!(at, (360, 450));
         assert!(why.contains("Discount"));
@@ -826,6 +920,7 @@ mod bot {
         let done = Reading {
             size: (960, 540),
             shop: true,
+            craft_slot_free: true,
             buttons: vec![
                 (Button::City, (29, 507)),
                 (Button::Craft, (902, 508)),
@@ -871,6 +966,7 @@ mod bot {
         let shop = Reading {
             size: (960, 540),
             shop: true,
+            craft_slot_free: true,
             buttons: vec![(Button::City, (29, 507)), (Button::Craft, (902, 508))],
             ..Reading::default()
         };
@@ -947,6 +1043,522 @@ mod bot {
             assert!(x < 1600 && y < 900);
         }
     }
+
+    // ---- HUD amounts, reaction detection, recovery -----------------------------------------
+
+    #[test]
+    fn hud_amounts_parse_like_the_game_prints_them() {
+        assert_eq!(parse_amount("347"), Some(347));
+        assert_eq!(parse_amount("5,697"), Some(5697));
+        assert_eq!(parse_amount("29.86M"), Some(29_860_000));
+        // At some window sizes the decimal point reads as a comma.
+        assert_eq!(parse_amount("29,86M"), Some(29_860_000));
+        assert_eq!(parse_amount("1.2K"), Some(1200));
+        assert_eq!(parse_amount("3B"), Some(3_000_000_000));
+        assert_eq!(parse_amount("2?5"), None);
+        assert_eq!(parse_amount(""), None);
+    }
+
+    #[test]
+    fn reads_gold_and_gems() {
+        for name in [
+            "sell_1280x673.png",
+            "craft_ready_1280x673.png",
+            "market_1280x673.png",
+        ] {
+            let r = read(name);
+            assert_eq!((r.gold, r.gems), (Some(29_860_000), Some(347)), "{name}");
+        }
+    }
+
+    fn solid(w: u32, h: u32, rgb: [u8; 3]) -> Frame {
+        Frame {
+            width: w,
+            height: h,
+            rgba: (0..w * h)
+                .flat_map(|_| [rgb[0], rgb[1], rgb[2], 255])
+                .collect(),
+        }
+    }
+
+    fn paint(f: &mut Frame, x0: u32, y0: u32, w: u32, h: u32, rgb: [u8; 3]) {
+        for y in y0..y0 + h {
+            for x in x0..x0 + w {
+                let i = ((y * f.width + x) * 4) as usize;
+                f.rgba[i..i + 3].copy_from_slice(&rgb);
+            }
+        }
+    }
+
+    #[test]
+    fn notices_when_the_game_reacts_to_a_click() {
+        let before = solid(1600, 900, [90, 60, 40]);
+        let t0 = Thumb::new(&before);
+        assert_eq!(Thumb::new(&before), t0, "same picture, same thumbnail");
+        // Nothing changed: no reaction.
+        assert!(!t0.reacted(&t0, (0.5, 0.5)));
+        // A customer walking by far from the click is not a reaction.
+        let mut walk = solid(1600, 900, [90, 60, 40]);
+        paint(&mut walk, 100, 100, 60, 120, [200, 200, 200]);
+        assert!(!Thumb::new(&walk).reacted(&t0, (0.6, 0.5)));
+        // A button greying out under the click is.
+        let mut grey = solid(1600, 900, [90, 60, 40]);
+        paint(&mut grey, 900, 420, 170, 50, [200, 200, 200]);
+        assert!(Thumb::new(&grey).reacted(&t0, (985.0 / 1600.0, 445.0 / 900.0)));
+        // So is a dialog closing (most of the picture changes).
+        let gone = solid(1600, 900, [20, 120, 30]);
+        assert!(Thumb::new(&gone).reacted(&t0, (0.1, 0.1)));
+    }
+
+    #[test]
+    fn a_reaction_allows_clicking_the_same_spot_again() {
+        // The next line of a dialog is tapped as soon as the game showed the previous one.
+        let r = read("dialog_1280x673.png");
+        let mut brain = brain_with(Settings::default(), BASIC);
+        let now = Instant::now();
+        let (at, _) = clicked(brain.decide(&r, now));
+        brain.clicked(at, now);
+        let soon = now + Duration::from_millis(300);
+        assert!(matches!(brain.decide(&r, soon), Action::Wait(_)));
+        brain.reacted(at);
+        assert!(matches!(brain.decide(&r, soon), Action::Click { .. }));
+    }
+
+    #[test]
+    fn reads_the_refusal_warning() {
+        let r = read("refuse_warning_1600x900.png");
+        let yes = r.button(Button::ConfirmRefuse).expect("Yes on the warning");
+        assert!(near(yes, (544, 338), 6), "{yes:?}");
+        // The sell dialog's buttons behind the warning don't count.
+        assert!(!r.selling(), "{:?}", r.buttons);
+        assert_eq!(r.energy_pct, Some(40));
+        // A green Yes anywhere else (e.g. spending gems) is never reported.
+        for &(name, ..) in SCREENS {
+            if name != "refuse_warning_1600x900" {
+                let r = read(name);
+                assert!(r.button(Button::ConfirmRefuse).is_none(), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn confirms_only_its_own_refusal() {
+        let warning = read("refuse_warning_1600x900.png");
+        let oos = read("sell_out_of_stock_1280x673.png");
+        let t0 = Instant::now();
+        let click = |a: Action| match a {
+            Action::Click { at, intent, .. } => (at, intent),
+            other => panic!("expected a click, got {other:?}"),
+        };
+        // A warning the bot didn't cause gets No (left of Yes), which never costs anything.
+        let mut b = real_brain(Settings::default());
+        let (at, intent) = click(b.decide(&warning, t0));
+        assert!(near(at, (416, 338), 8), "{at:?}");
+        assert_eq!(intent, Intent::Close);
+        // After its own Refuse: Yes, and that is when the refusal counts.
+        let mut b = real_brain(Settings::default());
+        b.decide(&oos, t0);
+        let t1 = t0 + Duration::from_secs(3);
+        assert_eq!(click(b.decide(&oos, t1)).1, Intent::Refuse);
+        let (at, intent) = click(b.decide(&warning, t1 + Duration::from_secs(1)));
+        assert!(near(at, (544, 338), 6), "{at:?}");
+        assert_eq!(intent, Intent::ConfirmRefuse);
+        // Long after it, the same warning is no longer taken as ours.
+        let late = t1 + Duration::from_secs(30);
+        assert_eq!(click(b.decide(&warning, late)).1, Intent::Close);
+    }
+
+    /// What the shipped templates make of `name`: where it clicks and what for.
+    fn real_click(name: &str) -> ((u32, u32), Intent) {
+        match real_brain(Settings::default()).decide(&read(name), Instant::now()) {
+            Action::Click { at, intent, .. } => (at, intent),
+            other => panic!("{name}: expected a click, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn accepts_free_gifts() {
+        let r = read("gift_960x540.png");
+        assert!(r.selling());
+        let (at, intent) = real_click("gift_960x540.png");
+        assert!(near(at, (611, 347), 6), "{at:?}");
+        assert_eq!(intent, Intent::Gift);
+        for &(name, ..) in SCREENS {
+            if name != "gift_960x540" {
+                assert!(read(name).button(Button::Accept).is_none(), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn backs_out_of_selected_furniture() {
+        let (at, intent) = real_click("furniture_960x540.png");
+        assert!(near(at, (864, 507), 6), "{at:?}");
+        assert_eq!(intent, Intent::Close);
+        for &(name, ..) in SCREENS {
+            if name != "furniture_960x540" {
+                assert!(read(name).button(Button::Back).is_none(), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn collects_rewards() {
+        let (at, intent) = real_click("reward_960x540.png");
+        assert!(near(at, (480, 506), 6), "{at:?}");
+        assert_eq!(intent, Intent::Close);
+        let (at, intent) = real_click("item_received_960x540.png");
+        assert!(near(at, (480, 510), 6), "{at:?}");
+        assert_eq!(intent, Intent::Close);
+        for &(name, ..) in SCREENS {
+            if !["reward_960x540", "item_received_960x540"].contains(&name) {
+                assert!(read(name).button(Button::Continue).is_none(), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn reads_on_through_story_dialogs_without_their_marker() {
+        let r = read("story_960x540.png");
+        let at = r.more.expect("story dialog");
+        // Inside the text box along the bottom.
+        assert!(at.1 > 540 * 85 / 100 && at.1 < 540 * 97 / 100, "{at:?}");
+        assert_eq!(real_click("story_960x540.png").1, Intent::Read);
+        // Nothing else letterboxed with a cream box at the bottom passes for one.
+        for name in [
+            "shop_958x1000",
+            "sell_1280x673",
+            "tutorial_1280x720",
+            "gift_960x540",
+        ] {
+            assert!(read(name).more.is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn energy_ignores_marks_around_the_counter() {
+        assert_eq!(parse_energy("118/290"), Some(40));
+        // The counter frame's edge, read past the number at 1600x900.
+        assert_eq!(parse_energy("118/290/,"), Some(40));
+        assert_eq!(parse_energy(",93/290."), Some(32));
+        assert_eq!(parse_energy("290/290"), Some(100));
+        assert_eq!(parse_energy("1?8/290"), None);
+        assert_eq!(parse_energy("118"), None);
+    }
+
+    #[test]
+    fn clicks_say_what_they_are_for() {
+        let intent = |a: Action| match a {
+            Action::Click { intent, .. } => intent,
+            other => panic!("expected a click, got {other:?}"),
+        };
+        let t0 = Instant::now();
+        let mut b = brain_with(settings(80), ALL);
+        assert_eq!(
+            intent(b.decide(&sell_dialog(Some(90)), t0)),
+            Intent::Surcharge
+        );
+        assert_eq!(intent(b.decide(&sell_dialog(Some(50)), t0)), Intent::Sell);
+        assert_eq!(
+            intent(b.decide(&sell_dialog(Some(5)), t0)),
+            Intent::Discount
+        );
+        let mut b = real_brain(Settings::default());
+        let oos = read("sell_out_of_stock_1280x673.png");
+        b.decide(&oos, t0);
+        assert_eq!(
+            intent(b.decide(&oos, t0 + Duration::from_secs(3))),
+            Intent::Refuse
+        );
+        let mut b = real_brain(Settings::default());
+        let ready = read("craft_ready_1280x673.png");
+        assert_eq!(intent(b.decide(&ready, t0)), Intent::CollectCraft);
+        let mut b = real_brain(Settings::default());
+        assert_eq!(
+            intent(b.decide(&read("shop_958x1000.png"), t0)),
+            Intent::Customer
+        );
+        let mut b = real_brain(Settings::default());
+        assert_eq!(
+            intent(b.decide(&read("market_1280x673.png"), t0)),
+            Intent::Close
+        );
+    }
+
+    #[test]
+    fn discount_threshold_is_a_setting() {
+        let s = Settings {
+            discount_below_energy_pct: 0,
+            ..settings(80)
+        };
+        let (at, _) = clicked(brain_with(s, ALL).decide(&sell_dialog(Some(5)), Instant::now()));
+        assert_eq!(at, (480, 450), "0 = never discount");
+        let s = Settings {
+            discount_below_energy_pct: 60,
+            ..settings(80)
+        };
+        let (at, _) = clicked(brain_with(s, ALL).decide(&sell_dialog(Some(50)), Instant::now()));
+        assert_eq!(at, (360, 450));
+    }
+
+    #[test]
+    fn recovers_from_screens_it_does_not_know() {
+        let unknown = Reading {
+            size: (960, 540),
+            ..Reading::default()
+        };
+        let mut b = real_brain(Settings::default());
+        let t0 = Instant::now();
+        assert!(matches!(b.decide(&unknown, t0), Action::Wait(_)));
+        // After a while it taps a harmless spot (top middle, away from the HUD's buttons)...
+        let (at, why) = clicked(b.decide(&unknown, t0 + Duration::from_secs(9)));
+        assert!(at.1 < 30 && at.0.abs_diff(480) < 50, "{at:?} ({why})");
+        assert!(!b.wants_restart(t0 + Duration::from_secs(60)));
+        // ...and if nothing is ever recognized, asks for the game to be restarted.
+        assert!(b.wants_restart(t0 + Duration::from_secs(5 * 60)));
+        // A known screen resets that.
+        b.decide(
+            &read("city_market_1280x673.png"),
+            t0 + Duration::from_secs(301),
+        );
+        assert!(!b.wants_restart(t0 + Duration::from_secs(302)));
+    }
+
+    #[test]
+    fn ui_holding_still_is_safe_to_click() {
+        let a = read("sell_1280x673.png");
+        assert!(a.same_ui(&a.clone()));
+        let mut moved = a.clone();
+        moved.buttons[0].1.1 += 6;
+        assert!(!a.same_ui(&moved), "a dialog still sliding in");
+        let mut fewer = a.clone();
+        fewer.buttons.pop();
+        assert!(!a.same_ui(&fewer));
+        // Customers walking about (bubbles moving) don't count.
+        let mut walking = read("shop_958x1000.png");
+        let still = walking.clone();
+        walking.bubbles.iter_mut().for_each(|b| b.center.0 += 9);
+        assert!(still.same_ui(&walking));
+    }
+
+    #[test]
+    fn labels_what_it_sees_for_the_live_view() {
+        let r = read("sell_1280x673.png");
+        for label in ["Sell", "Refuse", "Discount", "Surcharge"] {
+            assert!(
+                r.seen.iter().any(|(l, _)| l == label),
+                "{label}: {:?}",
+                r.seen
+            );
+        }
+        let r = read("shop_958x1000.png");
+        assert!(r.seen.iter().filter(|(l, _)| l == "Customer").count() >= 5);
+    }
+
+    #[test]
+    fn crafting_menu_cards() {
+        let c = Canvas::new(fixture("craft_menu_1280x673.png"));
+        let r = Library::get().read(&c);
+        assert!(r.craft_menu && !r.shop);
+        let cards = vision::craft_cards(&c, &r);
+        // Gladius, Sweet Grass, Studded Armor, (two locked elements left out), Doublet,
+        // Stealth Knife, Balisong (red "3/4": not enough), Black Robe.
+        let xs: Vec<(u32, bool)> = cards.iter().map(|k| (k.at.0, k.craftable)).collect();
+        assert_eq!(xs.len(), 7, "{xs:?}");
+        assert_eq!(
+            xs.iter().map(|k| k.1).collect::<Vec<_>>(),
+            [true, true, true, true, true, false, true],
+            "{xs:?}"
+        );
+        assert!(
+            xs[5].0.abs_diff(774) <= 4,
+            "Balisong is the 6th card shown: {xs:?}"
+        );
+        // The first craftable card is what gets tapped.
+        assert!(near(r.button(Button::CraftAgain).unwrap(), (52, 364), 6));
+        // No cards anywhere else.
+        for name in [
+            "market_1280x673.png",
+            "pass_popup_1280x673.png",
+            "sell_1280x673.png",
+        ] {
+            let c = Canvas::new(fixture(name));
+            let r = Library::get().read(&c);
+            assert!(
+                vision::craft_cards(&c, &r).is_empty() && !r.craft_menu,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn inventory_at_the_games_own_size() {
+        let r = read("inventory_1600x900.png");
+        assert_eq!(r.size, (960, 540));
+        // Its cards look like the crafting menu's, but it isn't: nothing to craft here.
+        assert!(!r.craft_menu && r.button(Button::CraftAgain).is_none());
+        assert!(!r.shop && !r.selling());
+        assert!(near(r.button(Button::Close).unwrap(), (934, 61), 6));
+        assert_eq!(
+            (r.gold, r.gems, r.shop_level),
+            (Some(29_860_000), Some(347), Some(30))
+        );
+        let (at, _) = clicked(real_brain(Settings::default()).decide(&r, Instant::now()));
+        assert!(near(at, (934, 61), 6), "closes it: {at:?}");
+    }
+
+    #[test]
+    fn sees_free_crafting_slots() {
+        // The yellow count badge on Craft ("3" with one slot busy, "4" with none).
+        for name in [
+            "craft_ready_1280x673.png",
+            "craft_running_1280x673.png",
+            "shop_958x1000.png",
+            "tutorial_1280x720.png",
+        ] {
+            assert!(read(name).craft_slot_free, "{name}");
+        }
+        for name in ["craft_menu_1280x673.png", "city_market_1280x673.png"] {
+            assert!(!read(name).craft_slot_free, "{name}");
+        }
+    }
+
+    #[test]
+    fn crafts_only_with_a_free_slot() {
+        let t0 = Instant::now();
+        let shop = |free| Reading {
+            size: (960, 540),
+            shop: true,
+            craft_slot_free: free,
+            buttons: vec![(Button::City, (29, 507)), (Button::Craft, (902, 508))],
+            ..Reading::default()
+        };
+        let mut b = real_brain(Settings {
+            use_market: false,
+            ..Settings::default()
+        });
+        assert!(matches!(b.decide(&shop(false), t0), Action::Wait(_)));
+        let (at, why) = clicked(b.decide(&shop(true), t0));
+        assert_eq!(at, (902, 508), "{why}");
+        // The real menu: the first card that can be made, then the menu is closed.
+        let menu = read("craft_menu_1280x673.png");
+        let (at, why) = clicked(b.decide(&menu, t0 + Duration::from_secs(1)));
+        assert!(near(at, (52, 364), 6), "{at:?} ({why})");
+        let (at, _) = clicked(b.decide(&menu, t0 + Duration::from_secs(2)));
+        assert!(near(at, (941, 61), 6), "closes the menu: {at:?}");
+    }
+
+    #[test]
+    fn retries_an_errand_step_whose_click_was_not_sent() {
+        let t0 = Instant::now();
+        let shop = Reading {
+            size: (960, 540),
+            shop: true,
+            craft_slot_free: true,
+            buttons: vec![(Button::City, (29, 507)), (Button::Craft, (902, 508))],
+            ..Reading::default()
+        };
+        let mut b = real_brain(Settings {
+            use_market: false,
+            ..Settings::default()
+        });
+        b.decide(&shop, t0);
+        let menu = read("craft_menu_1280x673.png");
+        let (card, _) = clicked(b.decide(&menu, t0 + Duration::from_secs(1)));
+        // The user was busy with the mouse: the card tap never happened. Tap it again rather
+        // than closing the menu as if it had.
+        b.click_failed();
+        let (again, _) = clicked(b.decide(&menu, t0 + Duration::from_secs(2)));
+        assert_eq!(again, card);
+    }
+
+    #[test]
+    fn leaves_the_crafting_menu_when_nothing_can_be_made() {
+        let t0 = Instant::now();
+        let mut b = real_brain(Settings::default());
+        let shop = Reading {
+            size: (960, 540),
+            shop: true,
+            craft_slot_free: true,
+            buttons: vec![(Button::City, (29, 507)), (Button::Craft, (902, 508))],
+            ..Reading::default()
+        };
+        b.decide(&shop, t0);
+        // The menu with every card short of something.
+        let mut menu = read("craft_menu_1280x673.png");
+        menu.buttons.retain(|(k, _)| *k != Button::CraftAgain);
+        let (at, why) = clicked(b.decide(&menu, t0 + Duration::from_secs(1)));
+        assert!(near(at, (941, 61), 6), "closes it at once: {at:?} ({why})");
+        // ...and doesn't reopen it straight away.
+        let a = b.decide(&shop, t0 + Duration::from_secs(30));
+        assert!(
+            !matches!(&a, Action::Click { at, .. } if *at == (902, 508)),
+            "{a:?}"
+        );
+    }
+
+    /// Reads the running game (never clicks) and checks capture -> decision stays fast:
+    /// `cargo test --release --test tests -- --ignored reads_the_running_game --nocapture`.
+    #[test]
+    #[ignore = "needs Shop Titans running; read-only"]
+    fn reads_the_running_game() {
+        use coinkeeper::game::screen::Screen;
+        use coinkeeper::types::PlayMode;
+        let mut screen = Screen::attach(PlayMode::Idle).expect("Shop Titans must be running");
+        let lib = Library::get();
+        let mut brain = real_brain(Settings::default());
+        let mut worst = Duration::ZERO;
+        for i in 0..20 {
+            let frame = screen.capture().expect("capture");
+            let t = Instant::now();
+            let r = lib.read(&Canvas::from_frame(&frame));
+            let action = brain.decide(&r, Instant::now());
+            let took = t.elapsed();
+            if i > 0 {
+                worst = worst.max(took);
+            }
+            println!("{took:?}: {action:?}");
+        }
+        assert!(
+            worst < Duration::from_millis(50),
+            "slowest frame took {worst:?}"
+        );
+    }
+
+    /// Frame -> decision speed at the game's own window size. Needs an optimized build:
+    /// `cargo test --release --test tests -- --ignored read_is_fast`.
+    #[test]
+    #[ignore = "timing; run with --release"]
+    fn read_is_fast_at_1600x900() {
+        let lib = Library::get();
+        let mut worst = Duration::ZERO;
+        for &(name, ..) in SCREENS {
+            let img = fixture(name).resize(1600, 900);
+            let frame = Frame {
+                width: img.w,
+                height: img.h,
+                rgba: img
+                    .px
+                    .iter()
+                    .flat_map(|p| [p[0], p[1], p[2], 255])
+                    .collect(),
+            };
+            let mut brain = real_brain(Settings::default());
+            let mut best = Duration::MAX;
+            for _ in 0..10 {
+                let t = Instant::now();
+                let r = lib.read(&Canvas::from_frame(&frame));
+                brain.decide(&r, Instant::now());
+                best = best.min(t.elapsed());
+            }
+            println!("{name}: {best:?}");
+            worst = worst.max(best);
+        }
+        assert!(
+            worst < Duration::from_millis(50),
+            "slowest frame took {worst:?}"
+        );
+    }
 }
 
 mod screen {
@@ -954,7 +1566,7 @@ mod screen {
     //! game installed:
     //!
     //! ```sh
-    //! cargo test --test screen -- --ignored --test-threads=1 --nocapture
+    //! cargo test --test tests screen:: -- --ignored --test-threads=1 --nocapture
     //! ```
     //!
     //! Captures are written to `target/tmp/screen/*.png` for a human to look at.
@@ -1111,6 +1723,15 @@ mod screen {
                 );
             }
         }
+
+        /// Panics if the pointer isn't back where it was at `before`, unless the user touched
+        /// mouse or keyboard since (a Background click lends the cursor to the game briefly).
+        pub fn assert_pointer_home(before: State) {
+            let now = state();
+            if now.input_tick == before.input_tick {
+                assert_eq!(now.cursor, before.cursor, "the pointer wasn't put back");
+            }
+        }
     }
 
     #[cfg(not(windows))]
@@ -1123,6 +1744,37 @@ mod screen {
         }
 
         pub fn assert_untouched(_before: State, _after: State) {}
+
+        pub fn assert_pointer_home(_before: State) {}
+    }
+
+    /// Runs everywhere (CI): Background mode is either available or says why and points to Idle
+    /// mode (Windows needs Graphics Capture; Linux and macOS always offer it), and it says how
+    /// it clicks: seamless on Windows, a brief focus hop on macOS, and on Linux whichever fits
+    /// where the game runs (no game in CI: the hop).
+    #[test]
+    fn background_mode_is_available_or_says_why() {
+        match screen::background_supported() {
+            Ok(()) => {}
+            Err(why) => {
+                if !cfg!(windows) {
+                    panic!("Background mode must be offered on Linux and macOS: {why}");
+                }
+                assert!(why.contains("Idle mode"), "unhelpful reason: {why}");
+            }
+        }
+        let style = screen::background_style();
+        if cfg!(windows) {
+            assert_eq!(style, screen::BackgroundStyle::Seamless);
+        }
+        if cfg!(target_os = "macos") {
+            assert_eq!(style, screen::BackgroundStyle::FocusHop);
+        }
+        assert_eq!(screen::BackgroundStyle::FocusHop.label(), "brief focus hop");
+        for s in [screen::BackgroundStyle::Seamless, style] {
+            assert!(!s.describe().is_empty());
+        }
+        assert!(screen::BACKGROUND_STILL_FOR < screen::BACKGROUND_STILL_WAIT);
     }
 
     #[test]
@@ -1155,20 +1807,37 @@ mod screen {
         );
         desktop::assert_untouched(before, after);
         // Repeated captures reuse the session and are fast enough for a bot loop.
-        let t = Instant::now();
-        for _ in 0..5 {
+        let mut times = Vec::new();
+        for _ in 0..60 {
             let before = desktop::state();
+            let t = Instant::now();
             s.capture().expect("repeat capture");
+            times.push(t.elapsed());
             desktop::assert_untouched(before, desktop::state());
+            std::thread::sleep(Duration::from_millis(5));
         }
-        println!("5 captures in {:?}", t.elapsed());
+        times.sort();
+        let (median, p95) = (times[times.len() / 2], times[times.len() * 95 / 100]);
+        println!(
+            "capture: median {median:?}, p95 {p95:?}, max {:?}",
+            times.last().unwrap()
+        );
+        assert!(median < Duration::from_millis(15), "capture is too slow");
     }
 
-    /// Proves whether a Background-mode click registers in the game. Show a story dialog first
-    /// (see `click_target`). Compares against a no-click control over the same time.
+    /// Proves a Background-mode click registers in the game while it stays in the background:
+    /// focus stays where it was and the user's pointer ends up where it was. Show a story dialog
+    /// first (see `click_target`), keep another window focused and leave the mouse alone for a
+    /// moment. Compares against a no-click control and prints click -> reaction latency.
     ///
-    /// Result on Windows 11 / Shop Titans build 26902291 (Unity Input System): FAILS. The
-    /// posted click is delivered (no error, mouse and focus untouched) but the game ignores it.
+    /// Result on Windows 11 / Shop Titans (Steam, December 2026), game window unfocused on a
+    /// second monitor, Inventory button as target: PASSES. From a harness opening and closing
+    /// the Inventory through `Screen::click` 12 times, 45 s apart: 12/12 registered, focus
+    /// untouched, pointer back home every time, cursor lent 31-33 ms, the game visibly reacting
+    /// 97-177 ms after the call began. (A build without the one-frame activation lead missed the
+    /// first click after a pause: 19/20.) Mouse moves injected mid-click were held back and
+    /// applied once the pointer was home. See `background_click_recipes` for what the recipe
+    /// needs.
     #[test]
     #[ignore = "needs Shop Titans showing a story dialog; clicks in the game"]
     fn background_click_registers() {
@@ -1177,20 +1846,33 @@ mod screen {
         let ((x, y), region) = click_target(w, h);
         let wait = Duration::from_millis(1500);
         let (control, _, _) = change_over(&mut s, region, wait, |_| {});
-        let (clicked, before, after) = change_over(&mut s, region, wait, |s| {
-            let state = desktop::state();
-            s.click(x, y).expect("click");
-            desktop::assert_untouched(state, desktop::state());
-        });
+        let before = s.capture().unwrap();
+        let state = desktop::state();
+        let t = Instant::now();
+        s.click(x, y).expect("click");
+        let call = t.elapsed();
+        desktop::assert_untouched(state, desktop::state());
+        desktop::assert_pointer_home(state);
+        let mut reaction = None;
+        let mut after = s.capture().unwrap();
+        while t.elapsed() < wait {
+            after = s.capture().unwrap();
+            if reaction.is_none() && changed_fraction(&before, &after, region) > control + 0.03 {
+                reaction = Some(t.elapsed());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let clicked = changed_fraction(&before, &after, region);
         save_png(&before, "click_before.png");
         save_png(&after, "click_after.png");
         println!(
-            "clicked ({x}, {y}) in {w}x{h}: region changed {:.1}% (no-click control {:.1}%)",
+            "clicked ({x}, {y}) in {w}x{h}: region changed {:.1}% (no-click control {:.1}%); \
+             click took {call:?}, game reacted after {reaction:?}",
             clicked * 100.0,
             control * 100.0
         );
         assert!(
-            clicked > control + 0.03,
+            reaction.is_some(),
             "the background click did not register in the game"
         );
     }
@@ -1228,73 +1910,163 @@ mod screen {
         assert!(clicked > control + 0.03, "the real click did not register");
     }
 
-    /// Windows: the other message recipes tried for background clicks, for the record. Run with
-    /// a story dialog showing and your pointer *off* the game window; prints which recipe (if
-    /// any) advanced the dialog. Recipes with fake activation make the game press the button at
-    /// the real pointer position, so the test refuses to run while the pointer is on the game.
+    /// Windows: which parts of the Background click recipe matter, for the record. Each variant
+    /// sends its messages through the game's sent-message queue (`SendNotifyMessage`) and counts
+    /// game frames with `SendMessageTimeout(WM_NULL)`, which returns at the game's next message
+    /// pump. Run with a story dialog showing, the game *not* focused, and leave the mouse alone
+    /// (the test waits until you've been idle 30 s, since variants move your cursor).
+    ///
+    /// Earlier, message-only recipes (posted or sent, with and without fake activation,
+    /// `WM_SETCURSOR`) were all ignored: without activation the game ignores mouse messages,
+    /// and with it the press lands at the *real* cursor. Found on Windows 11 / Shop Titans
+    /// (Steam, December 2026), game unfocused on a second monitor, with an Inventory
+    /// open/close target:
+    /// - the cursor must be on the target: with no warp the click is ignored;
+    /// - `WM_ACTIVATE` registers (`WM_ACTIVATEAPP` isn't needed);
+    /// - press and release in the same frame are ignored;
+    /// - putting the cursor back as soon as the release is handled is flaky: the game samples
+    ///   the cursor in the frame update right after its message pump, and a sync message can
+    ///   return while that pump is still draining. The shipped recipe waits half a frame after
+    ///   each sync (press, then release) before the next step.
     #[cfg(windows)]
     #[test]
-    #[ignore = "needs Shop Titans showing a story dialog; clicks in the game"]
+    #[ignore = "needs Shop Titans showing a story dialog; clicks in the game and moves your cursor"]
     fn background_click_recipes() {
         use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+        use windows::Win32::Graphics::Gdi::ClientToScreen;
+        use windows::Win32::System::SystemInformation::GetTickCount;
+        use windows::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+        };
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
         use windows::Win32::UI::WindowsAndMessaging::*;
         use windows::core::w;
 
-        // SAFETY: plain window lookup.
-        let hwnd: HWND = unsafe { FindWindowW(w!("UnityWndClass"), w!("Shop Titans")) }.unwrap();
+        let idle_ms = || {
+            let mut info = LASTINPUTINFO {
+                cbSize: size_of::<LASTINPUTINFO>() as u32,
+                dwTime: 0,
+            };
+            // SAFETY: correctly sized out-struct.
+            unsafe {
+                let _ = GetLastInputInfo(&mut info);
+                GetTickCount().wrapping_sub(info.dwTime)
+            }
+        };
+        // SAFETY: plain window lookup; changes only this thread's DPI context.
+        let hwnd: HWND = unsafe {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            FindWindowW(w!("UnityWndClass"), w!("Shop Titans"))
+        }
+        .unwrap();
         let mut s = attach(PlayMode::Background);
         let (w, h) = s.client_size().unwrap();
         let ((x, y), region) = click_target(w, h);
-        let lp = LPARAM(((y as isize) << 16) | x as isize);
-        let wait = Duration::from_millis(1500);
-        for (name, send, activate, setcursor) in [
-            ("post", false, false, false),
-            ("post+activate", false, true, false),
-            ("post+activate+setcursor", false, true, true),
-            ("send", true, false, false),
-            ("send+activate", true, true, false),
-            ("send+activate+setcursor", true, true, true),
-        ] {
-            let mut cursor = POINT::default();
-            // SAFETY: plain queries.
-            let on_game = unsafe {
-                let _ = GetCursorPos(&mut cursor);
-                GetAncestor(WindowFromPoint(cursor), GA_ROOT) == hwnd
+        let lp = ((y as isize) << 16) | x as isize;
+        let mut target = POINT {
+            x: x as i32,
+            y: y as i32,
+        };
+        // SAFETY: valid window and point.
+        unsafe { ClientToScreen(hwnd, &mut target) }.unwrap();
+        let notify = |m: u32, wp: usize, l: isize| {
+            // SAFETY: a plain message with by-value parameters.
+            unsafe { SendNotifyMessageW(hwnd, m, WPARAM(wp), LPARAM(l)) }.unwrap();
+        };
+        // Wait for the game's next message pump, then half a frame for its update to run.
+        let frame = || {
+            // SAFETY: WM_NULL does nothing.
+            unsafe {
+                SendMessageTimeoutW(
+                    hwnd,
+                    WM_NULL,
+                    WPARAM(0),
+                    LPARAM(0),
+                    SMTO_ABORTIFHUNG,
+                    500,
+                    None,
+                )
             };
-            if on_game {
-                println!("{name}: skipped, pointer is on the game window");
-                continue;
+        };
+        let settle = || std::thread::sleep(Duration::from_millis(8));
+        let wait = Duration::from_millis(1500);
+        // (name, move the cursor onto the target, WM_ACTIVATEAPP, WM_ACTIVATE, a frame between
+        // press and release, let the frame after the release update before the cursor goes back)
+        for (name, warp, app, activate, hold, settle_release) in [
+            ("no warp", false, false, true, true, true),
+            ("warp, no activation", true, false, false, true, true),
+            ("warp + WM_ACTIVATEAPP", true, true, false, true, true),
+            (
+                "warp + WM_ACTIVATE (shipped)",
+                true,
+                false,
+                true,
+                true,
+                true,
+            ),
+            (
+                "warp + WM_ACTIVATE, press+release in one frame",
+                true,
+                false,
+                true,
+                false,
+                true,
+            ),
+            (
+                "warp + WM_ACTIVATE, cursor back once the release is handled",
+                true,
+                false,
+                true,
+                true,
+                false,
+            ),
+        ] {
+            let deadline = Instant::now() + Duration::from_secs(1800);
+            // SAFETY: trivial call.
+            while idle_ms() < 30_000 || unsafe { GetForegroundWindow() } == hwnd {
+                assert!(
+                    Instant::now() < deadline,
+                    "never idle with the game unfocused"
+                );
+                std::thread::sleep(Duration::from_millis(500));
             }
             let (control, _, _) = change_over(&mut s, region, wait, |_| {});
             let (clicked, _, _) = change_over(&mut s, region, wait, |_| {
-                let msg = |m: u32, wp: usize, l: LPARAM| {
-                    // SAFETY: plain window messages with by-value parameters.
-                    unsafe {
-                        if send {
-                            SendMessageW(hwnd, m, Some(WPARAM(wp)), Some(l));
-                        } else {
-                            let _ = PostMessageW(Some(hwnd), m, WPARAM(wp), l);
-                        }
+                let mut home = POINT::default();
+                // SAFETY: plain cursor calls.
+                unsafe {
+                    let _ = GetCursorPos(&mut home);
+                    if warp {
+                        let _ = SetCursorPos(target.x, target.y);
                     }
-                };
+                }
+                if app {
+                    notify(WM_ACTIVATEAPP, 1, 0);
+                }
                 if activate {
-                    msg(WM_ACTIVATEAPP, 1, LPARAM(0));
-                    msg(WM_NCACTIVATE, 1, LPARAM(0));
-                    msg(WM_ACTIVATE, 1, LPARAM(0));
-                    msg(WM_SETFOCUS, 0, LPARAM(0));
+                    notify(WM_ACTIVATE, WA_ACTIVE as usize, 0);
                 }
-                if setcursor {
-                    msg(
-                        WM_SETCURSOR,
-                        hwnd.0 as usize,
-                        LPARAM(((WM_MOUSEMOVE as isize) << 16) | 1),
-                    );
+                notify(WM_MOUSEMOVE, 0, lp);
+                notify(WM_LBUTTONDOWN, 1, lp);
+                if hold {
+                    frame();
+                    settle();
                 }
-                msg(WM_MOUSEMOVE, 0, lp);
-                std::thread::sleep(Duration::from_millis(50));
-                msg(WM_LBUTTONDOWN, 1, lp);
-                std::thread::sleep(Duration::from_millis(80));
-                msg(WM_LBUTTONUP, 0, lp);
+                notify(WM_LBUTTONUP, 0, lp);
+                frame();
+                if settle_release {
+                    settle();
+                }
+                // SAFETY: plain cursor call.
+                unsafe {
+                    let _ = SetCursorPos(home.x, home.y);
+                }
+                if activate {
+                    notify(WM_ACTIVATE, WA_INACTIVE as usize, 0);
+                }
+                if app {
+                    notify(WM_ACTIVATEAPP, 0, 0);
+                }
             });
             println!(
                 "{name}: region changed {:.1}% (control {:.1}%) -> {}",
