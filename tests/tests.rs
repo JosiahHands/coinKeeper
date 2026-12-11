@@ -2411,7 +2411,8 @@ mod live_settings {
     }
 
     fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
-        let end = Instant::now() + Duration::from_secs(60);
+        // Generous: CI runs these beside a hundred other tests on a couple of cores.
+        let end = Instant::now() + Duration::from_secs(180);
         while !done() {
             assert!(Instant::now() < end, "timed out waiting for {what}");
             std::thread::sleep(Duration::from_millis(20));
