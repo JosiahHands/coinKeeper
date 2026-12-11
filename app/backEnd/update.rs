@@ -1,6 +1,6 @@
 //! In-app updates from GitHub Releases. Manual by default; auto when enabled in settings.
 //!
-//! Every release (built by .github/workflows/release.yml) carries, next to the click-to-install
+//! Every release (built by .github/workflows/ci.yml) carries, next to the click-to-install
 //! packages, one bare binary per platform named by [`asset_name`]. Updating downloads that
 //! binary, checks it is an executable for this OS, and swaps it in for the running one.
 

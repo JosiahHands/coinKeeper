@@ -1,9 +1,11 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! The window: Basic and Advanced tabs, play-mode picker, start/stop, updates.
+//! This is the app's entry point; the bot and its types live in the `coinkeeper` library.
 
-use crate::bot::Bot;
-use crate::screen;
-use crate::types::{BotStatus, PlayMode, Settings};
-use crate::update::{self, Release};
+use coinkeeper::bot::Bot;
+use coinkeeper::game::screen;
+use coinkeeper::types::{BotStatus, PlayMode, Settings};
+use coinkeeper::update::{self, Release};
 use eframe::egui::{self, Color32, RichText};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -15,7 +17,7 @@ const SAVE_DELAY: Duration = Duration::from_millis(500);
 /// How often to look for a new release while the app stays open.
 const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 
-pub fn run(settings: Settings) -> eframe::Result {
+fn run(settings: Settings) -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("coinKeeper")
@@ -28,19 +30,6 @@ pub fn run(settings: Settings) -> eframe::Result {
         options,
         Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, settings)))),
     )
-}
-
-/// One line describing the bot's state, as shown next to the Start/Stop button.
-pub fn describe_status(status: &BotStatus) -> String {
-    match status {
-        BotStatus::Stopped => "Stopped".into(),
-        BotStatus::LaunchingGame => "Starting Shop Titans...".into(),
-        BotStatus::GameNotFound(msg) => msg.clone(),
-        BotStatus::Running(what) if what.is_empty() => "Playing".into(),
-        BotStatus::Running(what) => format!("Playing: {what}"),
-        BotStatus::PausedForUser => "Paused while you use the PC".into(),
-        BotStatus::Error(e) => format!("Error: {e}"),
-    }
 }
 
 /// Whether the bot is (still) working, i.e. the main button should read "Stop".
@@ -271,7 +260,7 @@ impl App {
             let (text, color) = if stopping {
                 ("Stopping...".to_string(), ui.visuals().weak_text_color())
             } else {
-                (describe_status(&status), status_color(ui, &status))
+                (status.describe(), status_color(ui, &status))
             };
             ui.add(egui::Label::new(RichText::new(text).color(color).size(15.0)).wrap());
         });
@@ -600,4 +589,9 @@ fn row(ui: &mut egui::Ui, label: &str, help: &str, widget: impl egui::Widget) {
     ui.label(label).on_hover_text(help);
     ui.add(widget).on_hover_text(help);
     ui.end_row();
+}
+
+fn main() -> eframe::Result {
+    update::cleanup_old();
+    run(Settings::load())
 }

@@ -11,7 +11,7 @@ path = "app/lib.rs"
 
 [[bin]]
 name = "coinkeeper"
-path = "app/main.rs"
+path = "app/frontEnd/gui.rs"
 
 [dependencies]
 eframe = "0.33"
@@ -61,7 +61,7 @@ core-foundation = "0.9"
 [dev-dependencies]
 png = "0.18"
 
-# Click-to-install packages built by .github/workflows/release.yml (cargo-packager).
+# Click-to-install packages built by .github/workflows/ci.yml (cargo-packager).
 [package.metadata.packager]
 product-name = "coinKeeper"
 identifier = "io.github.josiahhands.coinkeeper"

@@ -119,3 +119,18 @@ pub enum BotStatus {
     PausedForUser,
     Error(String),
 }
+
+impl BotStatus {
+    /// One line describing the bot's state, as shown next to the Start/Stop button.
+    pub fn describe(&self) -> String {
+        match self {
+            BotStatus::Stopped => "Stopped".into(),
+            BotStatus::LaunchingGame => "Starting Shop Titans...".into(),
+            BotStatus::GameNotFound(msg) => msg.clone(),
+            BotStatus::Running(what) if what.is_empty() => "Playing".into(),
+            BotStatus::Running(what) => format!("Playing: {what}"),
+            BotStatus::PausedForUser => "Paused while you use the PC".into(),
+            BotStatus::Error(e) => format!("Error: {e}"),
+        }
+    }
+}

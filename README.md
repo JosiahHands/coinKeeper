@@ -41,7 +41,7 @@ cargo run            # run the app
 cargo test           # run tests
 ```
 
-Pushing a `v*` tag builds Windows, macOS and Linux binaries and publishes a GitHub release (`.github/workflows/release.yml`). Bump `version` in `Cargo.toml` first: the tag must match it, and the in-app updater compares against it.
+Pushing a `v*` tag builds Windows, macOS and Linux binaries and publishes a GitHub release (`.github/workflows/ci.yml`). Bump `version` in `Cargo.toml` first: the tag must match it, and the in-app updater compares against it.
 
 ```sh
 git tag v0.2.0 && git push origin v0.2.0
