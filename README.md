@@ -1,20 +1,36 @@
 # coinKeeper
 
-coinKeeper plays Shop Titans for you. Open it, pick your settings, press **Start**. It launches the game (Steam or a local copy), watches the screen and clicks for you: selling, surcharging, crafting and, once you unlock it, the market. **Background** mode lets you keep using your PC while it plays; **Idle** mode plays only while you're away. Settings have a **Basic** tab and an **Advanced** tab.
+coinKeeper plays Shop Titans for you. Open it, pick your settings, press **Start**. It launches the game (Steam or a local copy), watches the screen and clicks for you: serving customers (sell, surcharge, discount), collecting finished crafts and, once you unlock it, visiting the market. Starting new crafts isn't automated yet. It plays in **Idle** mode: only while you're away from the mouse and keyboard, pausing the moment you come back. (**Background** mode, which plays while you keep using your PC, is greyed out for now: Shop Titans ignores clicks sent to it in the background.) Settings have a **Basic** tab and an **Advanced** tab.
 
 > Botting is against Shop Titans' terms of service and can get your account banned. Use at your own risk.
 
 ## Install
 
-**Option 1: download and click.** Grab the file for your OS from the [latest release](https://github.com/JosiahHands/coinKeeper/releases/latest) and open it.
+**Option 1: download and click.** Grab the file for your OS from the [latest release](https://github.com/JosiahHands/coinKeeper/releases/latest) and open it:
 
-**Option 2: command line.**
+| OS | File |
+| --- | --- |
+| Windows | [`coinKeeper-windows-x86_64-setup.exe`](https://github.com/JosiahHands/coinKeeper/releases/latest/download/coinKeeper-windows-x86_64-setup.exe) |
+| macOS (Apple Silicon and Intel) | [`coinKeeper-macos.dmg`](https://github.com/JosiahHands/coinKeeper/releases/latest/download/coinKeeper-macos.dmg), then drag coinKeeper to Applications |
+| Linux (Debian/Ubuntu) | [`coinKeeper-linux-x86_64.deb`](https://github.com/JosiahHands/coinKeeper/releases/latest/download/coinKeeper-linux-x86_64.deb) |
+
+The builds aren't code-signed yet. On Windows, click **More info > Run anyway**. On macOS, if it won't open, go to **System Settings > Privacy & Security** and click **Open Anyway**.
+
+**Option 2: one line.**
+
+macOS or Linux (installs to `/Applications` or `~/.local/bin`):
 
 ```sh
-# coming with the first release
+curl -fsSL https://github.com/JosiahHands/coinKeeper/releases/latest/download/install.sh | sh
 ```
 
-**Updates** happen in the app. By default it tells you when one is out and you click to install; turn on auto-update in settings to skip that.
+Windows (PowerShell):
+
+```powershell
+irm https://github.com/JosiahHands/coinKeeper/releases/latest/download/install.ps1 | iex
+```
+
+**Updates** happen in the app. By default it tells you when one is out and you click to install; turn on **Install updates automatically** at the bottom of the window to skip that (it then restarts itself when the bot isn't playing). The `.deb` installs system-wide, so on Linux the in-app updater only works for the one-line install; with the `.deb`, install the new one from the release page. Because builds aren't signed yet, macOS may ask you to allow Screen Recording and Accessibility again after an update.
 
 ## Developers
 
@@ -25,4 +41,8 @@ cargo run            # run the app
 cargo test           # run tests
 ```
 
-Pushing a `v*` tag builds Windows, macOS and Linux binaries and publishes a GitHub release.
+Pushing a `v*` tag builds Windows, macOS and Linux binaries and publishes a GitHub release (`.github/workflows/ci.yml`). Bump `version` in `Cargo.toml` first: the tag must match it, and the in-app updater compares against it.
+
+```sh
+git tag v0.2.0 && git push origin v0.2.0
+```
