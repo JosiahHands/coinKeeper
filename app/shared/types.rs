@@ -134,3 +134,36 @@ impl BotStatus {
         }
     }
 }
+
+/// Live numbers the bot reports for the GUI dashboard, for the current session.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BotStats {
+    pub customers_served: u32,
+    pub surcharged: u32,
+    pub discounted: u32,
+    pub refused: u32,
+    pub crafts_collected: u32,
+    pub crafts_started: u32,
+    pub market_trips: u32,
+    pub clicks: u32,
+    /// Last values read off the HUD, if visible.
+    pub energy_pct: Option<u8>,
+    pub shop_level: Option<u32>,
+    pub gold: Option<u64>,
+    pub gems: Option<u64>,
+    /// Capture -> decision time of the last frame, and frames handled per second.
+    pub frame_ms: f32,
+    pub fps: f32,
+    pub session_secs: u64,
+}
+
+/// What the bot saw last, for the GUI's live view: a downscaled RGBA picture of the game
+/// plus labelled boxes (in the picture's pixels) around what it recognized.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Preview {
+    pub frame_id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub boxes: Vec<(String, [u32; 4])>,
+}

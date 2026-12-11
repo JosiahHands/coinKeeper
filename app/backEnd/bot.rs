@@ -51,6 +51,21 @@ impl Bot {
         self.status.lock().unwrap().clone()
     }
 
+    /// Session counters and HUD readings for the dashboard.
+    pub fn stats(&self) -> crate::types::BotStats {
+        crate::types::BotStats::default()
+    }
+
+    /// The most recent log lines (oldest first, at most a few hundred), e.g. "Surcharged a customer".
+    pub fn log(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// The last frame the bot looked at, downscaled, with what it recognized.
+    pub fn preview(&self) -> Option<crate::types::Preview> {
+        None
+    }
+
     pub fn stop(mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
