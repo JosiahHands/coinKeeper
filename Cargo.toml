@@ -78,6 +78,13 @@ category = "Game"
 # Per-user install, so the in-app updater can replace the exe without admin rights.
 installer-mode = "currentUser"
 
+# Tests drive the bot through many screens; unoptimized, its screen reading is ~10x slower.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
 [profile.release]
 lto = true
 codegen-units = 1
