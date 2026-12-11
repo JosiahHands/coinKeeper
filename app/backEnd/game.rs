@@ -715,8 +715,10 @@ pub mod screen {
         /// [`Self::click`] that can still be called off, and re-validated, until the press:
         ///
         /// - `cancel`: asked until the press (also while waiting for the user to pause their
-        ///   mouse); once it returns true (e.g. the bot is stopping) the click gives up with
-        ///   [`CLICK_CANCELLED_ERR`] instead of pressing.
+        ///   mouse, and last right before the press, after the game was brought forward and
+        ///   the cursor moved); once it returns true (e.g. the bot is stopping) the click gives
+        ///   up with [`CLICK_CANCELLED_ERR`] instead of pressing, and puts back the focus and
+        ///   cursor it changed on the way.
         /// - `still_valid`: right before the press (after any waiting) a fresh frame of the
         ///   game, as [`Self::capture`] returns it, is passed to it; if it returns false the
         ///   click gives up with [`CLICK_STALE_ERR`] and nothing is pressed.
@@ -847,13 +849,13 @@ pub mod screen {
             HWND_BOTTOM, IsIconic, IsWindow, IsWindowVisible, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
             LLKHF_UP, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
             SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_REMOTESESSION, SM_XVIRTUALSCREEN,
-            SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-            SWP_NOMOVE, SWP_NOSIZE, SendMessageTimeoutW, SendNotifyMessageW, SetCursorPos,
-            SetForegroundWindow, SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx,
-            WA_ACTIVE, WA_INACTIVE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_ACTIVATE, WM_LBUTTONDOWN,
-            WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-            WM_MOUSEWHEEL, WM_NULL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN,
-            WM_XBUTTONUP, WindowFromPoint,
+            SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SW_RESTORE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageTimeoutW, SendNotifyMessageW,
+            SetCursorPos, SetForegroundWindow, SetWindowPos, SetWindowsHookExW, ShowWindow,
+            UnhookWindowsHookEx, WA_ACTIVE, WA_INACTIVE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_ACTIVATE,
+            WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+            WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+            WM_XBUTTONDOWN, WM_XBUTTONUP, WindowFromPoint,
         };
         use windows::core::{BOOL, Interface, PWSTR, factory};
 
@@ -1125,6 +1127,13 @@ pub mod screen {
                         return Err(super::USER_BUSY_ERR.into());
                     }
                 };
+                // Starting the loan takes a moment: last chance to call the click off (dropping
+                // the loan puts the cursor back).
+                if let Err(e) = guard.cancelled() {
+                    drop(loan);
+                    deactivate();
+                    return Err(e);
+                }
                 // `next_frame` can return while that pump is still draining messages, so after
                 // each one wait half a frame: the pump is over (the next message waits for the
                 // next frame) and the update has read the cursor.
@@ -1164,12 +1173,22 @@ pub mod screen {
                     return Err(GAME_CLOSED.into());
                 }
                 guard.confirm(|| self.capture())?;
+                // What to put back if the click is called off at the last moment.
+                let mut home = POINT::default();
+                // SAFETY: plain queries with a valid out-pointer and window handle.
+                let (home, prev, was_iconic) = unsafe {
+                    (
+                        GetCursorPos(&mut home).is_ok().then_some(home),
+                        GetForegroundWindow(),
+                        IsIconic(hwnd).as_bool(),
+                    )
+                };
                 bring_to_front(hwnd);
                 let mut pt = POINT {
                     x: x as i32,
                     y: y as i32,
                 };
-                // SAFETY: valid window handle and point; input structs are fully initialised.
+                // SAFETY: valid window handle and point.
                 unsafe {
                     let _ = ClientToScreen(hwnd, &mut pt);
                     // Never click another app: the game must be what's under the point.
@@ -1177,7 +1196,30 @@ pub mod screen {
                         return Err("Another window is covering Shop Titans.".into());
                     }
                     SetCursorPos(pt.x, pt.y).map_err(|e| e.to_string())?;
-                    std::thread::sleep(Duration::from_millis(30));
+                }
+                std::thread::sleep(Duration::from_millis(30));
+                // Bringing the game forward took a while: last chance to call the click off.
+                // Then put back what this click changed (focus, a minimized game, the cursor).
+                // Best effort: a window of an elevated app (Deskflow's while the pointer is on
+                // another PC, say) can't be activated from here, and the game then keeps focus
+                // as after any Idle click.
+                if let Err(e) = guard.cancelled() {
+                    // SAFETY: plain calls on window handles checked to be valid.
+                    unsafe {
+                        if prev != hwnd && IsWindow(Some(prev)).as_bool() {
+                            activate(prev);
+                            if was_iconic {
+                                let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+                            }
+                        }
+                        if let Some(home) = home {
+                            let _ = SetCursorPos(home.x, home.y);
+                        }
+                    }
+                    return Err(e);
+                }
+                // SAFETY: input structs are fully initialised.
+                unsafe {
                     send_mouse(MOUSEEVENTF_LEFTDOWN.0);
                     std::thread::sleep(Duration::from_millis(60));
                     send_mouse(MOUSEEVENTF_LEFTUP.0);
@@ -1787,14 +1829,26 @@ pub mod screen {
             }
         }
 
-        /// Idle mode: restore and focus the game. Windows only lets the foreground thread change
-        /// focus, so briefly share its input state.
+        /// Idle mode: restore and focus the game, and give it a moment to come forward.
         fn bring_to_front(hwnd: HWND) {
-            // SAFETY: valid handles; thread input is detached again before returning.
+            // SAFETY: valid window handle.
             unsafe {
                 if IsIconic(hwnd).as_bool() {
                     let _ = ShowWindow(hwnd, SW_RESTORE);
                 }
+                if GetForegroundWindow() == hwnd {
+                    return;
+                }
+            }
+            activate(hwnd);
+            std::thread::sleep(Duration::from_millis(150));
+        }
+
+        /// Raise and focus `hwnd`. Windows only lets the foreground thread change focus, so
+        /// briefly share its input state.
+        fn activate(hwnd: HWND) {
+            // SAFETY: valid handles; thread input is detached again before returning.
+            unsafe {
                 let fg = GetForegroundWindow();
                 if fg == hwnd {
                     return;
@@ -1810,7 +1864,6 @@ pub mod screen {
                     let _ = AttachThreadInput(me, fg_thread, false);
                 }
             }
-            std::thread::sleep(Duration::from_millis(150));
         }
 
         unsafe fn send_mouse(flags: u32) {
@@ -2521,34 +2574,56 @@ pub mod screen {
             /// genuine click on its active window and takes the position from it.
             fn private_click(&mut self, x: u32, y: u32, guard: &mut Guard) -> Result<(), String> {
                 guard.confirm(|| self.capture())?;
-                let click = || -> XResult<()> {
-                    let focus = self.conn.get_input_focus()?.reply()?.focus;
-                    if focus != self.win {
+                let click = || -> XResult<bool> {
+                    let prev = self.conn.get_input_focus()?.reply()?;
+                    if prev.focus != self.win {
                         self.conn
                             .set_input_focus(InputFocus::PARENT, self.win, CURRENT_TIME)?;
                     }
                     let (rx, ry) = self.to_root(x, y)?;
-                    self.xtest_click(rx, ry)
+                    let pressed = self.xtest_click(rx, ry, guard)?;
+                    if !pressed && prev.focus != self.win {
+                        // Called off: focus goes back to where it was on that display.
+                        self.conn
+                            .set_input_focus(prev.revert_to, prev.focus, CURRENT_TIME)?;
+                        self.conn.sync()?;
+                    }
+                    Ok(pressed)
                 };
-                click().map_err(|e| format!("Couldn't click Shop Titans: {e}"))
+                match click() {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err(CLICK_CANCELLED_ERR.into()),
+                    Err(e) => Err(format!("Couldn't click Shop Titans: {e}")),
+                }
             }
 
             /// Move the pointer of the game's display to root `(rx, ry)` and left-click there.
-            fn xtest_click(&self, rx: i16, ry: i16) -> XResult<()> {
+            /// `Ok(false)` if `guard` called the click off before the press: nothing was
+            /// pressed and the pointer is back where it was.
+            fn xtest_click(&self, rx: i16, ry: i16, guard: &Guard) -> XResult<bool> {
                 let fake = |kind: u8, detail: u8, x: i16, y: i16| {
                     self.conn
                         .xtest_fake_input(kind, detail, CURRENT_TIME, self.root, x, y, 0)
                 };
+                let home = self.conn.query_pointer(self.root)?.reply()?;
                 fake(MOTION_NOTIFY_EVENT, 0, rx, ry)?;
                 self.conn.flush()?;
                 std::thread::sleep(Duration::from_millis(30));
+                // Last chance to call the click off.
+                if guard.cancelled().is_err() {
+                    if home.same_screen {
+                        fake(MOTION_NOTIFY_EVENT, 0, home.root_x, home.root_y)?;
+                    }
+                    self.conn.sync()?;
+                    return Ok(false);
+                }
                 fake(BUTTON_PRESS_EVENT, 1, 0, 0)?;
                 self.conn.flush()?;
                 // Press and release must reach the game in different frames.
                 std::thread::sleep(Duration::from_millis(60));
                 fake(BUTTON_RELEASE_EVENT, 1, 0, 0)?;
                 self.conn.sync()?;
-                Ok(())
+                Ok(true)
             }
 
             pub fn real_click(&mut self, x: u32, y: u32, guard: &mut Guard) -> Result<(), String> {
@@ -2556,44 +2631,64 @@ pub mod screen {
                     return self.private_click(x, y, guard);
                 }
                 guard.confirm(|| self.capture())?;
-                self.try_real_click(x, y)
-                    .map_err(|e| format!("Couldn't click Shop Titans: {e}"))
+                match self.try_real_click(x, y, guard) {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err(CLICK_CANCELLED_ERR.into()),
+                    Err(e) => Err(format!("Couldn't click Shop Titans: {e}")),
+                }
             }
 
-            fn try_real_click(&mut self, x: u32, y: u32) -> XResult<()> {
-                // Ask the window manager to raise and focus the game.
+            /// `Ok(false)` if `guard` called the click off before the press: then the window
+            /// that was active before is asked back and the pointer is back where it was.
+            fn try_real_click(&mut self, x: u32, y: u32, guard: &Guard) -> XResult<bool> {
                 let active = self
                     .conn
                     .intern_atom(false, b"_NET_ACTIVE_WINDOW")?
                     .reply()?
                     .atom;
-                let msg =
-                    ClientMessageEvent::new(32, self.win, active, [2u32, CURRENT_TIME, 0, 0, 0]);
-                self.conn.send_event(
-                    false,
-                    self.root,
-                    EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
-                    msg,
-                )?;
-                self.conn.flush()?;
+                // Ask the window manager to raise and focus `win`.
+                let ask_active = |win: u32| -> XResult<()> {
+                    let msg =
+                        ClientMessageEvent::new(32, win, active, [2u32, CURRENT_TIME, 0, 0, 0]);
+                    self.conn.send_event(
+                        false,
+                        self.root,
+                        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                        msg,
+                    )?;
+                    self.conn.flush()?;
+                    Ok(())
+                };
+                let now_active = || -> XResult<Option<u32>> {
+                    Ok(self
+                        .conn
+                        .get_property(false, self.root, active, AtomEnum::WINDOW, 0, 1)?
+                        .reply()?
+                        .value32()
+                        .and_then(|mut v| v.next()))
+                };
+                let prev = now_active()?;
+                ask_active(self.win)?;
                 std::thread::sleep(Duration::from_millis(150));
                 // XTEST clicks land on whatever is on top, so only click once the game really is
                 // the active window.
-                let now_active = self
-                    .conn
-                    .get_property(false, self.root, active, AtomEnum::WINDOW, 0, 1)?
-                    .reply()?
-                    .value32()
-                    .and_then(|mut v| v.next());
-                if now_active != Some(self.win) {
+                if now_active()? != Some(self.win) {
                     return Err(
                         "Shop Titans didn't come to the front, so the click was skipped".into(),
                     );
                 }
                 let (rx, ry) = self.to_root(x, y)?;
-                self.xtest_click(rx, ry)?;
+                if !self.xtest_click(rx, ry, guard)? {
+                    if let Some(prev) = prev.filter(|&w| w != self.win && w != NONE) {
+                        ask_active(prev)?;
+                    }
+                    // Moving the pointer back was the bot, not the user.
+                    let p = self.conn.query_pointer(self.root)?.reply()?;
+                    self.bot_input_at = Some((Instant::now(), (p.root_x, p.root_y)));
+                    return Ok(false);
+                }
                 self.bot_input_at = Some((Instant::now(), (rx, ry)));
-                Ok(())
+                Ok(true)
             }
 
             pub fn user_idle_for(&self) -> Duration {
@@ -3913,18 +4008,24 @@ pub mod screen {
                 let b = self.client_bounds()?;
                 let pt = CGPoint::new(b.origin.x + x as f64, b.origin.y + y as f64);
                 let pid = self.info()?.pid;
+                // What to put back if the click is called off at the last moment.
+                let home = cursor();
+                let mut prev = None;
                 // If something covers the spot, bring the game to the front first.
                 if covered(self.id, pid, pt) {
+                    prev = active_pid()
+                        .filter(|&p| i64::from(p) != pid)
+                        .and_then(|p| running(p.into()));
                     set_frontmost(pid, Duration::from_secs(2));
                     std::thread::sleep(Duration::from_millis(300));
                     if covered(self.id, pid, pt) {
                         return Err("Another window is covering Shop Titans.".into());
                     }
                 }
-                let post = |ty: CGEventType| -> Result<(), String> {
+                let post = |ty: CGEventType, at: CGPoint| -> Result<(), String> {
                     let src = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
                         .map_err(|_| "Couldn't create a mouse event source.")?;
-                    let ev = CGEvent::new_mouse_event(src, ty, pt, CGMouseButton::Left).map_err(
+                    let ev = CGEvent::new_mouse_event(src, ty, at, CGMouseButton::Left).map_err(
                         |_| {
                             "Couldn't create a mouse event. Allow coinKeeper under \
                                   System Settings > Privacy & Security > Accessibility."
@@ -3933,11 +4034,25 @@ pub mod screen {
                     ev.post(CGEventTapLocation::HID);
                     Ok(())
                 };
-                post(CGEventType::MouseMoved)?;
+                post(CGEventType::MouseMoved, pt)?;
                 std::thread::sleep(Duration::from_millis(30));
-                post(CGEventType::LeftMouseDown)?;
+                // Bringing the game forward can take a while: last chance to call the click
+                // off. Then the app that was active comes back and so does the cursor.
+                if let Err(e) = guard.cancelled() {
+                    if let Some(prev) = prev.filter(|a| !a.isTerminated()) {
+                        let p = prev.processIdentifier();
+                        activate(&prev, || active_pid() == Some(p));
+                    }
+                    if let Some(home) = home {
+                        post(CGEventType::MouseMoved, home)?;
+                        // That move was the bot, not the user.
+                        self.bot_input_at = Some((Instant::now(), home));
+                    }
+                    return Err(e);
+                }
+                post(CGEventType::LeftMouseDown, pt)?;
                 std::thread::sleep(Duration::from_millis(60));
-                post(CGEventType::LeftMouseUp)?;
+                post(CGEventType::LeftMouseUp, pt)?;
                 self.bot_input_at = Some((Instant::now(), pt));
                 Ok(())
             }

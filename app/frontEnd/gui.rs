@@ -1290,7 +1290,11 @@ impl App {
                         "Starting at shop level",
                         "The market isn't worth it (or unlocked) before this level.",
                         |ui| {
-                            ui.add(egui::DragValue::new(&mut s.market_level).range(1..=100));
+                            ui.add(
+                                egui::DragValue::new(&mut s.market_level)
+                                    .update_while_editing(false)
+                                    .range(1..=100),
+                            );
                         },
                     );
                 });
@@ -1386,6 +1390,7 @@ impl App {
                     |ui| {
                         ui.add(
                             egui::DragValue::new(&mut s.tick_ms)
+                                .update_while_editing(false)
                                 .range(10..=100)
                                 .speed(10)
                                 .suffix(" ms"),
@@ -1399,6 +1404,7 @@ impl App {
                     |ui| {
                         ui.add(
                             egui::DragValue::new(&mut s.click_delay_ms)
+                                .update_while_editing(false)
                                 .range(0..=5_000)
                                 .speed(5)
                                 .suffix(" ms"),
@@ -1412,6 +1418,7 @@ impl App {
                     |ui| {
                         ui.add(
                             egui::DragValue::new(&mut s.click_jitter_ms)
+                                .update_while_editing(false)
                                 .range(0..=2_000)
                                 .speed(5)
                                 .suffix(" ms"),
@@ -1425,6 +1432,7 @@ impl App {
                     |ui| {
                         ui.add(
                             egui::DragValue::new(&mut s.launch_timeout_secs)
+                                .update_while_editing(false)
                                 .range(15..=900)
                                 .suffix(" s"),
                         );
@@ -1437,6 +1445,7 @@ impl App {
                     |ui| {
                         ui.add(
                             egui::DragValue::new(&mut s.stuck_restart_secs)
+                                .update_while_editing(false)
                                 .range(0..=3_600)
                                 .suffix(" s"),
                         );
@@ -1454,7 +1463,11 @@ impl App {
                      counts as frozen, for \"Restart the game if stuck\". Raise it if animations \
                      stop the game from ever counting as stuck.",
                     |ui| {
-                        ui.add(egui::DragValue::new(&mut s.pixel_tolerance).range(0..=128));
+                        ui.add(
+                            egui::DragValue::new(&mut s.pixel_tolerance)
+                                .update_while_editing(false)
+                                .range(0..=128),
+                        );
                     },
                 );
             });

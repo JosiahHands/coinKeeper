@@ -11,7 +11,9 @@
 //! The loop never sleeps a fixed time after acting: once it clicks, it keeps capturing until
 //! the game visibly reacts (the area around the click or the whole picture changes), then
 //! reads the new screen as soon as its buttons hold still. Nothing happening on screen means
-//! a short poll ([`MAX_POLL`]). Counters in [`BotStats`] only count clicks the game reacted to.
+//! a short poll ([`MAX_POLL`]). Counters in [`BotStats`] only count clicks the game reacted to;
+//! a sale or collect only once the screen after it shows it went through (a popup saying no,
+//! such as "Item Locked", is a reaction but no sale).
 //!
 //! The thread checks the stop flag between every step and sleeps in short slices, so
 //! [`Bot::stop`] returns within about one frame.
@@ -211,17 +213,29 @@ impl Ctl {
         self.shared.settings_rev.load(Ordering::Relaxed)
     }
 
-    /// The user picked a play mode other than `mode` since settings revision `rev`.
-    fn mode_changed(&self, rev: u64, mode: PlayMode) -> bool {
-        self.settings_rev() != rev && lock(&self.shared.settings).mode != mode
+    /// The user wants a play mode other than `mode`, the one the window is attached in.
+    fn mode_changed(&self, mode: PlayMode) -> bool {
+        lock(&self.shared.settings).mode != mode
     }
 
     /// Wait out the click delay since `last_click` plus `jitter` (per mille of the random
     /// extra wait). Re-reads both settings while waiting, so a new value applies at once.
-    /// Returns false if stopping.
-    fn click_gap(&self, last_click: Option<Instant>, jitter: u64) -> bool {
+    /// Gives up when stopping, or when the user wants a play mode other than `mode` (the
+    /// click decided on is then dropped, and the window re-attached first).
+    fn click_gap(
+        &self,
+        last_click: Option<Instant>,
+        jitter: u64,
+        mode: PlayMode,
+    ) -> Result<(), Press> {
         let start = Instant::now();
-        while !self.stopped() {
+        loop {
+            if self.stopped() {
+                return Err(Press::Stopped);
+            }
+            if self.mode_changed(mode) {
+                return Err(Press::ModeChanged);
+            }
             let (delay, extra) = {
                 let s = lock(&self.shared.settings);
                 (s.click_delay_ms, s.click_jitter_ms * jitter / 1000)
@@ -230,11 +244,10 @@ impl Ctl {
             let due = after + Duration::from_millis(extra);
             let now = Instant::now();
             if now >= due {
-                return true;
+                return Ok(());
             }
             std::thread::sleep((due - now).min(Duration::from_millis(20)));
         }
-        false
     }
 
     /// Sleep up to `d`, waking early when asked to stop. Returns false if stopping.
@@ -389,34 +402,48 @@ fn connect<G: Game>(game: &mut G, ctl: &Ctl) -> Result<G::Window, BotStatus> {
     }
 }
 
+/// How [`switch_mode`] went.
+enum Switch<W> {
+    /// Attached for the new mode.
+    Done(W),
+    /// The game window is still open but refused to attach for the new mode (why): the old
+    /// window, to try again later with.
+    Refused(W, String),
+}
+
 /// Play on in `mode` (the user switched mid-session): attach to the game window afresh for
-/// it, without restarting anything. If that fails while the window is still open, keep
-/// playing as before and say why; if the window is gone, find (or start) the game again.
+/// it, without restarting anything. If the window is gone, find (or start) the game again.
 fn switch_mode<G: Game>(
     game: &mut G,
     ctl: &Ctl,
     screen: G::Window,
     mode: PlayMode,
-) -> Result<G::Window, BotStatus> {
+) -> Result<Switch<G::Window>, BotStatus> {
     match game.attach(mode) {
         Ok(s) => {
             ctl.log(format!("Now playing in {} mode", mode.name()));
-            Ok(s)
+            Ok(Switch::Done(s))
         }
-        Err(e) if screen.is_open() => {
-            ctl.log(format!(
-                "Couldn't switch to {} mode ({e}); still playing in {} mode",
-                mode.name(),
-                screen.mode().name()
-            ));
-            Ok(screen)
-        }
+        Err(e) if screen.is_open() => Ok(Switch::Refused(screen, e)),
         Err(_) => {
             drop(screen);
-            connect(game, ctl)
+            connect(game, ctl).map(Switch::Done)
         }
     }
 }
+
+/// A play-mode switch the game window refused: which mode, when to try again, and the wait
+/// before that try (doubled after each refusal, up to [`SWITCH_RETRY_MAX`]).
+struct SwitchRetry {
+    mode: PlayMode,
+    next: Instant,
+    wait: Duration,
+}
+
+/// After a refused play-mode switch, try again after this long, then twice as long each time,
+/// up to the max.
+const SWITCH_RETRY_FIRST: Duration = Duration::from_millis(500);
+const SWITCH_RETRY_MAX: Duration = Duration::from_secs(30);
 
 /// How long to wait between looks while nothing happens.
 fn poll_every(settings: &Settings) -> Duration {
@@ -467,6 +494,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
     let mut frame_id = 0u64;
     // The last frame read, waiting to be shown once the bot acts on it (see `publish_preview`).
     let mut staged: Option<Preview> = None;
+    let mut retry: Option<SwitchRetry> = None;
 
     while !ctl.stopped() {
         // Settings changed in the GUI take effect now, mid-session.
@@ -474,9 +502,57 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
             (rev, settings) = ctl.settings();
             brain.set_settings(settings.clone());
             stuck.configure(&settings);
+        }
+
+        // The user picked another play mode: attach to the window for it. While the window
+        // refuses, try again now and then, and click nothing in the old mode meanwhile.
+        if screen.mode() == settings.mode {
+            retry = None;
+        } else {
+            let now = Instant::now();
+            let fresh = retry.as_ref().is_none_or(|r| r.mode != settings.mode);
+            if fresh || retry.as_ref().is_some_and(|r| now >= r.next) {
+                match switch_mode(game, ctl, screen, settings.mode)? {
+                    Switch::Done(s) => {
+                        screen = s;
+                        capture_errors = 0;
+                        if retry.take().is_some() {
+                            // The picture went unwatched meanwhile: start the frozen-screen
+                            // clock and the click tracking over.
+                            stuck = Stuck::new(&settings);
+                            (pending, last) = (None, None);
+                        }
+                    }
+                    Switch::Refused(s, e) => {
+                        let old = s.mode();
+                        screen = s;
+                        let wait = match &retry {
+                            Some(r) if !fresh => (r.wait * 2).min(SWITCH_RETRY_MAX),
+                            _ => {
+                                ctl.log(format!(
+                                    "Couldn't switch to {} mode ({e}); trying again, and not \
+                                     clicking in {} mode meanwhile",
+                                    settings.mode.name(),
+                                    old.name()
+                                ));
+                                SWITCH_RETRY_FIRST
+                            }
+                        };
+                        retry = Some(SwitchRetry {
+                            mode: settings.mode,
+                            next: now + wait,
+                            wait,
+                        });
+                    }
+                }
+            }
             if screen.mode() != settings.mode {
-                screen = switch_mode(game, ctl, screen, settings.mode)?;
-                capture_errors = 0;
+                ctl.set(BotStatus::Running(format!(
+                    "Switching to {} mode",
+                    settings.mode.name()
+                )));
+                ctl.sleep(poll_every(&settings));
+                continue;
             }
         }
 
@@ -541,7 +617,11 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
         if let Some(p) = &pending {
             if thumb.reacted(&p.before, p.at) {
                 brain.reacted(p.work_at);
-                report(ctl, p.intent, &p.why);
+                // A sale or collect counts only once the brain saw it go through (a popup
+                // saying no is a reaction too); see `Brain::take_done`.
+                if !p.intent.finishes() {
+                    report(ctl, p.intent, &p.why);
+                }
                 pending = None;
             } else if seen_at.duration_since(p.sent) >= REACT_TIMEOUT {
                 ctl.log(format!("No reaction to: {}", p.why));
@@ -579,6 +659,12 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
 
         // decide
         let action = brain.decide(&reading, seen_at);
+        for note in brain.take_notes() {
+            ctl.log(note);
+        }
+        if let Some(intent) = brain.take_done() {
+            report(ctl, intent, "");
+        }
         let took = seen_at.elapsed();
         rate.tick(seen_at);
         ctl.stats(|s| {
@@ -595,12 +681,20 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
             Action::Click { at, why, intent } => {
                 ctl.set(BotStatus::Running(why.clone()));
                 // Click no faster than a person would, with a little randomness.
-                if !ctl.click_gap(last_click, rng.below(1001)) {
-                    break;
+                match ctl.click_gap(last_click, rng.below(1001), screen.mode()) {
+                    Ok(()) => {}
+                    Err(Press::Stopped) => break,
+                    Err(_) => {
+                        // The user picked another play mode while the click waited: drop it;
+                        // the next step re-attaches and looks again.
+                        brain.click_failed();
+                        last = None;
+                        continue;
+                    }
                 }
                 let (x, y) = to_window(at, reading.size, &frame, &mut rng);
                 let recheck = Recheck::new(&frame, reading.size, at);
-                match press(&mut screen, ctl, rev, (x, y), &recheck) {
+                match press(&mut screen, ctl, (x, y), &recheck) {
                     Err(Press::Stopped) => break,
                     Err(Press::ModeChanged) => {
                         // Nothing was pressed; the next step re-attaches in the new mode and
@@ -671,9 +765,9 @@ enum Press {
     Failed(String),
 }
 
-/// Send the click at window pixel `xy`, unless the bot is stopping, the user picked another
-/// play mode since settings revision `rev`, or a fresh frame shows the target changed or
-/// something costly there. Every click goes through here.
+/// Send the click at window pixel `xy`, unless the bot is stopping, the user wants a play
+/// mode other than the window's, or a fresh frame shows the target changed or something
+/// costly there. Every click goes through here.
 ///
 /// [`Screen::click_checked`] asks whether to call the click off until the press (also while it
 /// waits for the user's mouse to be still) and runs `recheck` on a frame captured right before
@@ -681,12 +775,11 @@ enum Press {
 fn press<W: GameWindow>(
     screen: &mut W,
     ctl: &Ctl,
-    rev: u64,
     xy: (u32, u32),
     recheck: &Recheck,
 ) -> Result<(), Press> {
     let mode = screen.mode();
-    let cancel = || ctl.stopped() || ctl.mode_changed(rev, mode);
+    let cancel = || ctl.stopped() || ctl.mode_changed(mode);
     let mut held = None;
     let mut check = |fresh: &Frame| match recheck.check(fresh) {
         Ok(()) => true,
@@ -1089,6 +1182,33 @@ pub enum Intent {
     Recover,
 }
 
+impl Intent {
+    /// A click meant to get something done there and then (a sale, a collect, a claim). The
+    /// game reacting isn't enough to count it: a popup saying no ("Item Locked", "Missing
+    /// requirements") is a reaction too. It counts once [`Brain::decide`] sees the screen
+    /// after it ([`Brain::take_done`]).
+    pub fn finishes(self) -> bool {
+        self.sale()
+            || matches!(
+                self,
+                Intent::CollectCraft
+                    | Intent::Collect
+                    | Intent::Claim
+                    | Intent::Building
+                    | Intent::QuestCollect
+            )
+    }
+
+    /// A click on a customer's dialog that should sell (or hand over a gift, or change the
+    /// price).
+    fn sale(self) -> bool {
+        matches!(
+            self,
+            Intent::Sell | Intent::Surcharge | Intent::Discount | Intent::Gift
+        )
+    }
+}
+
 /// Default for [`Settings::discount_below_energy_pct`]: discount while energy is below this %.
 pub const DISCOUNT_BELOW_PCT: u8 = 25;
 /// Don't click the same spot again for this long unless the game reacted to the last click
@@ -1127,6 +1247,17 @@ const UNKNOWN_RESTART_AFTER: Duration = Duration::from_secs(2 * 60);
 const NOT_A_CUSTOMER_FOR: Duration = Duration::from_secs(5 * 60);
 /// ...when that close comes this soon after the tap.
 const NOT_A_CUSTOMER_WITHIN: Duration = Duration::from_secs(6);
+/// A click meant to get something done ([`Intent::finishes`]) whose screen after it doesn't
+/// settle into anything recognizable this long counts as not done.
+const OUTCOME_WAIT: Duration = Duration::from_secs(5);
+/// A click that opened a popup instead of getting its thing done, wanted again at the same
+/// spot this soon after (the popup closed, the same button back): it only ever opens that
+/// popup. Leave the spot alone this long.
+const LOOP_WITHIN: Duration = Duration::from_secs(60);
+const BLOCKED_FOR: Duration = Duration::from_secs(5 * 60);
+/// Turn a customer away once this many Sell (or Accept) presses the game reacted to haven't
+/// closed their dialog (whatever came up instead).
+const SALE_TRIES: u32 = 3;
 /// Where the tutorial text box sits (work space, from the top middle); clicking it shows
 /// the next line.
 fn text_box(size: (u32, u32)) -> (u32, u32) {
@@ -1250,6 +1381,21 @@ enum Timer {
     Market,
 }
 
+/// A click decided on, and the close button (X) showing when it was: once the game reacts,
+/// the screen after it tells whether it got its thing done (see [`Brain::judge`]).
+#[derive(Clone, Copy, Debug)]
+struct Try {
+    at: (u32, u32),
+    intent: Intent,
+    close: Option<(u32, u32)>,
+    /// When the screen after it was first looked at.
+    since: Option<Instant>,
+}
+
+fn near(a: (u32, u32), b: (u32, u32)) -> bool {
+    a.0.abs_diff(b.0) < 25 && a.1.abs_diff(b.1) < 25
+}
+
 /// The decision maker. Holds just enough memory to avoid hammering one spot and to
 /// walk multi-screen errands.
 pub struct Brain {
@@ -1281,6 +1427,26 @@ pub struct Brain {
     offer_next: Option<Instant>,
     /// The timer the last decision moved on, and its value before (see [`Brain::held`]).
     armed: Option<(Timer, Option<Instant>)>,
+    /// The last click decided on, until the game reacts to it.
+    decided: Option<Try>,
+    /// A click meant to get something done that the game reacted to, until the screen after
+    /// it shows whether it did.
+    attempt: Option<Try>,
+    /// Such a click that did: for the bot loop to count ([`Brain::take_done`]).
+    done: Option<Intent>,
+    /// Lines for the bot loop to log ([`Brain::take_notes`]).
+    notes: Vec<String>,
+    /// Such a click that opened a popup instead: where, what for, when.
+    refused: Option<((u32, u32), Intent, Instant)>,
+    /// Spots that only ever open such a popup, left alone for [`BLOCKED_FOR`].
+    blocked: Vec<((u32, u32), Instant)>,
+    /// The customer whose dialog is open can't be sold to (the game said no to the sale, or
+    /// it keeps not happening): turn them away. Cleared once the shop shows again.
+    unsellable: bool,
+    /// Sell or Accept presses the game reacted to since the shop last showed.
+    sale_tries: u32,
+    /// Surcharge or Discount didn't change the open dialog's price: just Sell.
+    plain_price: bool,
 }
 
 impl Brain {
@@ -1306,7 +1472,27 @@ impl Brain {
             goals_next: None,
             offer_next: None,
             armed: None,
+            decided: None,
+            attempt: None,
+            done: None,
+            notes: Vec::new(),
+            refused: None,
+            blocked: Vec::new(),
+            unsellable: false,
+            sale_tries: 0,
+            plain_price: false,
         }
+    }
+
+    /// A click the game reacted to that got its thing done (a sale, a collect...), to count;
+    /// see [`Intent::finishes`]. Taken once.
+    pub fn take_done(&mut self) -> Option<Intent> {
+        self.done.take()
+    }
+
+    /// What the brain found worth logging since last asked (e.g. a customer it can't sell to).
+    pub fn take_notes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notes)
     }
 
     /// Decide by `settings` from now on (the user changed them mid-session). Everything else
@@ -1322,6 +1508,7 @@ impl Brain {
             e.next = i;
         }
         self.tapped_bubble = None;
+        self.decided = None;
     }
 
     /// The click decided on for `at` was held back (the spot changed, or something costly is
@@ -1339,6 +1526,7 @@ impl Brain {
         self.errand = None;
         self.errand_undo = None;
         self.tapped_bubble = None;
+        self.decided = None;
         self.recent.push((at, now));
     }
 
@@ -1348,9 +1536,26 @@ impl Brain {
     }
 
     /// The game reacted to the click at `at`: the same spot may be clicked again straight
-    /// away (e.g. Sell for the next customer, the next line of a dialog).
+    /// away (e.g. Sell for the next customer, the next line of a dialog). A click meant to get
+    /// something done is judged by the next screen ([`Brain::decide`]).
     pub fn reacted(&mut self, at: (u32, u32)) {
         self.recent.retain(|&(p, _)| p != at);
+        let Some(d) = self.decided.take().filter(|d| d.at == at) else {
+            return;
+        };
+        if matches!(d.intent, Intent::Sell | Intent::Gift) {
+            self.sale_tries += 1;
+            if self.sale_tries >= SALE_TRIES && !self.unsellable {
+                self.unsellable = true;
+                self.notes.push(format!(
+                    "Pressed Sell {SALE_TRIES} times and the customer is still there; turning \
+                     them away"
+                ));
+            }
+        }
+        if d.intent.finishes() {
+            self.attempt = Some(d);
+        }
     }
 
     /// Nothing has made sense on screen for so long that the game should be restarted.
@@ -1377,6 +1582,13 @@ impl Brain {
         self.tapped_bubble = None;
         self.not_customers.clear();
         self.recent.clear();
+        self.decided = None;
+        self.attempt = None;
+        self.refused = None;
+        self.blocked.clear();
+        self.unsellable = false;
+        self.sale_tries = 0;
+        self.plain_price = false;
     }
 
     /// The bot is about to close something: if a bubble tap just opened it, that bubble
@@ -1389,11 +1601,71 @@ impl Brain {
         }
     }
 
+    /// Leave the spot `at` alone for now: clicked a moment ago (without the game reacting),
+    /// or it only ever opens a popup saying no ([`BLOCKED_FOR`]).
     fn cooling(&self, at: (u32, u32), now: Instant) -> bool {
-        self.recent.iter().any(|&(p, t)| {
-            now.duration_since(t) < CLICK_COOLDOWN
-                && p.0.abs_diff(at.0) < 25
-                && p.1.abs_diff(at.1) < 25
+        self.recent
+            .iter()
+            .any(|&(p, t)| now.duration_since(t) < CLICK_COOLDOWN && near(p, at))
+            || blocked_at(&self.blocked, at, now)
+    }
+
+    /// Look at the screen after a click meant to get something done (see [`Intent::finishes`]):
+    /// did it? A popup that wasn't there before (a new close button, the customer's dialog
+    /// gone) means the game said no: the sale or collect didn't happen. Otherwise it counts
+    /// once the screen shows something known (for a Sell or Accept: once the dialog is gone).
+    fn judge(&mut self, r: &Reading, now: Instant) {
+        if r.shop {
+            // Back in the shop: whoever couldn't be sold to has left.
+            self.unsellable = false;
+            self.plain_price = false;
+            self.sale_tries = 0;
+        }
+        let Some(mut a) = self.attempt.take() else {
+            return;
+        };
+        let since = *a.since.get_or_insert(now);
+        let late = now.duration_since(since) >= OUTCOME_WAIT;
+        let popup = !r.selling()
+            && r.button(Button::Close)
+                .is_some_and(|x| a.close.is_none_or(|c| !near(c, x)));
+        if popup || (late && !r.recognized()) {
+            self.refused = Some((a.at, a.intent, now));
+            if a.intent.sale() && !self.unsellable {
+                self.unsellable = true;
+                self.notes.push(
+                    "The game won't make that sale (the item is locked, or missing \
+                     requirements); turning the customer away"
+                        .into(),
+                );
+            }
+            return;
+        }
+        // A sale is done once its dialog is gone; a new price once its button greyed out.
+        let unsettled = !r.recognized()
+            || match a.intent {
+                Intent::Sell | Intent::Gift => r.selling(),
+                Intent::Surcharge => r.button(Button::Surcharge).is_some(),
+                Intent::Discount => r.button(Button::Discount).is_some(),
+                _ => false,
+            };
+        if unsettled {
+            if !late {
+                self.attempt = Some(a);
+            } else if matches!(a.intent, Intent::Surcharge | Intent::Discount) {
+                // The price didn't change: sell this customer at the asking price.
+                self.plain_price = true;
+            }
+            return;
+        }
+        self.done = Some(a.intent);
+    }
+
+    /// Clicking `at` for `intent` would repeat a click that just opened a popup instead of
+    /// getting its thing done (the popup closed, the same button back in the same place).
+    fn repeats_refused(&self, at: (u32, u32), intent: Intent, now: Instant) -> bool {
+        self.refused.is_some_and(|(p, i, t)| {
+            i == intent && !intent.sale() && near(p, at) && now.duration_since(t) < LOOP_WITHIN
         })
     }
 
@@ -1433,7 +1705,40 @@ impl Brain {
         });
     }
 
+    /// What to do on the screen `r`, seen at `now`.
     pub fn decide(&mut self, r: &Reading, now: Instant) -> Action {
+        self.judge(r, now);
+        self.blocked
+            .retain(|&(_, t)| now.duration_since(t) < BLOCKED_FOR);
+        let mut action = self.choose(r, now);
+        // The same click that just opened a popup saying no, offered again: it would loop.
+        // Leave that spot alone and choose again. (A customer that can't be sold to is turned
+        // away instead, see `serve`.)
+        if let Action::Click { at, intent, .. } = action
+            && self.repeats_refused(at, intent, now)
+        {
+            self.held(at, now);
+            self.blocked.push((at, now));
+            self.refused = None;
+            self.notes.push(format!(
+                "That button only opens a popup saying no; leaving it alone for {} min ({intent:?})",
+                BLOCKED_FOR.as_secs() / 60
+            ));
+            action = self.choose(r, now);
+        }
+        self.decided = match action {
+            Action::Click { at, intent, .. } => Some(Try {
+                at,
+                intent,
+                close: r.button(Button::Close),
+                since: None,
+            }),
+            Action::Wait(_) => None,
+        };
+        action
+    }
+
+    fn choose(&mut self, r: &Reading, now: Instant) -> Action {
         self.errand_undo = None;
         self.armed = None;
         self.recent
@@ -1757,6 +2062,23 @@ impl Brain {
 
     /// Choose how to sell to the customer in the open sell dialog.
     fn serve(&mut self, r: &Reading, now: Instant) -> Action {
+        // The game won't make this sale (it said no with a popup, whose Market, Craft or
+        // Unlock buttons are never pressed), or Sell keeps not working: turn them away
+        // rather than press Sell forever.
+        if self.unsellable {
+            self.no_sell_since = None;
+            return match r.button(Button::Refuse) {
+                Some(at) if !self.cooling(at, now) => {
+                    self.refuse_asked = Some(now);
+                    Action::Click {
+                        at,
+                        why: "Turning away a customer I can't sell to".into(),
+                        intent: Intent::Refuse,
+                    }
+                }
+                _ => Action::Wait("Waiting to turn away a customer I can't sell to".into()),
+            };
+        }
         // A customer bringing a free gift: take it.
         if let Some(at) = r.button(Button::Accept) {
             self.no_sell_since = None;
@@ -1786,9 +2108,17 @@ impl Brain {
             };
         }
         self.no_sell_since = None;
+        // Surcharge or Discount was just pressed: wait for the new price (the button greying
+        // out) rather than press it again while it fades.
+        if self
+            .attempt
+            .is_some_and(|a| matches!(a.intent, Intent::Surcharge | Intent::Discount))
+        {
+            return Action::Wait("Waiting for the new price".into());
+        }
         let threshold = self.settings.surcharge_at_energy_pct;
         let energy = r.energy_pct;
-        let lit = |b| r.button(b).is_some();
+        let lit = |b| !self.plain_price && r.button(b).is_some();
         let (button, why, intent) = match energy {
             Some(e) if threshold > 0 && e >= threshold && lit(Button::Surcharge) => (
                 Button::Surcharge,
@@ -1833,7 +2163,10 @@ impl Brain {
                 self.craft_next = Some(now + NOTHING_TO_CRAFT_WAIT);
                 return None;
             }
-            if let Some(at) = r.button(s.button) {
+            let showing = r
+                .button(s.button)
+                .filter(|&at| !blocked_at(&self.blocked, at, now));
+            if let Some(at) = showing {
                 self.errand_undo = Some(e.next);
                 if s.intent == Intent::QuestStart {
                     // A party is on its way: more may be free, no need to wait.
@@ -1870,6 +2203,13 @@ impl Brain {
             return Some(Action::Wait(format!("{}...", e.name)));
         }
     }
+}
+
+/// Is `at` near a spot in `blocked` (spots left alone, and since when) that is still blocked?
+fn blocked_at(blocked: &[((u32, u32), Instant)], at: (u32, u32), now: Instant) -> bool {
+    blocked
+        .iter()
+        .any(|&(p, t)| now.duration_since(t) < BLOCKED_FOR && near(p, at))
 }
 
 /// Does the tutorial arrow point at this bubble?

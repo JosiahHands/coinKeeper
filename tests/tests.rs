@@ -296,6 +296,12 @@ mod bot {
     //! - item_received_960x540: "ITEM RECEIVED!" (a gift's content) with OK at the bottom.
     //! - crafts_ready_960x540: the shop with all four crafting slots "Ready" (green slots;
     //!   the Craft badge shows "+", buying a slot with gems, which is never tapped).
+    //!
+    //! Kept in pieces (see `PIECES`), captured at 1600x900 in Background mode:
+    //! - sell_hero_960x540: a hero's sell dialog (Refuse, Sell, Wait) for a Warrior Helmet the
+    //!   game won't sell.
+    //! - missing_requirements_960x540: what Sell there brings up: "Missing requirements - 1/1"
+    //!   with Market and Craft (never pressed) and a red X, over that dialog.
 
     use coinkeeper::bot::vision::{
         self, Bubble, BubbleKind, Button, Canvas, Dir, Image, Library, Reading, Rect, parse_amount,
@@ -361,6 +367,8 @@ mod bot {
         ("big_hud_960x540", 19018, 0, 430, 220, 110),
         ("worker_levelup_960x540", 19128, 240, 120, 440, 310),
         ("market_trade_done_960x540", 19438, 340, 150, 285, 265),
+        ("sell_hero_960x540", 19703, 250, 170, 460, 265),
+        ("missing_requirements_960x540", 19968, 250, 170, 460, 265),
     ];
 
     pub(super) fn fixture(name: &str) -> Image {
@@ -1247,6 +1255,213 @@ mod bot {
         assert_eq!(click(b.decide(&warning, late)).1, Intent::Close);
     }
 
+    #[test]
+    fn reads_the_popup_that_refuses_a_sale() {
+        let dialog = read("sell_hero_960x540.png");
+        assert!(dialog.selling());
+        assert!(near(dialog.button(Button::Sell).unwrap(), (601, 346), 6));
+        assert!(near(dialog.button(Button::Refuse).unwrap(), (316, 346), 6));
+        // "Missing requirements" covers Sell and Refuse: only its X is seen (its Market and
+        // Craft buttons are nothing the bot knows).
+        let popup = read("missing_requirements_960x540.png");
+        assert!(!popup.selling(), "{:?}", popup.buttons);
+        assert_eq!(popup.buttons.len(), 1, "{:?}", popup.buttons);
+        assert!(near(popup.button(Button::Close).unwrap(), (609, 192), 6));
+    }
+
+    /// Decide on `r` and click as the bot loop would: sent, and the game reacted.
+    fn act(b: &mut Brain, r: &Reading, now: Instant) -> ((u32, u32), Intent) {
+        match b.decide(r, now) {
+            Action::Click { at, intent, .. } => {
+                b.clicked(at, now);
+                b.reacted(at);
+                (at, intent)
+            }
+            other => panic!("expected a click, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_customer_the_game_wont_sell_to_is_turned_away_not_sold_to_forever() {
+        let dialog = read("sell_hero_960x540.png");
+        let popup = read("missing_requirements_960x540.png");
+        let warning = read("refuse_warning_1600x900.png");
+        let shop = read("craft_running_1280x673.png");
+        let mut b = real_brain(Settings::default());
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_millis(500 * n);
+
+        let (at, intent) = act(&mut b, &dialog, s(0));
+        assert_eq!(intent, Intent::Sell);
+        assert!(near(at, (601, 346), 6));
+        // The game says no: no sale, the popup is closed with its X...
+        let (at, intent) = act(&mut b, &popup, s(1));
+        assert_eq!(b.take_done(), None, "a refused sale was counted");
+        assert!(
+            b.take_notes()
+                .iter()
+                .any(|n| n.contains("turning the customer away"))
+        );
+        assert_eq!(intent, Intent::Close);
+        assert!(near(at, (609, 192), 6));
+        // ...and back on the dialog, the customer is turned away instead of Sell again.
+        let (at, intent) = act(&mut b, &dialog, s(2));
+        assert_eq!(intent, Intent::Refuse);
+        assert!(near(at, (316, 346), 6));
+        assert_eq!(act(&mut b, &warning, s(3)).1, Intent::ConfirmRefuse);
+        assert_eq!(b.take_done(), None);
+        // The shop again: the next customer is sold to as usual.
+        b.decide(&shop, s(4));
+        assert_eq!(act(&mut b, &dialog, s(5)).1, Intent::Sell);
+        assert_eq!(b.take_done(), None, "not sold yet");
+        b.decide(&shop, s(6));
+        assert_eq!(b.take_done(), Some(Intent::Sell));
+    }
+
+    #[test]
+    fn a_sale_counts_once_the_dialog_is_gone() {
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_millis(500 * n);
+        let blank = Reading {
+            size: (960, 540),
+            ..Reading::default()
+        };
+        let shop = read("craft_running_1280x673.png");
+        let mut b = real_brain(Settings::default());
+        assert_eq!(
+            act(&mut b, &read("sell_hero_960x540.png"), s(0)).1,
+            Intent::Sell
+        );
+        // The dialog fading out isn't the sale yet; the shop showing is.
+        b.decide(&blank, s(1));
+        assert_eq!(b.take_done(), None);
+        b.decide(&shop, s(2));
+        assert_eq!(b.take_done(), Some(Intent::Sell));
+        assert_eq!(b.take_done(), None, "counted once");
+
+        // A discount changes the price: it counts as the dialog stays, Discount greyed out.
+        let mut b = real_brain(Settings {
+            discount_below_energy_pct: 50,
+            ..Settings::default()
+        });
+        let (_, intent) = act(&mut b, &read("sell_1280x673.png"), s(0));
+        assert_eq!(intent, Intent::Discount);
+        b.decide(&read("sell_discounted_1280x673.png"), s(1));
+        assert_eq!(b.take_done(), Some(Intent::Discount));
+
+        // Surcharge still lit right after it (greying out): wait, don't press it again; count
+        // it once it is grey. One that never greys out: sell at the asking price.
+        let surcharge = || Settings {
+            surcharge_at_energy_pct: 10,
+            ..Settings::default()
+        };
+        let lit = read("sell_1280x673.png");
+        let mut b = real_brain(surcharge());
+        assert_eq!(act(&mut b, &lit, s(0)).1, Intent::Surcharge);
+        assert!(matches!(b.decide(&lit, s(1)), Action::Wait(_)));
+        assert_eq!(b.take_done(), None);
+        b.decide(&read("sell_discounted_1280x673.png"), s(2));
+        assert_eq!(b.take_done(), Some(Intent::Surcharge));
+        let mut b = real_brain(surcharge());
+        act(&mut b, &lit, s(0));
+        let mut next = b.decide(&lit, s(1));
+        for n in 2..20 {
+            next = b.decide(&lit, s(n));
+        }
+        assert!(
+            matches!(
+                &next,
+                Action::Click {
+                    intent: Intent::Sell,
+                    ..
+                }
+            ),
+            "{next:?}"
+        );
+        assert_eq!(b.take_done(), None);
+
+        // A sale whose screen after never makes sense doesn't count.
+        let mut b = real_brain(Settings::default());
+        act(&mut b, &read("sell_hero_960x540.png"), s(0));
+        for n in 1..30 {
+            b.decide(&blank, s(n));
+        }
+        assert_eq!(b.take_done(), None);
+    }
+
+    #[test]
+    fn sell_that_keeps_not_working_turns_the_customer_away() {
+        // Whatever comes up instead (here: nothing the bot knows, then the dialog again), the
+        // third Sell the game reacted to without the customer leaving is the last.
+        let dialog = read("sell_hero_960x540.png");
+        let mut b = real_brain(Settings::default());
+        let t0 = Instant::now();
+        let mut intents = vec![];
+        for n in 0..4 {
+            let now = t0 + Duration::from_secs(n);
+            intents.push(act(&mut b, &dialog, now).1);
+        }
+        assert_eq!(
+            intents,
+            [Intent::Sell, Intent::Sell, Intent::Sell, Intent::Refuse]
+        );
+        assert_eq!(b.take_done(), None);
+        assert!(!b.take_notes().is_empty());
+    }
+
+    #[test]
+    fn a_collect_that_only_opens_a_popup_is_left_alone() {
+        // E.g. a finished craft that can't be collected: tapping "Ready" brings up a popup with
+        // an X, and closing it shows the same "Ready" again.
+        let ready = (846, 477);
+        let shop = Reading {
+            size: (960, 540),
+            shop: true,
+            buttons: vec![
+                (Button::City, (29, 507)),
+                (Button::Craft, (920, 500)),
+                (Button::CollectCraft, ready),
+            ],
+            ..Reading::default()
+        };
+        let popup = Reading {
+            size: (960, 540),
+            buttons: vec![(Button::Close, (609, 192))],
+            ..Reading::default()
+        };
+        let mut b = brain_with(Settings::default(), ALL);
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_millis(500 * n);
+        assert_eq!(act(&mut b, &shop, s(0)), (ready, Intent::CollectCraft));
+        assert_eq!(act(&mut b, &popup, s(1)).1, Intent::Close);
+        assert_eq!(
+            b.take_done(),
+            None,
+            "a collect that didn't happen was counted"
+        );
+        let again = b.decide(&shop, s(2));
+        assert!(
+            !matches!(again, Action::Click { at, .. } if near(at, ready, 25)),
+            "tapped the same Ready again: {again:?}"
+        );
+        assert!(
+            b.take_notes()
+                .iter()
+                .any(|n| n.contains("only opens a popup"))
+        );
+        // Still left alone a few minutes on, tried again later.
+        let later = b.decide(&shop, t0 + Duration::from_secs(4 * 60));
+        assert!(!matches!(later, Action::Click { at, .. } if near(at, ready, 25)));
+        let much_later = b.decide(&shop, t0 + Duration::from_secs(6 * 60));
+        assert!(matches!(much_later, Action::Click { at, .. } if at == ready));
+
+        // A collect that works isn't blocked: the shop shows next, and it counts.
+        let mut b = brain_with(Settings::default(), ALL);
+        act(&mut b, &shop, s(0));
+        b.decide(&shop, s(1));
+        assert_eq!(b.take_done(), Some(Intent::CollectCraft));
+    }
+
     /// What the shipped templates make of `name`: where it clicks and what for.
     fn real_click(name: &str) -> ((u32, u32), Intent) {
         match real_brain(Settings::default()).decide(&read(name), Instant::now()) {
@@ -2006,8 +2221,12 @@ mod live_settings {
     }
 
     struct Fake {
-        /// What the game shows (black for a moment after each press, so presses register).
-        screen: Frame,
+        /// What the game shows: each press moves on to the next of these (after the last, the
+        /// first again), black for a moment in between so presses register.
+        screens: Vec<Frame>,
+        shown: std::sync::atomic::AtomicUsize,
+        /// Attaching for this play mode is refused while the window stays open.
+        refuse: Mutex<Option<PlayMode>>,
         seen: Mutex<Seen>,
         /// Held by a press from its last look at `cancel` until it is recorded; a test holds it
         /// while changing settings, so every press is clearly before or after the change.
@@ -2025,8 +2244,14 @@ mod live_settings {
 
     impl FakeGame {
         fn new(screen: Frame) -> Self {
+            Self::script_of(vec![screen])
+        }
+
+        fn script_of(screens: Vec<Frame>) -> Self {
             Self(Arc::new(Fake {
-                screen,
+                screens,
+                shown: Default::default(),
+                refuse: Mutex::default(),
                 seen: Mutex::default(),
                 press: Mutex::default(),
                 open: AtomicBool::new(true),
@@ -2037,16 +2262,24 @@ mod live_settings {
         }
 
         fn showing(name: &str) -> Self {
-            let img: Image = fixture(name);
-            Self::new(Frame {
-                width: img.w,
-                height: img.h,
-                rgba: img
-                    .px
-                    .iter()
-                    .flat_map(|p| [p[0], p[1], p[2], 255])
-                    .collect(),
-            })
+            Self::script(&[name])
+        }
+
+        /// Showing the screenshots `names`, the next one after each press.
+        fn script(names: &[&str]) -> Self {
+            let frame = |name: &str| {
+                let img: Image = fixture(name);
+                Frame {
+                    width: img.w,
+                    height: img.h,
+                    rgba: img
+                        .px
+                        .iter()
+                        .flat_map(|p| [p[0], p[1], p[2], 255])
+                        .collect(),
+                }
+            };
+            Self::script_of(names.iter().map(|n| frame(n)).collect())
         }
 
         fn seen(&self) -> Seen {
@@ -2066,6 +2299,9 @@ mod live_settings {
         fn attach(&mut self, mode: PlayMode) -> Result<FakeWindow, String> {
             if !self.0.open.load(Ordering::SeqCst) {
                 return Err("not running".into());
+            }
+            if *self.0.refuse.lock().unwrap() == Some(mode) {
+                return Err(format!("{} mode refused", mode.name()));
             }
             self.0.seen.lock().unwrap().attached.push(mode);
             Ok(FakeWindow {
@@ -2107,7 +2343,8 @@ mod live_settings {
                 return Err("closed".into());
             }
             self.frames += 1;
-            let s = &self.fake.screen;
+            let screens = &self.fake.screens;
+            let s = &screens[self.fake.shown.load(Ordering::SeqCst) % screens.len()];
             let mut rgba = if self.blank_until.is_some_and(|t| Instant::now() < t) {
                 vec![0; s.rgba.len()]
             } else {
@@ -2157,6 +2394,7 @@ mod live_settings {
                 return Err(screen::CLICK_CANCELLED_ERR.into());
             }
             fake.seen.lock().unwrap().clicks.push(self.mode);
+            fake.shown.fetch_add(1, Ordering::SeqCst);
             self.blank_until = Some(Instant::now() + Duration::from_millis(300));
             Ok(())
         }
@@ -2182,8 +2420,9 @@ mod live_settings {
 
     #[test]
     fn sells_by_thresholds_changed_while_running() {
-        // A customer's sell dialog at 32% energy, every button usable.
-        let fake = FakeGame::showing("sell_1280x673");
+        // A customer's sell dialog at 32% energy, every button usable; after a press the shop
+        // (a sale counts once the dialog is gone), and after the next press a new customer.
+        let fake = FakeGame::script(&["sell_1280x673", "craft_running_1280x673"]);
         let mut s = Settings {
             surcharge_at_energy_pct: 0,
             discount_below_energy_pct: 0,
@@ -2217,6 +2456,121 @@ mod live_settings {
         let seen = fake.seen();
         assert_eq!(seen.attached, [PlayMode::Background], "re-attached");
         assert_eq!((seen.found.len(), seen.launches, seen.closes), (1, 0, 0));
+        bot.stop();
+    }
+
+    #[test]
+    fn a_sale_the_game_refuses_is_not_counted_and_does_not_loop() {
+        // Sell brings up "Missing requirements"; its X shows the dialog again; then Refuse, the
+        // warning, Yes, the shop; and the next customer the same again.
+        let fake = FakeGame::script(&[
+            "sell_hero_960x540",
+            "missing_requirements_960x540",
+            "sell_hero_960x540",
+            "refuse_warning_1600x900",
+            "craft_running_1280x673",
+        ]);
+        let bot = Bot::start_with(quick(), fake.clone());
+        wait_for("two customers turned away", || bot.stats().refused >= 2);
+        let st = bot.stats();
+        assert_eq!(st.customers_served, 0, "a refused sale was counted");
+        // Per customer: Sell, X, Refuse, Yes, and a tap in the shop. Never Sell again.
+        assert!(
+            fake.seen().clicks.len() <= 11,
+            "{} clicks",
+            fake.seen().clicks.len()
+        );
+        let log = bot.log();
+        assert!(!log.iter().any(|l| l.starts_with("Sold")), "{log:?}");
+        assert!(
+            log.iter()
+                .any(|l| l.starts_with("The game won't make that sale")),
+            "{log:?}"
+        );
+        bot.stop();
+    }
+
+    #[test]
+    fn a_refused_mode_switch_is_retried_without_clicking_in_the_old_mode() {
+        let fake = FakeGame::showing("sell_1280x673");
+        let mut s = Settings {
+            mode: PlayMode::Background,
+            ..quick()
+        };
+        let bot = Bot::start_with(s.clone(), fake.clone());
+        wait_for("clicks", || fake.seen().clicks.len() >= 2);
+        *fake.0.refuse.lock().unwrap() = Some(PlayMode::Idle);
+        let before = {
+            let _press = fake.0.press.lock().unwrap();
+            s.mode = PlayMode::Idle;
+            bot.update_settings(&s);
+            fake.seen().clicks.len()
+        };
+        std::thread::sleep(Duration::from_secs(2));
+        // An unrelated change meanwhile doesn't make the bot forget the switch either.
+        s.tick_ms = 50;
+        bot.update_settings(&s);
+        std::thread::sleep(Duration::from_secs(2));
+        assert_eq!(
+            fake.seen().clicks.len(),
+            before,
+            "clicked in Background mode while Idle was wanted"
+        );
+        assert_eq!(
+            bot.status(),
+            BotStatus::Running("Switching to Idle mode".into())
+        );
+
+        // The window lets the bot attach again: it plays on in Idle mode.
+        *fake.0.refuse.lock().unwrap() = None;
+        wait_for("Idle clicks", || fake.seen().clicks.len() >= before + 2);
+        let seen = fake.seen();
+        assert!(
+            seen.clicks[before..].iter().all(|m| *m == PlayMode::Idle),
+            "{:?}",
+            seen.clicks
+        );
+        assert_eq!(seen.attached, [PlayMode::Background, PlayMode::Idle]);
+        let log = bot.log();
+        let refused: Vec<_> = log
+            .iter()
+            .filter(|l| l.starts_with("Couldn't switch to Idle mode"))
+            .collect();
+        assert!(
+            refused.len() == 1 && !refused[0].ends_with(')'),
+            "one line for the refusals: {log:?}"
+        );
+        assert!(
+            log.iter().any(|l| l == "Now playing in Idle mode"),
+            "{log:?}"
+        );
+        bot.stop();
+    }
+
+    #[test]
+    fn a_mode_switch_cuts_a_long_click_delay_short() {
+        let fake = FakeGame::showing("sell_1280x673");
+        let mut s = Settings {
+            mode: PlayMode::Background,
+            click_delay_ms: 600_000,
+            ..quick()
+        };
+        let bot = Bot::start_with(s.clone(), fake.clone());
+        wait_for("the first click", || !fake.seen().clicks.is_empty());
+        std::thread::sleep(Duration::from_millis(500));
+        // The next click waits out its 10 minutes; switching mode doesn't.
+        s.mode = PlayMode::Idle;
+        bot.update_settings(&s);
+        let switched = Instant::now();
+        wait_for("Idle mode", || {
+            fake.seen().attached.contains(&PlayMode::Idle)
+        });
+        assert!(
+            switched.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            switched.elapsed()
+        );
+        assert_eq!(fake.seen().clicks, [PlayMode::Background]);
         bot.stop();
     }
 
@@ -2705,6 +3059,42 @@ mod screen {
                 assert_eq!(now.cursor, before.cursor, "the pointer wasn't put back");
             }
         }
+
+        /// Panics if the game still has the focus it took from the window focused at `before`
+        /// (an Idle click called off must give it back), unless that window refuses to be
+        /// activated from this process too: an elevated app's, like Deskflow's `DeskflowDesk`
+        /// while the pointer is on another PC. That case is only noted.
+        pub fn assert_focus_back(before: State) {
+            use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+            use windows::Win32::UI::WindowsAndMessaging::{
+                FindWindowW, GetWindowThreadProcessId, SetForegroundWindow,
+            };
+            use windows::core::w;
+            // SAFETY: plain window query.
+            let game =
+                unsafe { FindWindowW(w!("UnityWndClass"), w!("Shop Titans")) }.unwrap_or_default();
+            if before.focus == game || state().focus != game {
+                return;
+            }
+            // Try what the click tried: if it works from here, the click should have done it.
+            // SAFETY: valid handles; thread input is detached again right after.
+            let refocused = unsafe {
+                let me = GetCurrentThreadId();
+                let them = GetWindowThreadProcessId(game, None);
+                let attached = them != 0 && AttachThreadInput(me, them, true).as_bool();
+                let ok = SetForegroundWindow(before.focus).as_bool();
+                if attached {
+                    let _ = AttachThreadInput(me, them, false);
+                }
+                ok
+            };
+            assert!(!refocused, "the game kept the focus it took");
+            println!(
+                "note: the window focused before ({:?}) refuses activation from this process \
+                 (an elevated app's?), so the game keeps focus",
+                before.focus
+            );
+        }
     }
 
     #[cfg(not(windows))]
@@ -2719,6 +3109,8 @@ mod screen {
         pub fn assert_untouched(_before: State, _after: State) {}
 
         pub fn assert_pointer_home(_before: State) {}
+
+        pub fn assert_focus_back(_before: State) {}
     }
 
     /// Runs everywhere (CI): Background mode is either available or says why and points to Idle
@@ -3101,6 +3493,59 @@ mod screen {
         assert_eq!(seen, Some((w, h)), "the check gets a whole fresh frame");
         desktop::assert_untouched(state, desktop::state());
         desktop::assert_pointer_home(state);
+    }
+
+    /// `Screen::click_checked` on the real click paths (Idle, then Background) can be called off
+    /// right up to the press: a Stop that comes after the frame check passed, while the game is
+    /// being brought forward and the cursor moved, presses nothing, and focus and pointer are
+    /// put back (see `desktop::assert_focus_back` for a window that won't take focus back). The
+    /// cancel check turns true 10 ms after the frame check, so it gets past the
+    /// immediate re-check that follows it and only a check right before the press catches it
+    /// (every path waits at least 30 ms between the two). Idle mode waits until you've left
+    /// mouse and keyboard alone; nothing is clicked.
+    #[test]
+    #[ignore = "needs Shop Titans running; moves the real mouse once you're idle, presses nothing"]
+    fn click_checked_cancels_right_before_the_press() {
+        use std::cell::Cell;
+        for mode in [PlayMode::Idle, PlayMode::Background] {
+            let mut s = attach(mode);
+            let (w, h) = s.client_size().unwrap();
+            let ((x, y), _) = click_target(w, h);
+            let deadline = Instant::now() + Duration::from_secs(600);
+            let checked = Cell::new(None::<Instant>);
+            let (r, state) = loop {
+                assert!(Instant::now() < deadline, "{mode:?}: you never paused");
+                let state = desktop::state();
+                checked.set(None);
+                let r = s.click_checked(
+                    x,
+                    y,
+                    || {
+                        checked
+                            .get()
+                            .is_some_and(|t| t.elapsed() >= Duration::from_millis(10))
+                    },
+                    |_| {
+                        checked.set(Some(Instant::now()));
+                        true
+                    },
+                );
+                let waiting = [screen::USER_ACTIVE_ERR, screen::USER_BUSY_ERR];
+                if !r.as_ref().is_err_and(|e| waiting.contains(&e.as_str())) {
+                    break (r, state);
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            };
+            println!("{mode:?}: {r:?}");
+            assert_eq!(r, Err(screen::CLICK_CANCELLED_ERR.to_string()), "{mode:?}");
+            assert!(checked.get().is_some(), "{mode:?}: the check passed first");
+            match mode {
+                // Idle brings the game forward on the way to the press: that is undone.
+                PlayMode::Idle => desktop::assert_focus_back(state),
+                PlayMode::Background => desktop::assert_untouched(state, desktop::state()),
+            }
+            desktop::assert_pointer_home(state);
+        }
     }
 
     /// Windows: everything the user does while a Background click borrows the cursor is held
