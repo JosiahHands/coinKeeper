@@ -188,7 +188,6 @@ fn play(settings: &Settings, ctl: &Ctl) -> Result<(), BotStatus> {
             ctl.set(BotStatus::Running(
                 "The game looks frozen; restarting it".into(),
             ));
-            drop(screen);
             game::close().map_err(BotStatus::Error)?;
             screen = connect(settings, ctl)?;
             stuck = Stuck::new(settings);
