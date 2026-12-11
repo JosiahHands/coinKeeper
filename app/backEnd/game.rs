@@ -504,10 +504,38 @@ mod imp {
 pub mod screen {
     //! See the game window and click on it, in Background or Idle mode.
     //!
-    //! - **Background** never moves the user's mouse or changes which window has focus.
-    //!   Windows: Windows Graphics Capture + window messages posted to the game.
-    //!   Linux X11: XComposite + `XSendEvent`. macOS and Wayland: not possible, see
-    //!   [`background_supported`].
+    //! - **Background** plays while the user keeps using the PC: it never clicks anything but the
+    //!   game and never fights the user for the mouse. How it gets a click in depends on the OS
+    //!   ([`background_style`]): *seamless* (focus never changes) or a *brief focus hop*.
+    //!   - Windows (seamless): a persistent Windows Graphics Capture session; clicks are window messages
+    //!     sent to the game. Shop Titans (Unity) only acts on them while it believes it is the
+    //!     active app, and then reads the press position from the *real* cursor
+    //!     (`GetCursorPos`), so for one click (about two game frames, a few tens of ms) the
+    //!     game is told it is active and the cursor is lent to it, then put back. That only
+    //!     happens once the user's mouse has been still for [`BACKGROUND_STILL_FOR`] (and no
+    //!     button or modifier key is down), and while it lasts low-level mouse and keyboard
+    //!     hooks hold back anything the user does and replay it afterwards in order, each mouse
+    //!     event where they made it, so no click or key lands in the wrong place.
+    //!     Side effect: if another window covers that spot of the game, it sees the cursor
+    //!     hover over it for that moment (a mouse move, never a click).
+    //!   - Linux, game on its own X display (gamescope, Xephyr, Xvfb; seamless): there it is
+    //!     the only window, so XTEST clicks on that display can't reach the user's apps or focus.
+    //!   - macOS, and Linux with the game on the user's display (brief focus hop): Shop Titans
+    //!     only takes clicks while it's the active app, and there the only way to make it
+    //!     active is to really activate it. So once the user has paused for
+    //!     [`BACKGROUND_STILL_FOR`], their mouse and keyboard are held back, the game is
+    //!     activated (which also raises it), clicked with system-level input, and the
+    //!     previously active app is reactivated, all within about a tenth of a second; then the
+    //!     user's held keys, buttons and scrolls are replayed in order, each where their
+    //!     pointer was at the time, and the cursor goes where they left it (plus whatever they
+    //!     moved meanwhile). Nothing they type or click reaches the game: if their app can't
+    //!     be made active again, held input is dropped rather than replayed. macOS: an event
+    //!     tap holds input, `NSRunningApplication` activates (the accessibility API and System
+    //!     Events as fallbacks), `CGEvent`s click. Linux: XInput2 device grabs hold input,
+    //!     `_NET_ACTIVE_WINDOW` activates, XTEST clicks.
+    //!
+    //! [`Screen::click_checked`] is [`Screen::click`] that can be called off (a stop flag) and
+    //! re-validated against a fresh frame right before the press.
     //! - **Idle** uses the real mouse (brings the game to the front, moves the cursor, clicks) on
     //!   every OS, and reports [`Screen::user_active`] so the bot can pause while the user is
     //!   at the PC.
@@ -516,6 +544,7 @@ pub mod screen {
     //! borders), the same space as [`Frame`].
 
     use crate::types::PlayMode;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     /// One captured frame of the game window's client area, RGBA8.
@@ -544,16 +573,110 @@ pub mod screen {
 
     /// `Ok(())` if Background mode works on this machine, else the reason to show in the GUI.
     pub fn background_supported() -> Result<(), String> {
-        imp::background_supported()?;
-        // Tested live on Windows: capture works, but Shop Titans' Unity Input System ignores
-        // clicks posted to it while it isn't the focused app (see tests/tests.rs). Re-enable
-        // this mode once a click method that doesn't steal focus is proven.
-        Err(BACKGROUND_CLICKS_IGNORED.into())
+        imp::background_supported()
     }
 
-    /// Why Background mode is greyed out even where the OS could support it.
-    pub const BACKGROUND_CLICKS_IGNORED: &str = "Not available yet: Shop Titans ignores clicks \
-     sent to it while it's in the background. Use Idle mode, which plays while you're away.";
+    /// How Background mode gets a click into the game (see the module docs).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum BackgroundStyle {
+        /// The user's focus never changes (Windows; Linux with the game on its own X display).
+        Seamless,
+        /// Each click briefly activates the game and then the user's app again (macOS; Linux
+        /// with the game on the user's display).
+        FocusHop,
+    }
+
+    impl BackgroundStyle {
+        /// Short name for the GUI: `"seamless"` or `"brief focus hop"`.
+        pub fn label(self) -> &'static str {
+            match self {
+                Self::Seamless => "seamless",
+                Self::FocusHop => "brief focus hop",
+            }
+        }
+
+        /// One or two sentences the GUI can show next to Background mode.
+        pub fn describe(self) -> &'static str {
+            match self {
+                Self::Seamless => {
+                    "Clicks reach Shop Titans without changing which window you're using."
+                }
+                Self::FocusHop if cfg!(target_os = "linux") => {
+                    "Brief focus hop: for each click Shop Titans comes to the front for about a \
+                     tenth of a second, then your window is back; your mouse and keys are held \
+                     meanwhile and replayed after. For seamless clicks, run the game in \
+                     gamescope: set its Steam launch options to \
+                     `gamescope -W 1600 -H 900 -- %command%`."
+                }
+                Self::FocusHop => {
+                    "Brief focus hop: for each click Shop Titans comes to the front for about a \
+                     tenth of a second, then your app is back; your mouse and keys are held \
+                     meanwhile and replayed after."
+                }
+            }
+        }
+    }
+
+    /// How Background mode clicks on this machine; the GUI shows [`BackgroundStyle::label`] /
+    /// [`BackgroundStyle::describe`] next to the mode. On Linux it depends on where the game
+    /// runs right now (its own display or the user's), so it looks for the game window: call
+    /// it when showing the mode, not every frame.
+    pub fn background_style() -> BackgroundStyle {
+        imp::background_style()
+    }
+
+    /// Background mode: the user's mouse must have been still this long before a click borrows
+    /// the cursor for a moment.
+    pub const BACKGROUND_STILL_FOR: Duration = Duration::from_millis(250);
+
+    /// Background mode: how long [`Screen::click`] waits for the mouse to be still before it
+    /// gives up with [`USER_BUSY_ERR`] (the bot just tries again later).
+    pub const BACKGROUND_STILL_WAIT: Duration = Duration::from_secs(2);
+
+    /// Error text [`Screen::click`] returns in Background mode while the user is in the middle
+    /// of using the mouse (moving it, holding a button, playing something fullscreen).
+    pub const USER_BUSY_ERR: &str = "Waiting for a pause in your mouse use.";
+
+    /// Error text [`Screen::click_checked`] returns when its stop flag was set before the press.
+    pub const CLICK_CANCELLED_ERR: &str = "Click cancelled: stopping.";
+
+    /// Error text [`Screen::click_checked`] returns when its check rejected the fresh frame
+    /// taken right before the press (the game changed while the click waited).
+    pub const CLICK_STALE_ERR: &str = "Click skipped: the game changed before it was pressed.";
+
+    /// What a click checks on its way to the press: a stop flag, and a check of a fresh frame.
+    #[derive(Default)]
+    struct Guard<'a> {
+        stop: Option<&'a AtomicBool>,
+        check: Option<&'a mut dyn FnMut(&Frame) -> bool>,
+    }
+
+    impl Guard<'_> {
+        /// `Err(CLICK_CANCELLED_ERR)` once the stop flag is set.
+        fn cancelled(&self) -> Result<(), String> {
+            match self.stop {
+                Some(stop) if stop.load(Ordering::Relaxed) => Err(CLICK_CANCELLED_ERR.into()),
+                _ => Ok(()),
+            }
+        }
+
+        /// Right before the press: not stopped, and the caller's check passes on a frame
+        /// captured now.
+        fn confirm(
+            &mut self,
+            capture: impl FnOnce() -> Result<Frame, String>,
+        ) -> Result<(), String> {
+            self.cancelled()?;
+            if let Some(check) = self.check.as_mut() {
+                let frame = capture()?;
+                if !check(&frame) {
+                    return Err(CLICK_STALE_ERR.into());
+                }
+                self.cancelled()?;
+            }
+            Ok(())
+        }
+    }
 
     /// Handle to the running game window. Coordinates are relative to its client area.
     pub struct Screen {
@@ -579,15 +702,42 @@ pub mod screen {
             self.win.capture()
         }
 
-        /// Left-click at client coordinates. Background: posted to the game, the real mouse and
-        /// focus are untouched; refuses with [`POINTER_ON_GAME`] while the user's pointer is on the
-        /// game. Idle: real mouse; refuses with [`USER_ACTIVE_ERR`] while [`Self::user_active`]
-        /// so the bot never fights the user for the mouse.
-        ///
-        /// Known limit (Windows, Shop Titans build 26902291): the game's Unity Input System
-        /// ignores posted clicks while it isn't the focused app, so Background clicks are
-        /// delivered but have no effect. See `background_click_registers` in `tests/tests.rs`.
+        /// Left-click at client coordinates. Background: nothing but the game is clicked, and
+        /// focus is either never changed or only for a brief hop (see the module docs and
+        /// [`background_style`]); refuses with
+        /// [`USER_BUSY_ERR`] if the user doesn't pause their mouse within
+        /// [`BACKGROUND_STILL_WAIT`]. Idle: real mouse; refuses with [`USER_ACTIVE_ERR`] while
+        /// [`Self::user_active`] so the bot never fights the user for the mouse.
         pub fn click(&mut self, x: u32, y: u32) -> Result<(), String> {
+            self.click_with(x, y, Guard::default())
+        }
+
+        /// [`Self::click`] that can still be called off, and re-validated, until the press:
+        ///
+        /// - `stop`: once it reads true (e.g. the bot's stop flag) the click gives up with
+        ///   [`CLICK_CANCELLED_ERR`] instead of pressing, also while it waits for the user to
+        ///   pause their mouse.
+        /// - `still_valid`: right before the press (after any waiting) a fresh frame of the
+        ///   game, as [`Self::capture`] returns it, is passed to it; if it returns false the
+        ///   click gives up with [`CLICK_STALE_ERR`] and nothing is pressed.
+        ///
+        /// Every other error is the same as [`Self::click`]'s.
+        pub fn click_checked(
+            &mut self,
+            x: u32,
+            y: u32,
+            stop: &AtomicBool,
+            mut still_valid: impl FnMut(&Frame) -> bool,
+        ) -> Result<(), String> {
+            let guard = Guard {
+                stop: Some(stop),
+                check: Some(&mut still_valid),
+            };
+            self.click_with(x, y, guard)
+        }
+
+        fn click_with(&mut self, x: u32, y: u32, mut guard: Guard) -> Result<(), String> {
+            guard.cancelled()?;
             let (w, h) = self.win.client_size()?;
             if x >= w || y >= h {
                 return Err(format!(
@@ -595,12 +745,12 @@ pub mod screen {
                 ));
             }
             match self.mode {
-                PlayMode::Background => self.win.post_click(x, y),
+                PlayMode::Background => self.win.background_click(x, y, &mut guard),
                 PlayMode::Idle => {
                     if self.user_active() {
                         return Err(USER_ACTIVE_ERR.into());
                     }
-                    self.win.real_click(x, y)
+                    self.win.real_click(x, y, &mut guard)
                 }
             }
         }
@@ -630,15 +780,14 @@ pub mod screen {
     const GAME_CLOSED: &str = "The Shop Titans window closed.";
     const NOT_RUNNING: &str = "Shop Titans isn't running (no game window found).";
 
-    /// Background click refused because the user's pointer is over the game window.
-    pub const POINTER_ON_GAME: &str = "Waiting: move your mouse off the Shop Titans window so background clicks can't land under it.";
-
     #[cfg(windows)]
     mod imp {
-        use super::{Frame, GAME_CLOSED, NOT_RUNNING, POINTER_ON_GAME};
+        use super::{Frame, GAME_CLOSED, Guard, NOT_RUNNING};
         use crate::types::PlayMode;
         use std::cell::Cell;
+        use std::sync::{Arc, Condvar, Mutex};
         use std::time::{Duration, Instant};
+        use windows::Foundation::TypedEventHandler;
         use windows::Graphics::Capture::{
             Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem,
             GraphicsCaptureSession,
@@ -646,7 +795,9 @@ pub mod screen {
         use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
         use windows::Graphics::DirectX::DirectXPixelFormat;
         use windows::Graphics::SizeInt32;
-        use windows::Win32::Foundation::{CloseHandle, HMODULE, HWND, LPARAM, POINT, RECT, WPARAM};
+        use windows::Win32::Foundation::{
+            CloseHandle, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+        };
         use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
         use windows::Win32::Graphics::Direct3D11::{
             D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
@@ -658,7 +809,10 @@ pub mod screen {
             DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
         };
         use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-        use windows::Win32::Graphics::Gdi::{ClientToScreen, MapWindowPoints};
+        use windows::Win32::Graphics::Gdi::{
+            ClientToScreen, MONITOR_DEFAULTTONULL, MonitorFromPoint,
+        };
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows::Win32::System::SystemInformation::GetTickCount;
         use windows::Win32::System::Threading::{
             AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
@@ -673,17 +827,33 @@ pub mod screen {
             SetThreadDpiAwarenessContext,
         };
         use windows::Win32::UI::Input::KeyboardAndMouse::{
-            GetLastInputInfo, INPUT, INPUT_0, INPUT_MOUSE, LASTINPUTINFO, MOUSEEVENTF_LEFTDOWN,
-            MOUSEEVENTF_LEFTUP, MOUSEINPUT, SendInput,
+            GetAsyncKeyState, GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
+            KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+            KEYEVENTF_UNICODE, LASTINPUTINFO, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
+            MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+            MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
+            MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON, VK_LWIN,
+            VK_MBUTTON, VK_MENU, VK_PACKET, VK_RBUTTON, VK_RWIN, VK_SHIFT, VK_XBUTTON1,
+            VK_XBUTTON2,
+        };
+        use windows::Win32::UI::Shell::{
+            QUNS_APP, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+            SHQueryUserNotificationState,
         };
         use windows::Win32::UI::WindowsAndMessaging::{
-            BringWindowToTop, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT,
-            ChildWindowFromPointEx, EnumWindows, GA_ROOT, GW_OWNER, GetAncestor, GetClassNameW,
-            GetClientRect, GetCursorPos, GetForegroundWindow, GetWindow, GetWindowThreadProcessId,
-            HWND_BOTTOM, IsIconic, IsWindow, IsWindowVisible, PostMessageW, SW_RESTORE,
-            SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetCursorPos,
-            SetForegroundWindow, SetWindowPos, ShowWindow, WM_LBUTTONDOWN, WM_LBUTTONUP,
-            WM_MOUSEMOVE, WindowFromPoint,
+            BringWindowToTop, CallNextHookEx, EnumWindows, GA_ROOT, GW_OWNER, GetAncestor,
+            GetClassNameW, GetClientRect, GetClipCursor, GetCursorPos, GetForegroundWindow,
+            GetMessageW, GetSystemMetrics, GetWindow, GetWindowThreadProcessId, HC_ACTION,
+            HWND_BOTTOM, IsIconic, IsWindow, IsWindowVisible, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
+            LLKHF_UP, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
+            SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_REMOTESESSION, SM_XVIRTUALSCREEN,
+            SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+            SWP_NOMOVE, SWP_NOSIZE, SendMessageTimeoutW, SendNotifyMessageW, SetCursorPos,
+            SetForegroundWindow, SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx,
+            WA_ACTIVE, WA_INACTIVE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_ACTIVATE, WM_LBUTTONDOWN,
+            WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+            WM_MOUSEWHEEL, WM_NULL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN,
+            WM_XBUTTONUP, WindowFromPoint,
         };
         use windows::core::{BOOL, Interface, PWSTR, factory};
 
@@ -699,6 +869,10 @@ pub mod screen {
                         .into(),
                 ),
             }
+        }
+
+        pub fn background_style() -> super::BackgroundStyle {
+            super::BackgroundStyle::Seamless
         }
 
         /// Makes this thread per-monitor DPI aware until dropped, so window rects, captured
@@ -794,14 +968,21 @@ pub mod screen {
                 }
                 let crop = self.client_in_capture()?;
                 let cap = self.capture.as_mut().expect("capture was just created");
-                match cap.grab(crop) {
+                // Wait for a first picture only when we have none at all (just attached).
+                let wait = if self.last_frame.is_some() {
+                    Duration::ZERO
+                } else {
+                    Duration::from_millis(1500)
+                };
+                match cap.grab(crop, wait) {
                     Ok(Some(frame)) => {
-                        self.last_frame = Some(Frame {
+                        let copy = Frame {
                             width: frame.width,
                             height: frame.height,
                             rgba: frame.rgba.clone(),
-                        });
-                        Ok(frame)
+                        };
+                        self.last_frame = Some(frame);
+                        Ok(copy)
                     }
                     // Capture only delivers frames when the picture changes; a still game is fine.
                     Ok(None) => match &self.last_frame {
@@ -850,64 +1031,139 @@ pub mod screen {
                 })
             }
 
-            pub fn post_click(&mut self, x: u32, y: u32) -> Result<(), String> {
-                let _dpi = DpiScope::new();
-                let hwnd = self.hwnd();
-                // Shop Titans (Unity Input System) was seen applying a window-message button press
-                // at the *real* pointer position when the pointer is over the game. Never risk
-                // clicking whatever the user is hovering.
-                let mut cursor = POINT::default();
-                // SAFETY: plain queries with a valid out-pointer.
-                let hovering = unsafe {
-                    GetCursorPos(&mut cursor).is_ok()
-                        && GetAncestor(WindowFromPoint(cursor), GA_ROOT) == hwnd
-                };
-                if hovering {
-                    return Err(POINTER_ON_GAME.into());
-                }
-                // SAFETY: valid window handle.
-                if unsafe { IsIconic(hwnd) }.as_bool() {
-                    restore_quietly(hwnd);
-                }
-                // Post to whichever child window is under the point (Unity uses the top level).
-                let mut pt = POINT {
-                    x: x as i32,
-                    y: y as i32,
-                };
-                // SAFETY: valid window; MapWindowPoints converts one point in place.
-                let target = unsafe {
-                    let child = ChildWindowFromPointEx(
-                        hwnd,
-                        pt,
-                        CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT,
-                    );
-                    if !child.is_invalid() && child != hwnd {
-                        MapWindowPoints(Some(hwnd), Some(child), std::slice::from_mut(&mut pt));
-                        child
-                    } else {
-                        hwnd
-                    }
-                };
-                let lp = LPARAM((((pt.y as u32 & 0xffff) << 16) | (pt.x as u32 & 0xffff)) as isize);
-                let post = |msg, wp: usize| {
-                    // SAFETY: posting plain mouse messages with by-value parameters.
-                    unsafe { PostMessageW(Some(target), msg, WPARAM(wp), lp) }
-                        .map_err(|e| format!("Couldn't send a click to Shop Titans: {e}"))
-                };
-                post(WM_MOUSEMOVE, 0)?;
-                std::thread::sleep(Duration::from_millis(30));
-                post(WM_LBUTTONDOWN, MK_LBUTTON)?;
-                std::thread::sleep(Duration::from_millis(60));
-                post(WM_LBUTTONUP, 0)?;
-                Ok(())
-            }
-
-            pub fn real_click(&mut self, x: u32, y: u32) -> Result<(), String> {
+            /// Background click. Shop Titans (Unity) ignores mouse messages unless it believes it
+            /// is the active app, and takes the press position from the real cursor, not from the
+            /// message. So, once the user's mouse is still: tell the game it's active and line up
+            /// with its message pump, lend it the cursor (moved onto the target) just before its
+            /// next frame, press, let one frame read it, release, let the next frame read that,
+            /// put the cursor back and tell the game it's inactive again. Measured live: the
+            /// cursor is away about 30 ms (under two frames at 60 fps). Focus never changes;
+            /// every message goes to the game window only; a [`CursorLoan`] holds back and
+            /// replays the user's own mouse and keyboard input meanwhile.
+            pub fn background_click(
+                &mut self,
+                x: u32,
+                y: u32,
+                guard: &mut Guard,
+            ) -> Result<(), String> {
                 let _dpi = DpiScope::new();
                 let hwnd = self.hwnd();
                 if !self.is_open() {
                     return Err(GAME_CLOSED.into());
                 }
+                // SAFETY: valid window handle.
+                if unsafe { IsIconic(hwnd) }.as_bool() {
+                    restore_quietly(hwnd);
+                }
+                let mut target = POINT {
+                    x: x as i32,
+                    y: y as i32,
+                };
+                // SAFETY: valid window handle and point.
+                let on_screen = unsafe {
+                    let _ = ClientToScreen(hwnd, &mut target);
+                    !MonitorFromPoint(target, MONITOR_DEFAULTTONULL).is_invalid()
+                };
+                if !on_screen {
+                    return Err(
+                        "That part of the Shop Titans window is off-screen; move the \
+                         window fully onto a monitor (it can stay behind other windows)."
+                            .into(),
+                    );
+                }
+                wait_until_mouse_still(target, guard)?;
+                // The wait can be long: last look before pressing.
+                guard.confirm(|| self.capture())?;
+                let game = Game(hwnd);
+                // A user who is playing the game themselves already has it active.
+                // SAFETY: trivial call.
+                let fake_focus = unsafe { GetForegroundWindow() } != hwnd;
+                let deactivated = Cell::new(!fake_focus);
+                let deactivate = || {
+                    if !deactivated.replace(true) {
+                        let _ = game.notify(WM_ACTIVATE, WA_INACTIVE as usize, 0);
+                    }
+                };
+                // Measured live (see `background_click_recipes` in tests/tests.rs): WM_ACTIVATE
+                // wakes the game's input (a frame later: a press in the same frame can be
+                // dropped); press and release must be handled in different frames; and the
+                // game reads the cursor in the frame update that follows each message pump.
+                //
+                // Tell the game it's active, then line up with its message pump (once per frame)
+                // and measure the frame: right after the second sync the game has just started
+                // a frame, so the next pump is a full frame away. The cursor is lent shortly
+                // before it, which keeps the loan short.
+                if fake_focus {
+                    game.notify(WM_ACTIVATE, WA_ACTIVE as usize, 0)?;
+                }
+                let synced = game.next_frame(SLOW_FRAME).and_then(|()| {
+                    let start = Instant::now();
+                    game.next_frame(SLOW_FRAME).map(|()| start.elapsed())
+                });
+                let frame = match synced {
+                    Ok(f) => f.clamp(Duration::from_millis(8), Duration::from_millis(50)),
+                    Err(e) => {
+                        deactivate();
+                        return Err(e);
+                    }
+                };
+                std::thread::sleep(frame.saturating_sub(Duration::from_millis(5)));
+                if let Err(e) = guard.cancelled() {
+                    deactivate();
+                    return Err(e);
+                }
+                let lp = (y as isize) << 16 | x as isize;
+                // Still still? (Dropping a loan the user moved during undoes it.)
+                let loan = match mouse_still(target).then(|| CursorLoan::start(target)) {
+                    Some(Ok(loan)) if !loan.user_moved() => loan,
+                    Some(Err(e)) => {
+                        deactivate();
+                        return Err(e);
+                    }
+                    _ => {
+                        deactivate();
+                        return Err(super::USER_BUSY_ERR.into());
+                    }
+                };
+                // `next_frame` can return while that pump is still draining messages, so after
+                // each one wait half a frame: the pump is over (the next message waits for the
+                // next frame) and the update has read the cursor.
+                let settle = || std::thread::sleep(frame / 2);
+                // The user's mouse is held while the cursor is lent: if the game stalls, give
+                // up on this click rather than make them wait.
+                let in_loan =
+                    (frame * 3).clamp(Duration::from_millis(50), Duration::from_millis(150));
+                let pressed = game
+                    .notify(WM_MOUSEMOVE, 0, lp)
+                    .and_then(|()| game.notify(WM_LBUTTONDOWN, MK_LBUTTON, lp))
+                    .and_then(|()| game.next_frame(in_loan))
+                    .inspect(|()| settle());
+                // Always release, even if something failed after the press was queued.
+                let released = game
+                    .notify(WM_LBUTTONUP, 0, lp)
+                    .and_then(|()| {
+                        game.next_frame(in_loan).or_else(|e| {
+                            // The game stalled with the release still queued, and it reads the
+                            // cursor once it gets to it: keep the cursor on the target a little
+                            // longer, and queue the deactivation right behind the release so a
+                            // game that wakes up later handles both in one go.
+                            deactivate();
+                            game.next_frame(STALL_GRACE).map_err(|_| e)
+                        })
+                    })
+                    .inspect(|()| settle());
+                drop(loan); // cursor back where the user had it, their input replayed
+                deactivate();
+                pressed.and(released)
+            }
+
+            pub fn real_click(&mut self, x: u32, y: u32, guard: &mut Guard) -> Result<(), String> {
+                let _dpi = DpiScope::new();
+                let hwnd = self.hwnd();
+                if !self.is_open() {
+                    return Err(GAME_CLOSED.into());
+                }
+                guard.confirm(|| self.capture())?;
                 bring_to_front(hwnd);
                 let mut pt = POINT {
                     x: x as i32,
@@ -973,6 +1229,562 @@ pub mod screen {
             }
             // Give the game a moment to render again.
             std::thread::sleep(Duration::from_millis(300));
+        }
+
+        /// Messages to the game window. All go through its sent-message queue, which the game
+        /// drains in order once per frame when it pumps messages.
+        struct Game(HWND);
+
+        impl Game {
+            /// Queue a message for the game without waiting for it.
+            fn notify(&self, msg: u32, wp: usize, lp: isize) -> Result<(), String> {
+                // SAFETY: a plain message with by-value parameters.
+                unsafe { SendNotifyMessageW(self.0, msg, WPARAM(wp), LPARAM(lp)) }
+                    .map_err(|e| format!("Couldn't send a click to Shop Titans: {e}"))
+            }
+
+            /// Wait until the game has handled everything queued so far, i.e. until its next
+            /// message pump (once per frame).
+            fn next_frame(&self, timeout: Duration) -> Result<(), String> {
+                let mut result = 0;
+                // SAFETY: WM_NULL does nothing; valid out-pointer.
+                let sent = unsafe {
+                    SendMessageTimeoutW(
+                        self.0,
+                        WM_NULL,
+                        WPARAM(0),
+                        LPARAM(0),
+                        SMTO_ABORTIFHUNG,
+                        timeout.as_millis() as u32,
+                        Some(&mut result),
+                    )
+                };
+                if sent.0 == 0 {
+                    return Err(
+                        "Shop Titans is busy or not responding; the click was skipped.".into(),
+                    );
+                }
+                Ok(())
+            }
+        }
+
+        /// How long to wait for one game frame outside a cursor loan.
+        const SLOW_FRAME: Duration = Duration::from_millis(500);
+
+        /// How much longer a loan waits for a game that stalled with the release still queued.
+        const STALL_GRACE: Duration = Duration::from_millis(250);
+
+        /// How long a loan keeps replaying input the user goes on making while it replays,
+        /// before it stops holding and replays the rest in one go.
+        const REPLAY_FOR: Duration = Duration::from_millis(250);
+
+        /// Wait up to [`super::BACKGROUND_STILL_WAIT`] for [`mouse_still`]; gives up early once
+        /// the guard's stop flag is set.
+        fn wait_until_mouse_still(target: POINT, guard: &Guard) -> Result<(), String> {
+            let deadline = Instant::now() + super::BACKGROUND_STILL_WAIT;
+            loop {
+                guard.cancelled()?;
+                if mouse_still(target) {
+                    return Ok(());
+                }
+                if Instant::now() >= deadline {
+                    return Err(super::USER_BUSY_ERR.into());
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+
+        /// Fine to lend the cursor to the game for a moment: no mouse or keyboard input for
+        /// [`super::BACKGROUND_STILL_FOR`], no mouse button held (a drag) and no modifier key
+        /// held (it would change what a click means), the cursor isn't confined away from
+        /// `target` (e.g. by a game the user is playing), and nothing fullscreen (a game, video
+        /// or presentation) is in front.
+        fn mouse_still(target: POINT) -> bool {
+            // SAFETY: trivial call.
+            let idle = unsafe { GetTickCount() }.wrapping_sub(last_input_tick());
+            if u128::from(idle) < super::BACKGROUND_STILL_FOR.as_millis() {
+                return false;
+            }
+            let held_down = [
+                VK_LBUTTON,
+                VK_RBUTTON,
+                VK_MBUTTON,
+                VK_XBUTTON1,
+                VK_XBUTTON2,
+                VK_SHIFT,
+                VK_CONTROL,
+                VK_MENU,
+                VK_LWIN,
+                VK_RWIN,
+            ];
+            // SAFETY: plain state queries with valid out-pointers.
+            unsafe {
+                if held_down.iter().any(|k| GetAsyncKeyState(k.0.into()) < 0) {
+                    return false;
+                }
+                let mut clip = RECT::default();
+                if GetClipCursor(&mut clip).is_ok() {
+                    let inside = (clip.left..clip.right).contains(&target.x)
+                        && (clip.top..clip.bottom).contains(&target.y);
+                    if !inside {
+                        return false;
+                    }
+                }
+                // Unknown counts as fine: the other checks still apply.
+                !matches!(
+                    SHQueryUserNotificationState(),
+                    Ok(QUNS_BUSY
+                        | QUNS_RUNNING_D3D_FULL_SCREEN
+                        | QUNS_PRESENTATION_MODE
+                        | QUNS_APP)
+                )
+            }
+        }
+
+        /// `dwExtraInfo` of the input a loan replays, so its own hooks let it pass.
+        const OURS: usize = 0x636b_6870;
+
+        /// `dwExtraInfo` of mouse input made from pen or touch input (`MI_WP_SIGNATURE`, under
+        /// the mask `0xFFFFFF00`). Its moves are absolute positions.
+        const PEN_OR_TOUCH: usize = 0xFF51_5700;
+
+        /// One of the user's input events that a loan swallowed, in the order it came.
+        #[derive(Clone, Copy, Debug)]
+        enum HeldInput {
+            /// The user's pointer moved here.
+            Move(POINT),
+            /// A mouse button or wheel message with its `mouseData`, and where the user's
+            /// pointer was at the time.
+            Mouse { msg: u32, data: u32, at: POINT },
+            /// A key: virtual-key code, scan code and `KBDLLHOOKSTRUCT` flags.
+            Key { vk: u32, scan: u32, flags: u32 },
+        }
+
+        /// One process-wide record of the user's input while the cursor is on loan, shared with
+        /// the low-level hooks.
+        struct Held {
+            active: bool,
+            /// Where the real cursor is while held; a relative move is relative to it.
+            at: POINT,
+            /// Where the user's pointer is meant to be: where they left it, plus their moves.
+            user: POINT,
+            /// The virtual screen; the user's pointer stays on it.
+            screen: RECT,
+            /// A remote desktop session, where every move is an absolute position.
+            remote: bool,
+            /// The user touched mouse or keyboard at all.
+            touched: bool,
+            events: Vec<HeldInput>,
+            /// How many of the loan's own replayed events the hooks have passed on.
+            ours_seen: u64,
+        }
+
+        static HELD: Mutex<Held> = Mutex::new(Held {
+            active: false,
+            at: POINT { x: 0, y: 0 },
+            user: POINT { x: 0, y: 0 },
+            screen: RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            remote: false,
+            touched: false,
+            events: Vec::new(),
+            ours_seen: 0,
+        });
+
+        /// Only one click borrows the cursor at a time, even with several [`Window`]s.
+        static ONE_LOAN: Mutex<()> = Mutex::new(());
+
+        /// The user's cursor, lent to the game for one click. While it lasts, low-level mouse
+        /// and keyboard hooks swallow all of the user's input (so nothing they do lands at the
+        /// lent position or in the wrong window, and a click and the keys around it, like
+        /// Ctrl-click or a click then Alt+Tab, keep their order) and remember it. Dropping the
+        /// loan replays it all in order, each mouse event where the user's pointer was at the
+        /// time, then puts the cursor where their pointer is now.
+        struct CursorLoan {
+            target: POINT,
+            _hook: HookThread,
+            _one: std::sync::MutexGuard<'static, ()>,
+        }
+
+        impl CursorLoan {
+            fn start(target: POINT) -> Result<Self, String> {
+                let one = lock(&ONE_LOAN);
+                let mut home = POINT::default();
+                // SAFETY: valid out-pointer; plain metric queries.
+                let (screen, remote) = unsafe {
+                    GetCursorPos(&mut home)
+                        .map_err(|e| format!("Couldn't read the mouse position: {e}"))?;
+                    let (x, y) = (
+                        GetSystemMetrics(SM_XVIRTUALSCREEN),
+                        GetSystemMetrics(SM_YVIRTUALSCREEN),
+                    );
+                    let screen = RECT {
+                        left: x,
+                        top: y,
+                        right: x + GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                        bottom: y + GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                    };
+                    (screen, GetSystemMetrics(SM_REMOTESESSION) != 0)
+                };
+                *lock(&HELD) = Held {
+                    active: true,
+                    at: home,
+                    user: home,
+                    screen,
+                    remote,
+                    touched: false,
+                    events: Vec::new(),
+                    ours_seen: 0,
+                };
+                let hook = HookThread::start().inspect_err(|_| lock(&HELD).active = false)?;
+                let loan = Self {
+                    target,
+                    _hook: hook,
+                    _one: one,
+                };
+                // Input from before the hooks were in place wasn't held: a button pressed then
+                // is still down, a key may be. Check again now that they are (on failure the
+                // loan's Drop replays anything held meanwhile; the cursor hasn't moved).
+                if !mouse_still(target) {
+                    return Err(super::USER_BUSY_ERR.into());
+                }
+                let mut held = lock(&HELD);
+                // SAFETY: plain call; on failure the loan's Drop puts things back.
+                unsafe { SetCursorPos(target.x, target.y) }
+                    .map_err(|e| format!("Couldn't move the mouse for a background click: {e}"))?;
+                held.at = target;
+                Ok(loan)
+            }
+
+            /// The user touched mouse or keyboard, or something else moved the cursor, since
+            /// the loan began.
+            fn user_moved(&self) -> bool {
+                let mut now = POINT::default();
+                // SAFETY: valid out-pointer.
+                let moved = unsafe { GetCursorPos(&mut now) }.is_err()
+                    || (now.x, now.y) != (self.target.x, self.target.y);
+                moved || lock(&HELD).touched
+            }
+        }
+
+        impl Drop for CursorLoan {
+            fn drop(&mut self) {
+                // Replay while still holding, so whatever the user does meanwhile is held too
+                // and replayed next, in order. Once nothing is left, put the cursor where their
+                // pointer is and stop holding, in one step so no move slips in between.
+                let until = Instant::now() + REPLAY_FOR;
+                loop {
+                    let (events, done, user) = {
+                        let mut held = lock(&HELD);
+                        let done = held.events.is_empty() || Instant::now() >= until;
+                        let user = held.user;
+                        if done {
+                            // SAFETY: plain call.
+                            unsafe {
+                                let _ = SetCursorPos(user.x, user.y);
+                            }
+                            held.at = user;
+                            held.active = false;
+                        }
+                        (std::mem::take(&mut held.events), done, user)
+                    };
+                    for &ev in &events {
+                        replay(ev);
+                    }
+                    if done {
+                        if !events.is_empty() {
+                            // Leftovers replayed after the hold (the user never paused): end
+                            // where their pointer was.
+                            // SAFETY: plain call.
+                            unsafe {
+                                let _ = SetCursorPos(user.x, user.y);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        /// The hooks' common part. `ours` (input a loan replays) is counted and passed on;
+        /// while a loan is active anything else is noted by `record` and swallowed (true).
+        fn swallow(ours: bool, record: impl FnOnce(&mut Held)) -> bool {
+            let mut held = lock(&HELD);
+            if ours {
+                held.ours_seen += 1;
+                return false;
+            }
+            if !held.active {
+                return false;
+            }
+            held.touched = true;
+            record(&mut held);
+            true
+        }
+
+        /// Where a move the mouse hook swallowed puts the user's pointer. A relative device
+        /// (a mouse) reports the cursor's position plus its motion, so with the cursor held at
+        /// `held.at` the motion is `pt - at`. An absolute one (remote desktop, pen and touch,
+        /// tablets, virtual machines, Deskflow) reports where its pointer is. Remote sessions
+        /// and pen or touch say so; otherwise the nearer reading wins: an absolute device moves
+        /// on from where the user's pointer is, a relative one from where the cursor is held,
+        /// and where both are near each other the two readings differ by less than the move.
+        fn user_move(held: &Held, pt: POINT, absolute: bool) -> POINT {
+            let dist =
+                |a: POINT, b: POINT| i64::from(a.x - b.x).pow(2) + i64::from(a.y - b.y).pow(2);
+            let p = if absolute || dist(pt, held.user) < dist(pt, held.at) {
+                pt
+            } else {
+                POINT {
+                    x: held.user.x + (pt.x - held.at.x),
+                    y: held.user.y + (pt.y - held.at.y),
+                }
+            };
+            let s = held.screen;
+            POINT {
+                x: p.x.min(s.right - 1).max(s.left),
+                y: p.y.min(s.bottom - 1).max(s.top),
+            }
+        }
+
+        /// The low-level mouse hook. Only does anything while a [`CursorLoan`] is active; then
+        /// it swallows every mouse event (the user's, or another tool's like Deskflow) and
+        /// records it for [`replay`].
+        unsafe extern "system" fn hold_user_mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            if code == HC_ACTION as i32 {
+                // SAFETY: for HC_ACTION a WH_MOUSE_LL hook's lParam is an MSLLHOOKSTRUCT.
+                let info = unsafe { &*(lp.0 as *const MSLLHOOKSTRUCT) };
+                let msg = wp.0 as u32;
+                let ours = info.dwExtraInfo == OURS;
+                let swallowed = swallow(ours, |held| {
+                    if msg == WM_MOUSEMOVE {
+                        let absolute =
+                            held.remote || info.dwExtraInfo & 0xFFFF_FF00 == PEN_OR_TOUCH;
+                        held.user = user_move(held, info.pt, absolute);
+                        match held.events.last_mut() {
+                            Some(HeldInput::Move(p)) => *p = held.user,
+                            _ => held.events.push(HeldInput::Move(held.user)),
+                        }
+                    } else {
+                        held.events.push(HeldInput::Mouse {
+                            msg,
+                            data: info.mouseData,
+                            at: held.user,
+                        });
+                    }
+                });
+                if swallowed {
+                    return LRESULT(1);
+                }
+            }
+            // SAFETY: passes the event on unchanged.
+            unsafe { CallNextHookEx(None, code, wp, lp) }
+        }
+
+        /// The low-level keyboard hook: like [`hold_user_mouse`], for keys.
+        unsafe extern "system" fn hold_user_keys(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            if code == HC_ACTION as i32 {
+                // SAFETY: for HC_ACTION a WH_KEYBOARD_LL hook's lParam is a KBDLLHOOKSTRUCT.
+                let info = unsafe { &*(lp.0 as *const KBDLLHOOKSTRUCT) };
+                let swallowed = swallow(info.dwExtraInfo == OURS, |held| {
+                    held.events.push(HeldInput::Key {
+                        vk: info.vkCode,
+                        scan: info.scanCode,
+                        flags: info.flags.0,
+                    })
+                });
+                if swallowed {
+                    return LRESULT(1);
+                }
+            }
+            // SAFETY: passes the event on unchanged.
+            unsafe { CallNextHookEx(None, code, wp, lp) }
+        }
+
+        /// Move the real cursor to `p`, and note it so the hook reads relative moves from there.
+        fn put_cursor(p: POINT) {
+            let mut held = lock(&HELD);
+            // SAFETY: plain call.
+            unsafe {
+                let _ = SetCursorPos(p.x, p.y);
+            }
+            held.at = p;
+        }
+
+        /// Replay one held event as the user made it: a mouse event with the cursor where their
+        /// pointer was then, marked [`OURS`] so the hooks let it pass. Waits (briefly) until
+        /// the hooks have passed it, so the next cursor move can't overtake it.
+        fn replay(ev: HeldInput) {
+            let input = match ev {
+                HeldInput::Move(p) => {
+                    put_cursor(p);
+                    return;
+                }
+                HeldInput::Mouse { msg, data, at } => {
+                    put_cursor(at);
+                    let high = (data >> 16) as u16;
+                    let (flags, data) = match msg {
+                        WM_LBUTTONDOWN => (MOUSEEVENTF_LEFTDOWN, 0),
+                        WM_LBUTTONUP => (MOUSEEVENTF_LEFTUP, 0),
+                        WM_RBUTTONDOWN => (MOUSEEVENTF_RIGHTDOWN, 0),
+                        WM_RBUTTONUP => (MOUSEEVENTF_RIGHTUP, 0),
+                        WM_MBUTTONDOWN => (MOUSEEVENTF_MIDDLEDOWN, 0),
+                        WM_MBUTTONUP => (MOUSEEVENTF_MIDDLEUP, 0),
+                        WM_XBUTTONDOWN => (MOUSEEVENTF_XDOWN, i32::from(high)),
+                        WM_XBUTTONUP => (MOUSEEVENTF_XUP, i32::from(high)),
+                        WM_MOUSEWHEEL => (MOUSEEVENTF_WHEEL, i32::from(high as i16)),
+                        WM_MOUSEHWHEEL => (MOUSEEVENTF_HWHEEL, i32::from(high as i16)),
+                        _ => return,
+                    };
+                    INPUT {
+                        r#type: INPUT_MOUSE,
+                        Anonymous: INPUT_0 {
+                            mi: MOUSEINPUT {
+                                mouseData: data as u32,
+                                dwFlags: flags,
+                                dwExtraInfo: OURS,
+                                ..Default::default()
+                            },
+                        },
+                    }
+                }
+                HeldInput::Key { vk, scan, flags } => {
+                    let mut f = KEYBD_EVENT_FLAGS(0);
+                    if flags & LLKHF_EXTENDED.0 != 0 {
+                        f |= KEYEVENTF_EXTENDEDKEY;
+                    }
+                    if flags & LLKHF_UP.0 != 0 {
+                        f |= KEYEVENTF_KEYUP;
+                    }
+                    // A character typed by an input method or another tool (VK_PACKET).
+                    let packet = vk == u32::from(VK_PACKET.0);
+                    if packet {
+                        f |= KEYEVENTF_UNICODE;
+                    }
+                    INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: VIRTUAL_KEY(if packet { 0 } else { vk as u16 }),
+                                wScan: scan as u16,
+                                dwFlags: f,
+                                dwExtraInfo: OURS,
+                                ..Default::default()
+                            },
+                        },
+                    }
+                }
+            };
+            let seen = lock(&HELD).ours_seen;
+            // SAFETY: one fully initialised INPUT with its correct size.
+            let sent = unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
+            let until = Instant::now() + Duration::from_millis(50);
+            while sent == 1 && lock(&HELD).ours_seen == seen && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        /// Where a [`HookThread`] is in starting up. A thread the starter gave up on removes
+        /// its hooks itself as soon as it sees it was abandoned.
+        #[derive(Clone, Copy, PartialEq)]
+        enum HookState {
+            Starting,
+            Running(u32),
+            Failed,
+            Abandoned,
+        }
+
+        /// A thread that owns the [`hold_user_mouse`] and [`hold_user_keys`] hooks and pumps
+        /// messages for them (a low-level hook runs on the installing thread, which must not
+        /// block). Removed again when dropped, so the hooks only exist for one click.
+        struct HookThread {
+            thread_id: u32,
+            handle: Option<std::thread::JoinHandle<()>>,
+        }
+
+        impl HookThread {
+            fn start() -> Result<Self, String> {
+                let state = Arc::new((Mutex::new(HookState::Starting), Condvar::new()));
+                let s = state.clone();
+                let handle = std::thread::spawn(move || {
+                    // SAFETY: the hooks are removed before the thread ends; GetMessage services
+                    // them meanwhile.
+                    unsafe {
+                        let module = GetModuleHandleW(None).ok().map(HINSTANCE::from);
+                        let mut msg = MSG::default();
+                        // Make sure the thread has a message queue before anyone posts to it.
+                        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+                        let mouse =
+                            SetWindowsHookExW(WH_MOUSE_LL, Some(hold_user_mouse), module, 0);
+                        let keys =
+                            SetWindowsHookExW(WH_KEYBOARD_LL, Some(hold_user_keys), module, 0);
+                        let run = {
+                            let (m, cv) = &*s;
+                            let mut st = lock(m);
+                            let run = *st == HookState::Starting && mouse.is_ok() && keys.is_ok();
+                            *st = match *st {
+                                HookState::Starting if run => {
+                                    HookState::Running(GetCurrentThreadId())
+                                }
+                                HookState::Starting => HookState::Failed,
+                                other => other,
+                            };
+                            cv.notify_all();
+                            run
+                        };
+                        if run {
+                            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {}
+                        }
+                        for hook in [mouse, keys].into_iter().flatten() {
+                            let _ = UnhookWindowsHookEx(hook);
+                        }
+                    }
+                });
+                let (m, cv) = &*state;
+                let mut st = cv
+                    .wait_timeout_while(lock(m), Duration::from_secs(2), |s| {
+                        *s == HookState::Starting
+                    })
+                    .map(|(st, _)| st)
+                    .unwrap_or_else(|e| e.into_inner().0);
+                match *st {
+                    HookState::Running(thread_id) => Ok(Self {
+                        thread_id,
+                        handle: Some(handle),
+                    }),
+                    _ => {
+                        // Too slow: the thread removes its hooks once it gets that far.
+                        *st = HookState::Abandoned;
+                        Err(
+                            "Couldn't watch the mouse and keyboard during a background click."
+                                .into(),
+                        )
+                    }
+                }
+            }
+        }
+
+        impl Drop for HookThread {
+            fn drop(&mut self) {
+                // SAFETY: posting WM_QUIT to our own hook thread, which has a message queue.
+                let posted = (0..20).any(|_| {
+                    let ok = unsafe {
+                        PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0))
+                    }
+                    .is_ok();
+                    if !ok {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    ok
+                });
+                if posted && let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
         }
 
         /// Idle mode: restore and focus the game. Windows only lets the foreground thread change
@@ -1086,21 +1898,56 @@ pub mod screen {
             }
         }
 
-        /// A Windows Graphics Capture session on the game window.
+        /// The newest frame Windows delivered that we haven't read yet.
+        type Latest = Arc<(Mutex<Option<Direct3D11CaptureFrame>>, Condvar)>;
+
+        /// A persistent Windows Graphics Capture session on the game window. A `FrameArrived`
+        /// handler (on a system thread pool thread) keeps only the newest frame and hands the
+        /// older one straight back to the pool, so the pool never fills up with stale frames
+        /// and [`Capture::grab`] never has to wait for a fresh one.
         struct Capture {
             device: ID3D11Device,
             context: ID3D11DeviceContext,
             d3d: IDirect3DDevice,
             pool: Direct3D11CaptureFramePool,
             session: GraphicsCaptureSession,
+            arrived_token: i64,
+            latest: Latest,
             size: SizeInt32,
             staging: Option<(ID3D11Texture2D, u32, u32)>,
         }
 
         impl Drop for Capture {
             fn drop(&mut self) {
+                let _ = self.pool.RemoveFrameArrived(self.arrived_token);
                 let _ = self.session.Close();
+                if let Some(f) = lock(&self.latest.0).take() {
+                    let _ = f.Close();
+                }
                 let _ = self.pool.Close();
+            }
+        }
+
+        /// Lock a mutex, carrying on if another thread panicked while holding it.
+        fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+            m.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        /// BGRA (what Windows captures) to RGBA with full alpha, four pixels per 128-bit word
+        /// (fast even in unoptimised builds; optimised ones vectorise it further).
+        fn bgra_to_rgba(src: &[u8], dst: &mut [u8]) {
+            const G: u128 = 0x0000_ff00_0000_ff00_0000_ff00_0000_ff00;
+            const LOW: u128 = 0x0000_00ff_0000_00ff_0000_00ff_0000_00ff;
+            const ALPHA: u128 = 0xff00_0000_ff00_0000_ff00_0000_ff00_0000;
+            let (dst4, dst_rest) = dst.as_chunks_mut::<16>();
+            let (src4, src_rest) = src.as_chunks::<16>();
+            for (d, s) in dst4.iter_mut().zip(src4) {
+                let v = u128::from_le_bytes(*s);
+                *d = ((v & G) | ((v >> 16) & LOW) | ((v & LOW) << 16) | ALPHA).to_le_bytes();
+            }
+            let (dst1, _) = dst_rest.as_chunks_mut::<4>();
+            for (d, s) in dst1.iter_mut().zip(src_rest.as_chunks::<4>().0) {
+                *d = [s[2], s[1], s[0], 255];
             }
         }
 
@@ -1138,6 +1985,21 @@ pub mod screen {
                     2,
                     size,
                 )?;
+                let latest: Latest = Arc::default();
+                let slot = latest.clone();
+                let arrived_token = pool.FrameArrived(&TypedEventHandler::new(
+                    move |pool: windows::core::Ref<Direct3D11CaptureFramePool>, _| {
+                        if let Some(pool) = pool.as_ref() {
+                            while let Ok(f) = pool.TryGetNextFrame() {
+                                if let Some(old) = lock(&slot.0).replace(f) {
+                                    let _ = old.Close();
+                                }
+                                slot.1.notify_all();
+                            }
+                        }
+                        Ok(())
+                    },
+                ))?;
                 let session = pool.CreateCaptureSession(&item)?;
                 // Optional niceties (newer Windows builds): no cursor, no yellow border.
                 let _ = session.SetIsCursorCaptureEnabled(false);
@@ -1149,34 +2011,28 @@ pub mod screen {
                     d3d,
                     pool,
                     session,
+                    arrived_token,
+                    latest,
                     size,
                     staging: None,
                 })
             }
 
-            /// Newest frame, or `None` if the window hasn't changed since the last one.
-            fn grab(&mut self, crop: RECT) -> windows::core::Result<Option<Frame>> {
-                // Drain the queue and keep the newest frame...
-                let mut latest = None;
-                while let Ok(f) = self.pool.TryGetNextFrame() {
-                    if let Some(old) = latest.replace(f) {
-                        let _ = Direct3D11CaptureFrame::Close(&old);
+            /// Newest frame, or `None` if the window hasn't changed since the last one. Waits up
+            /// to `wait` for one if none is ready.
+            fn grab(&mut self, crop: RECT, wait: Duration) -> windows::core::Result<Option<Frame>> {
+                let frame = {
+                    let (slot, arrived) = &*self.latest;
+                    let mut slot = lock(slot);
+                    if slot.is_none() && !wait.is_zero() {
+                        slot = arrived
+                            .wait_timeout_while(slot, wait, |f| f.is_none())
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0;
                     }
-                }
-                // ...then give a fresh one a moment to arrive (the queue may have been full and
-                // stale). Wait longer if we have nothing at all, e.g. right after starting.
-                let wait = if latest.is_some() { 60 } else { 1500 };
-                let deadline = Instant::now() + Duration::from_millis(wait);
-                while Instant::now() < deadline {
-                    if let Ok(f) = self.pool.TryGetNextFrame() {
-                        if let Some(old) = latest.replace(f) {
-                            let _ = old.Close();
-                        }
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(4));
-                }
-                let Some(frame) = latest else {
+                    slot.take()
+                };
+                let Some(frame) = frame else {
                     return Ok(None);
                 };
                 let result = self.read(&frame, crop);
@@ -1255,15 +2111,7 @@ pub mod screen {
                             w as usize * 4,
                         )
                     };
-                    let dst = &mut rgba[row * w as usize * 4..][..w as usize * 4];
-                    for (d, s) in dst
-                        .as_chunks_mut::<4>()
-                        .0
-                        .iter_mut()
-                        .zip(src.as_chunks::<4>().0)
-                    {
-                        d.copy_from_slice(&[s[2], s[1], s[0], 255]);
-                    }
+                    bgra_to_rgba(src, &mut rgba[row * w as usize * 4..][..w as usize * 4]);
                 }
                 // SAFETY: matches the Map above.
                 unsafe { self.context.Unmap(&staging, 0) };
@@ -1310,17 +2158,43 @@ pub mod screen {
 
     #[cfg(target_os = "linux")]
     mod imp {
-        use super::{Frame, GAME_CLOSED, NOT_RUNNING};
+        //! The game runs under Wine/Proton, and Shop Titans ignores clicks while it isn't the
+        //! active window. Two ways to click it in Background mode:
+        //!
+        //! - **Seamless**, with the game on an X display of its own (gamescope's nested
+        //!   Xwayland, Xephyr, Xvfb, ...). There it's the only window: it may be focused, and
+        //!   real XTEST input on that display moves only that display's pointer, never the
+        //!   user's, and can't land in the user's apps. Capture reads the window from there.
+        //! - **Brief focus hop**, with the game on the user's display. A window message can't
+        //!   fake activation here (Wine forwards any activation to the window manager as
+        //!   `_NET_ACTIVE_WINDOW`, see winex11 `set_net_active_window`, which raises the game
+        //!   anyway), so it really is activated for one click: [`Hop`] grabs the user's physical
+        //!   mouse and keyboard with XInput2 (a grabbed slave device is detached from its master
+        //!   until ungrabbed, so its input reaches only us and the master pointer follows only
+        //!   XTEST), asks the window manager to activate the game, clicks it with XTEST once the
+        //!   game is active and under the pointer, activates the user's window again, puts the
+        //!   pointer back (plus what the user moved meanwhile), ungrabs and replays held keys
+        //!   and buttons with XTEST. EWMH has no "activate without raising", so the game is
+        //!   raised for that moment.
+
+        use super::{
+            BACKGROUND_STILL_FOR, BACKGROUND_STILL_WAIT, BackgroundStyle, CLICK_CANCELLED_ERR,
+            CLICK_STALE_ERR, Frame, GAME_CLOSED, Guard, NOT_RUNNING, USER_BUSY_ERR,
+        };
         use crate::types::PlayMode;
         use std::cell::Cell;
         use std::time::{Duration, Instant};
         use x11rb::connection::{Connection, RequestConnection as _};
+        use x11rb::protocol::Event;
         use x11rb::protocol::composite::{self, ConnectionExt as _, Redirect};
         use x11rb::protocol::screensaver::ConnectionExt as _;
+        use x11rb::protocol::xinput::{
+            self, ConnectionExt as _, DeviceType, GrabOwner, KeyEventFlags, XIEventMask,
+        };
         use x11rb::protocol::xproto::{
-            AtomEnum, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, ButtonPressEvent,
-            ClientMessageEvent, ConnectionExt as _, EventMask, ImageFormat, ImageOrder, KeyButMask,
-            MOTION_NOTIFY_EVENT, MapState, Motion, MotionNotifyEvent,
+            AtomEnum, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, ClientMessageEvent,
+            ConnectionExt as _, EventMask, GrabMode, GrabStatus, ImageFormat, ImageOrder,
+            InputFocus, KEY_PRESS_EVENT, KEY_RELEASE_EVENT, MOTION_NOTIFY_EVENT, MapState,
         };
         use x11rb::protocol::xtest::ConnectionExt as _;
         use x11rb::rust_connection::RustConnection;
@@ -1329,54 +2203,108 @@ pub mod screen {
 
         type XResult<T> = Result<T, Box<dyn std::error::Error>>;
 
-        fn is_wayland() -> bool {
-            std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
-                || std::env::var("XDG_SESSION_TYPE")
-                    .is_ok_and(|v| v.eq_ignore_ascii_case("wayland"))
-        }
+        /// One frame of a 60 Hz game.
+        const FRAME: Duration = Duration::from_millis(17);
+
+        /// How long the window manager gets to activate a window before the hop gives up.
+        const ACTIVATE_WAIT: Duration = Duration::from_millis(300);
+
+        /// How long the end of a hop keeps forwarding the user's input while a key or button
+        /// it replayed as pressed is still down, waiting for its release. Not a freeze: their
+        /// input is passed on as it comes.
+        const HOLD_DOWN_FOR: Duration = Duration::from_secs(2);
 
         pub fn background_supported() -> Result<(), String> {
-            if is_wayland() {
-                return Err(
-                    "Background mode needs an X11 session: Wayland doesn't let one app \
-                        see or click another app's window. Log in with an X11 (Xorg) session, \
-                        or use Idle mode."
-                        .into(),
-                );
+            Ok(())
+        }
+
+        /// Seamless while the game is on a display of its own, else a focus hop.
+        pub fn background_style() -> BackgroundStyle {
+            if game_on_other_display().is_some() {
+                BackgroundStyle::Seamless
+            } else {
+                BackgroundStyle::FocusHop
             }
-            let (conn, _) = x11rb::connect(None)
-                .map_err(|e| format!("Background mode needs an X11 display ({e})."))?;
-            match conn.extension_information(composite::X11_EXTENSION_NAME) {
-                Ok(Some(_)) => Ok(()),
-                _ => Err(
-                    "Background mode needs the X Composite extension, which this X server \
-                      doesn't have. Use Idle mode."
-                        .into(),
-                ),
+        }
+
+        /// The number of the user's X display (`:0` -> 0), if it's a local one.
+        fn user_display() -> Option<u32> {
+            let d = std::env::var("DISPLAY").ok()?;
+            let (host, rest) = d.rsplit_once(':')?;
+            if !(host.is_empty() || host == "unix") {
+                return None;
             }
+            rest.split('.').next()?.parse().ok()
+        }
+
+        /// Local X displays other than the user's, from their sockets in `/tmp/.X11-unix`.
+        fn other_displays() -> Vec<u32> {
+            let mine = user_display();
+            let mut found: Vec<u32> = std::fs::read_dir("/tmp/.X11-unix")
+                .map(|dir| {
+                    dir.flatten()
+                        .filter_map(|e| e.file_name().to_str()?.strip_prefix('X')?.parse().ok())
+                        .filter(|&n| Some(n) != mine)
+                        .collect()
+                })
+                .unwrap_or_default();
+            found.sort_unstable();
+            found
+        }
+
+        /// The game window on `display` (`None` = the user's display).
+        fn game_on(display: Option<&str>) -> Option<(RustConnection, u32, u32)> {
+            let (conn, screen) = x11rb::connect(display).ok()?;
+            let root = conn.setup().roots[screen].root;
+            let win = find_game_window(&conn, root)?;
+            Some((conn, root, win))
+        }
+
+        fn game_on_other_display() -> Option<(RustConnection, u32, u32)> {
+            other_displays()
+                .into_iter()
+                .find_map(|n| game_on(Some(&format!(":{n}"))))
         }
 
         pub struct Window {
+            /// Connection to the display the game is on.
             conn: RustConnection,
             root: u32,
             win: u32,
             composited: bool,
-            /// When the bot last clicked, and where it left the pointer (root coordinates).
+            /// The game's display isn't the user's, plus a connection to the user's display
+            /// (where idle time is measured). `None`: the game is on the user's display.
+            private: Option<(RustConnection, u32)>,
+            /// When the bot last clicked on the user's display, and where it left the pointer.
             bot_input_at: Option<(Instant, (i16, i16))>,
             user_input_at: Cell<Option<Instant>>,
         }
 
         impl Window {
             pub fn attach(mode: PlayMode) -> Result<Self, String> {
-                let (conn, screen) = x11rb::connect(None).map_err(|e| {
-                format!(
-                    "Couldn't connect to the X11 display ({e}). coinKeeper needs X11 or XWayland."
-                )
-            })?;
-                let root = conn.setup().roots[screen].root;
-                let win = find_game_window(&conn, root).ok_or(NOT_RUNNING)?;
+                let (found, private) = match mode {
+                    // Prefer a display of its own (seamless), else the hop on the user's.
+                    PlayMode::Background => match game_on_other_display() {
+                        Some(g) => (g, true),
+                        None => (game_on(None).ok_or(NOT_RUNNING)?, false),
+                    },
+                    PlayMode::Idle => match game_on(None) {
+                        Some(g) => (g, false),
+                        None => (game_on_other_display().ok_or(NOT_RUNNING)?, true),
+                    },
+                };
+                let (conn, root, win) = found;
+                let private = if private {
+                    let (user, screen) = x11rb::connect(None)
+                        .map_err(|e| format!("Couldn't connect to your X11 display ({e})."))?;
+                    let user_root = user.setup().roots[screen].root;
+                    Some((user, user_root))
+                } else {
+                    None
+                };
                 // Composite keeps an off-screen copy of the window so it can be read while
-                // covered. Automatic redirection is invisible to the user.
+                // covered. Automatic redirection is invisible to the user. On a display of its
+                // own nothing covers the game, so a plain read works too.
                 let composited = conn
                     .extension_information(composite::X11_EXTENSION_NAME)
                     .ok()
@@ -1386,15 +2314,13 @@ pub mod screen {
                     && conn
                         .composite_redirect_window(win, Redirect::AUTOMATIC)
                         .is_ok();
-                if mode == PlayMode::Background && !composited {
-                    return Err("Couldn't set up background capture (X Composite).".into());
-                }
                 let _ = conn.flush();
                 Ok(Self {
                     conn,
                     root,
                     win,
                     composited,
+                    private,
                     bot_input_at: None,
                     user_input_at: Cell::new(None),
                 })
@@ -1491,59 +2417,145 @@ pub mod screen {
                 Ok((t.dst_x, t.dst_y))
             }
 
-            pub fn post_click(&mut self, x: u32, y: u32) -> Result<(), String> {
-                self.try_post_click(x, y)
-                    .map_err(|e| format!("Couldn't send a click to Shop Titans: {e}"))
+            pub fn background_click(
+                &mut self,
+                x: u32,
+                y: u32,
+                guard: &mut Guard,
+            ) -> Result<(), String> {
+                if self.private.is_some() {
+                    return self.private_click(x, y, guard);
+                }
+                self.hop_click(x, y, guard).map_err(|e| {
+                    let e = e.to_string();
+                    if [USER_BUSY_ERR, CLICK_CANCELLED_ERR, CLICK_STALE_ERR].contains(&e.as_str()) {
+                        e
+                    } else {
+                        format!("Couldn't click Shop Titans: {e}")
+                    }
+                })
             }
 
-            fn try_post_click(&mut self, x: u32, y: u32) -> XResult<()> {
-                let (root_x, root_y) = self.to_root(x, y)?;
-                let (event_x, event_y) = (x as i16, y as i16);
-                let motion = MotionNotifyEvent {
-                    response_type: MOTION_NOTIFY_EVENT,
-                    detail: Motion::NORMAL,
-                    sequence: 0,
-                    time: CURRENT_TIME,
-                    root: self.root,
-                    event: self.win,
-                    child: NONE,
-                    root_x,
-                    root_y,
-                    event_x,
-                    event_y,
-                    state: KeyButMask::default(),
-                    same_screen: true,
-                };
-                self.conn
-                    .send_event(true, self.win, EventMask::POINTER_MOTION, motion)?;
-                let mut button = ButtonPressEvent {
-                    response_type: BUTTON_PRESS_EVENT,
-                    detail: 1,
-                    sequence: 0,
-                    time: CURRENT_TIME,
-                    root: self.root,
-                    event: self.win,
-                    child: NONE,
-                    root_x,
-                    root_y,
-                    event_x,
-                    event_y,
-                    state: KeyButMask::default(),
-                    same_screen: true,
-                };
-                self.conn
-                    .send_event(true, self.win, EventMask::BUTTON_PRESS, button)?;
-                self.conn.flush()?;
-                std::thread::sleep(Duration::from_millis(60));
-                button.response_type = BUTTON_RELEASE_EVENT;
-                button.state = KeyButMask::BUTTON1;
-                self.conn
-                    .send_event(true, self.win, EventMask::BUTTON_RELEASE, button)?;
-                self.conn.flush()?;
+            /// The user's mouse and keyboard are untouched (no buttons or keys down, no input)
+            /// for [`BACKGROUND_STILL_FOR`].
+            fn input_still(&self) -> XResult<bool> {
+                let idle = self
+                    .conn
+                    .screensaver_query_info(self.root)?
+                    .reply()?
+                    .ms_since_user_input;
+                if Duration::from_millis(idle.into()) < BACKGROUND_STILL_FOR {
+                    return Ok(false);
+                }
+                // Button1Mask..Button5Mask.
+                let buttons = u16::from(self.conn.query_pointer(self.root)?.reply()?.mask) & 0x1f00;
+                let keys = self.conn.query_keymap()?.reply()?.keys;
+                Ok(buttons == 0 && keys.iter().all(|&k| k == 0))
+            }
+
+            /// Brief focus hop on the user's display (see the module docs).
+            fn hop_click(&mut self, x: u32, y: u32, guard: &mut Guard) -> XResult<()> {
+                let deadline = Instant::now() + BACKGROUND_STILL_WAIT;
+                loop {
+                    guard.cancelled()?;
+                    if self.input_still()? {
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(USER_BUSY_ERR.into());
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                // Window managers unmap windows on other desktops; activating one would switch
+                // desktops.
+                let attrs = self.conn.get_window_attributes(self.win)?.reply()?;
+                if attrs.map_state != MapState::VIEWABLE {
+                    return Err(
+                        "Shop Titans isn't on your current desktop (or is minimized); \
+                         keep it there, other windows may cover it"
+                            .into(),
+                    );
+                }
+                // The wait can be long: last look before the hop.
+                guard.confirm(|| self.capture())?;
+                let (tx, ty) = self.to_root(x, y)?;
+                let frame = top_level(&self.conn, self.root, self.win)?;
+                let mut hop = Hop::start(&self.conn, self.root)?;
+                hop.pointer_to(tx, ty)?;
+                if hop.prev != self.win {
+                    hop.activate(self.win)?;
+                }
+                // XTEST input lands on whatever is on top, so click only once the game is the
+                // active window and nothing covers it at the spot.
+                let until = Instant::now() + ACTIVATE_WAIT;
+                loop {
+                    hop.drain();
+                    let active = hop.active()? == self.win;
+                    let under = self.conn.query_pointer(self.root)?.reply()?.child == frame;
+                    if active && under {
+                        break;
+                    }
+                    if Instant::now() >= until {
+                        return Err(
+                            "the game didn't come to the front in time, so the click was skipped"
+                                .into(),
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                // Let Wine turn the focus change into a Win32 activation before the press, and
+                // keep press and release in different game frames.
+                std::thread::sleep(2 * FRAME);
+                guard.cancelled()?;
+                hop.button(BUTTON_PRESS_EVENT)?;
+                std::thread::sleep(2 * FRAME);
+                hop.button(BUTTON_RELEASE_EVENT)?;
+                std::thread::sleep(FRAME);
+                let at = hop.restore();
+                self.bot_input_at = Some((Instant::now(), at));
                 Ok(())
             }
 
-            pub fn real_click(&mut self, x: u32, y: u32) -> Result<(), String> {
+            /// Click on the game's own display: focus it there (the user's display is untouched)
+            /// and press with XTEST, which moves only that display's pointer. Wine then sees a
+            /// genuine click on its active window and takes the position from it.
+            fn private_click(&mut self, x: u32, y: u32, guard: &mut Guard) -> Result<(), String> {
+                guard.confirm(|| self.capture())?;
+                let click = || -> XResult<()> {
+                    let focus = self.conn.get_input_focus()?.reply()?.focus;
+                    if focus != self.win {
+                        self.conn
+                            .set_input_focus(InputFocus::PARENT, self.win, CURRENT_TIME)?;
+                    }
+                    let (rx, ry) = self.to_root(x, y)?;
+                    self.xtest_click(rx, ry)
+                };
+                click().map_err(|e| format!("Couldn't click Shop Titans: {e}"))
+            }
+
+            /// Move the pointer of the game's display to root `(rx, ry)` and left-click there.
+            fn xtest_click(&self, rx: i16, ry: i16) -> XResult<()> {
+                let fake = |kind: u8, detail: u8, x: i16, y: i16| {
+                    self.conn
+                        .xtest_fake_input(kind, detail, CURRENT_TIME, self.root, x, y, 0)
+                };
+                fake(MOTION_NOTIFY_EVENT, 0, rx, ry)?;
+                self.conn.flush()?;
+                std::thread::sleep(Duration::from_millis(30));
+                fake(BUTTON_PRESS_EVENT, 1, 0, 0)?;
+                self.conn.flush()?;
+                // Press and release must reach the game in different frames.
+                std::thread::sleep(Duration::from_millis(60));
+                fake(BUTTON_RELEASE_EVENT, 1, 0, 0)?;
+                self.conn.sync()?;
+                Ok(())
+            }
+
+            pub fn real_click(&mut self, x: u32, y: u32, guard: &mut Guard) -> Result<(), String> {
+                if self.private.is_some() {
+                    return self.private_click(x, y, guard);
+                }
+                guard.confirm(|| self.capture())?;
                 self.try_real_click(x, y)
                     .map_err(|e| format!("Couldn't click Shop Titans: {e}"))
             }
@@ -1579,46 +2591,19 @@ pub mod screen {
                     );
                 }
                 let (rx, ry) = self.to_root(x, y)?;
-                self.conn.xtest_fake_input(
-                    MOTION_NOTIFY_EVENT,
-                    0,
-                    CURRENT_TIME,
-                    self.root,
-                    rx,
-                    ry,
-                    0,
-                )?;
-                self.conn.flush()?;
-                std::thread::sleep(Duration::from_millis(30));
-                self.conn.xtest_fake_input(
-                    BUTTON_PRESS_EVENT,
-                    1,
-                    CURRENT_TIME,
-                    self.root,
-                    0,
-                    0,
-                    0,
-                )?;
-                self.conn.flush()?;
-                std::thread::sleep(Duration::from_millis(60));
-                self.conn.xtest_fake_input(
-                    BUTTON_RELEASE_EVENT,
-                    1,
-                    CURRENT_TIME,
-                    self.root,
-                    0,
-                    0,
-                    0,
-                )?;
-                self.conn.sync()?;
+                self.xtest_click(rx, ry)?;
                 self.bot_input_at = Some((Instant::now(), (rx, ry)));
                 Ok(())
             }
 
             pub fn user_idle_for(&self) -> Duration {
-                let Some(idle) = self
-                    .conn
-                    .screensaver_query_info(self.root)
+                // Idle time is the user's, so it's measured on the user's display.
+                let (conn, root) = match &self.private {
+                    Some((user, root)) => (user, *root),
+                    None => (&self.conn, self.root),
+                };
+                let Some(idle) = conn
+                    .screensaver_query_info(root)
                     .ok()
                     .and_then(|c| c.reply().ok())
                     .map(|r| Duration::from_millis(r.ms_since_user_input as u64))
@@ -1628,10 +2613,10 @@ pub mod screen {
                 let now = Instant::now();
                 let last_input = now.checked_sub(idle).unwrap_or(now);
                 // Input up to shortly after our own click is ours, unless the pointer has since
-                // moved away from where the bot left it (the user is back).
-                let pointer = self
-                    .conn
-                    .query_pointer(self.root)
+                // moved away from where the bot left it (the user is back). Clicks on a private
+                // display never show up here.
+                let pointer = conn
+                    .query_pointer(root)
                     .ok()
                     .and_then(|c| c.reply().ok())
                     .map(|p| (p.root_x, p.root_y));
@@ -1644,6 +2629,368 @@ pub mod screen {
                 self.user_input_at
                     .get()
                     .map_or(Duration::MAX, |t| now.saturating_duration_since(t))
+            }
+        }
+
+        /// The direct child of `root` that contains `win` (its window-manager frame, if any).
+        fn top_level(conn: &RustConnection, root: u32, mut win: u32) -> XResult<u32> {
+            loop {
+                let parent = conn.query_tree(win)?.reply()?.parent;
+                if parent == root || parent == NONE {
+                    return Ok(win);
+                }
+                win = parent;
+            }
+        }
+
+        /// A root position in 16.16 fixed point, as XInput2 reports it.
+        type Fixed = (i32, i32);
+
+        /// One of the user's key or button events held during a hop, as core input for XTEST,
+        /// with where their pointer was at the time.
+        #[derive(Clone, Copy)]
+        struct HeldEvent {
+            /// `KEY_PRESS_EVENT`, `KEY_RELEASE_EVENT`, `BUTTON_PRESS_EVENT` or
+            /// `BUTTON_RELEASE_EVENT`.
+            kind: u8,
+            /// Keycode or button.
+            detail: u8,
+            at: (i16, i16),
+        }
+
+        /// One focus hop on the user's display. While it lives, the user's physical mouse and
+        /// keyboard are grabbed with XInput2, so their input comes only to us (the grabbed
+        /// devices float, and the visible pointer follows only XTEST). [`Hop::restore`], or
+        /// dropping it on any early return, activates the user's window again, replays their
+        /// held keys and buttons in order (each button where their pointer was at the time),
+        /// puts the pointer where they moved it and ungrabs.
+        struct Hop<'a> {
+            conn: &'a RustConnection,
+            root: u32,
+            active_atom: u32,
+            /// The window that was active before the hop, `NONE` if none.
+            prev: u32,
+            home: (i16, i16),
+            grabbed: Vec<u16>,
+            /// Per grabbed pointer device: its position when grabbed and its latest one.
+            motion: Vec<(u16, Fixed, Fixed)>,
+            /// The user's held keys and buttons, in order.
+            held: Vec<HeldEvent>,
+            activated: bool,
+            moved_pointer: bool,
+            done: bool,
+        }
+
+        impl<'a> Hop<'a> {
+            fn start(conn: &'a RustConnection, root: u32) -> XResult<Self> {
+                let active_atom = conn
+                    .intern_atom(false, b"_NET_ACTIVE_WINDOW")?
+                    .reply()?
+                    .atom;
+                let p = conn.query_pointer(root)?.reply()?;
+                let mut hop = Self {
+                    conn,
+                    root,
+                    active_atom,
+                    prev: NONE,
+                    home: (p.root_x, p.root_y),
+                    grabbed: Vec::new(),
+                    motion: Vec::new(),
+                    held: Vec::new(),
+                    activated: false,
+                    moved_pointer: false,
+                    done: false,
+                };
+                hop.prev = hop.active()?;
+                conn.xinput_xi_query_version(2, 0)?.reply()?;
+                let devices = conn.xinput_xi_query_device(xinput::Device::ALL)?.reply()?;
+                let mask = [u32::from(
+                    XIEventMask::KEY_PRESS
+                        | XIEventMask::KEY_RELEASE
+                        | XIEventMask::BUTTON_PRESS
+                        | XIEventMask::BUTTON_RELEASE
+                        | XIEventMask::MOTION,
+                )];
+                let home = (i32::from(p.root_x) << 16, i32::from(p.root_y) << 16);
+                for d in devices.infos.iter().filter(|d| {
+                    d.enabled
+                        && (d.type_ == DeviceType::SLAVE_POINTER
+                            || d.type_ == DeviceType::SLAVE_KEYBOARD)
+                        && !String::from_utf8_lossy(&d.name).contains("XTEST")
+                }) {
+                    let status = conn
+                        .xinput_xi_grab_device(
+                            root,
+                            CURRENT_TIME,
+                            NONE,
+                            d.deviceid,
+                            GrabMode::ASYNC,
+                            GrabMode::ASYNC,
+                            GrabOwner::NO_OWNER,
+                            &mask,
+                        )?
+                        .reply()?
+                        .status;
+                    if status != GrabStatus::SUCCESS {
+                        // Someone holds a grab (an open menu, a drag): the user is busy.
+                        return Err(USER_BUSY_ERR.into());
+                    }
+                    hop.grabbed.push(d.deviceid);
+                    if d.type_ == DeviceType::SLAVE_POINTER {
+                        // A grabbed device floats with a position of its own, which needn't be
+                        // the pointer's (another device, or XTEST, may have moved it last). Its
+                        // moves count from there, so the first one isn't lost.
+                        let at = conn
+                            .xinput_xi_query_pointer(root, d.deviceid)
+                            .ok()
+                            .and_then(|c| c.reply().ok())
+                            .map_or(home, |q| (q.root_x, q.root_y));
+                        hop.motion.push((d.deviceid, at, at));
+                    }
+                }
+                if hop.grabbed.is_empty() {
+                    return Err("found no mouse or keyboard to hold back (XInput2)".into());
+                }
+                // Input from before the grabs wasn't held: a button or key pressed then is
+                // still down. Check again now that they're in place.
+                let buttons = u16::from(conn.query_pointer(root)?.reply()?.mask) & 0x1f00;
+                if buttons != 0 || conn.query_keymap()?.reply()?.keys.iter().any(|&k| k != 0) {
+                    return Err(USER_BUSY_ERR.into());
+                }
+                Ok(hop)
+            }
+
+            /// The active window per the window manager, `NONE` if none.
+            fn active(&self) -> XResult<u32> {
+                Ok(self
+                    .conn
+                    .get_property(false, self.root, self.active_atom, AtomEnum::WINDOW, 0, 1)?
+                    .reply()?
+                    .value32()
+                    .and_then(|mut v| v.next())
+                    .unwrap_or(NONE))
+            }
+
+            /// Ask the window manager to activate `win`, as a pager would (source 2), which
+            /// focus-stealing prevention lets through.
+            fn request_active(&self, win: u32) -> XResult<()> {
+                let msg = ClientMessageEvent::new(
+                    32,
+                    win,
+                    self.active_atom,
+                    [2u32, CURRENT_TIME, 0, 0, 0],
+                );
+                self.conn.send_event(
+                    false,
+                    self.root,
+                    EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                    msg,
+                )?;
+                self.conn.flush()?;
+                Ok(())
+            }
+
+            fn activate(&mut self, win: u32) -> XResult<()> {
+                self.activated = true;
+                self.request_active(win)
+            }
+
+            fn pointer_to(&mut self, x: i16, y: i16) -> XResult<()> {
+                self.moved_pointer = true;
+                self.conn.xtest_fake_input(
+                    MOTION_NOTIFY_EVENT,
+                    0,
+                    CURRENT_TIME,
+                    self.root,
+                    x,
+                    y,
+                    0,
+                )?;
+                self.conn.flush()?;
+                Ok(())
+            }
+
+            /// Press or release the left button where the pointer is.
+            fn button(&self, kind: u8) -> XResult<()> {
+                self.conn
+                    .xtest_fake_input(kind, 1, CURRENT_TIME, self.root, 0, 0, 0)?;
+                self.conn.flush()?;
+                Ok(())
+            }
+
+            /// Note that grabbed pointer `device` is now at `at`.
+            fn moved(&mut self, device: u16, at: Fixed) {
+                match self.motion.iter_mut().find(|d| d.0 == device) {
+                    Some(d) => d.2 = at,
+                    None => {
+                        let home = (i32::from(self.home.0) << 16, i32::from(self.home.1) << 16);
+                        self.motion.push((device, home, at));
+                    }
+                }
+            }
+
+            /// Collect what the user did on the grabbed devices so far.
+            fn drain(&mut self) {
+                while let Ok(Some(event)) = self.conn.poll_for_event() {
+                    let (kind, detail) = match event {
+                        Event::XinputMotion(m) => {
+                            self.moved(m.deviceid, (m.root_x, m.root_y));
+                            continue;
+                        }
+                        Event::XinputButtonPress(b) => {
+                            self.moved(b.deviceid, (b.root_x, b.root_y));
+                            (BUTTON_PRESS_EVENT, b.detail as u8)
+                        }
+                        Event::XinputButtonRelease(b) => {
+                            self.moved(b.deviceid, (b.root_x, b.root_y));
+                            (BUTTON_RELEASE_EVENT, b.detail as u8)
+                        }
+                        // Autorepeat: replaying the press repeats on its own.
+                        Event::XinputKeyPress(k)
+                            if u32::from(k.flags) & u32::from(KeyEventFlags::KEY_REPEAT) == 0 =>
+                        {
+                            (KEY_PRESS_EVENT, k.detail as u8)
+                        }
+                        Event::XinputKeyRelease(k) => (KEY_RELEASE_EVENT, k.detail as u8),
+                        _ => continue,
+                    };
+                    let at = self.users_pointer();
+                    self.held.push(HeldEvent { kind, detail, at });
+                }
+            }
+
+            /// Where the user's pointer would be now: where they left it plus what their grabbed
+            /// pointers moved since.
+            fn users_pointer(&self) -> (i16, i16) {
+                let (dx, dy) = self.motion.iter().fold((0, 0), |acc, (_, first, last)| {
+                    (acc.0 + (last.0 - first.0), acc.1 + (last.1 - first.1))
+                });
+                let add = |home: i16, d: i32| {
+                    (i32::from(home) + (d >> 16)).clamp(0, i32::from(i16::MAX)) as i16
+                };
+                (add(self.home.0, dx), add(self.home.1, dy))
+            }
+
+            /// Replay one held key or button with XTEST (a button where the user's pointer was
+            /// at the time), keeping `down` up to date: what XTEST now holds pressed.
+            fn replay(&mut self, ev: HeldEvent, down: &mut Vec<(u8, u8)>) {
+                let is_button = ev.kind == BUTTON_PRESS_EVENT || ev.kind == BUTTON_RELEASE_EVENT;
+                if is_button {
+                    let _ = self.pointer_to(ev.at.0, ev.at.1);
+                }
+                let _ = self.conn.xtest_fake_input(
+                    ev.kind,
+                    ev.detail,
+                    CURRENT_TIME,
+                    self.root,
+                    0,
+                    0,
+                    0,
+                );
+                // A press's release is the next event type up.
+                match ev.kind {
+                    KEY_PRESS_EVENT | BUTTON_PRESS_EVENT => down.push((ev.kind, ev.detail)),
+                    _ => down.retain(|&(k, d)| !(k + 1 == ev.kind && d == ev.detail)),
+                }
+            }
+
+            /// End the hop (see [`Hop`]); returns where the pointer was put. Best effort: an
+            /// X error here can't be acted on, and every step is still tried.
+            fn restore(&mut self) -> (i16, i16) {
+                if self.done {
+                    return self.users_pointer();
+                }
+                self.done = true;
+                let _ = self.conn.sync();
+                self.drain();
+                // Back to the user's window, still holding their input. Held keys and buttons
+                // may only be replayed once it's active again (or if focus never changed):
+                // replaying them into the game would type and click in it.
+                let mut safe = !self.activated;
+                if self.activated && self.prev != NONE {
+                    let _ = self.request_active(self.prev);
+                    let until = Instant::now() + ACTIVATE_WAIT;
+                    loop {
+                        if self.active().is_ok_and(|w| w == self.prev) {
+                            safe = true;
+                            break;
+                        }
+                        if Instant::now() >= until {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                        self.drain();
+                    }
+                }
+                // Replay while still grabbing, so whatever the user does meanwhile is held too
+                // and replayed next, in order; keep forwarding like that while a key or button
+                // replayed as pressed is down, so its release goes through XTEST too and
+                // nothing stays stuck. If focus didn't come back (no window to go back to, it
+                // closed, or the window manager refused), keys and buttons are dropped and only
+                // the pointer goes where the user moved it.
+                let until = Instant::now() + HOLD_DOWN_FOR;
+                let mut down = Vec::new();
+                let mut at;
+                loop {
+                    let events = std::mem::take(&mut self.held);
+                    if safe {
+                        for &ev in &events {
+                            self.replay(ev, &mut down);
+                        }
+                    }
+                    at = self.users_pointer();
+                    if self.moved_pointer || at != self.home {
+                        let _ = self.pointer_to(at.0, at.1);
+                    }
+                    let _ = self.conn.sync();
+                    if (events.is_empty() && down.is_empty()) || Instant::now() >= until {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                    self.drain();
+                }
+                // Out of time with something still down: let it go rather than leave it stuck.
+                for &(kind, detail) in down.iter().rev() {
+                    let _ = self.conn.xtest_fake_input(
+                        kind + 1,
+                        detail,
+                        CURRENT_TIME,
+                        self.root,
+                        0,
+                        0,
+                        0,
+                    );
+                }
+                for &id in &self.grabbed {
+                    let _ = self.conn.xinput_xi_ungrab_device(CURRENT_TIME, id);
+                }
+                let _ = self.conn.sync();
+                // Moves made in the last instant before the ungrab: apply them relative to
+                // wherever the pointer is now (the user's devices drive it again). Keys and
+                // buttons from then are dropped: a press replayed now could never be released.
+                self.drain();
+                self.held.clear();
+                let last = self.users_pointer();
+                if last != at {
+                    let (dx, dy) = (last.0 - at.0, last.1 - at.1);
+                    let _ = self.conn.xtest_fake_input(
+                        MOTION_NOTIFY_EVENT,
+                        1, // relative
+                        CURRENT_TIME,
+                        self.root,
+                        dx,
+                        dy,
+                        0,
+                    );
+                    let _ = self.conn.sync();
+                }
+                last
+            }
+        }
+
+        impl Drop for Hop<'_> {
+            fn drop(&mut self) {
+                self.restore();
             }
         }
 
@@ -1664,7 +3011,9 @@ pub mod screen {
             if candidates.is_empty() {
                 candidates = conn.query_tree(root).ok()?.reply().ok()?.children;
             }
-            candidates.into_iter().find(|&w| is_game_window(conn, w))
+            candidates
+                .into_iter()
+                .find(|&w| w != NONE && is_game_window(conn, w))
         }
 
         fn is_game_window(conn: &RustConnection, w: u32) -> bool {
@@ -1685,39 +3034,667 @@ pub mod screen {
 
     #[cfg(target_os = "macos")]
     mod imp {
-        use super::{Frame, GAME_CLOSED, NOT_RUNNING};
+        use super::{
+            BACKGROUND_STILL_FOR, BACKGROUND_STILL_WAIT, BackgroundStyle, Frame, GAME_CLOSED,
+            Guard, NOT_RUNNING, USER_BUSY_ERR,
+        };
         use crate::types::PlayMode;
-        use core_foundation::base::{CFType, TCFType};
+        use core_foundation::base::{CFType, CFTypeRef, TCFType};
+        use core_foundation::boolean::CFBoolean;
         use core_foundation::dictionary::CFDictionary;
+        use core_foundation::mach_port::CFMachPortInvalidate;
         use core_foundation::number::CFNumber;
+        use core_foundation::runloop::{CFRunLoop, kCFRunLoopCommonModes, kCFRunLoopDefaultMode};
         use core_foundation::string::{CFString, CFStringRef};
-        use core_graphics::event::{CGEvent, CGEventTapLocation, CGEventType, CGMouseButton};
+        use core_graphics::display::CGDisplay;
+        use core_graphics::event::{
+            CGEvent, CGEventFlags, CGEventTap, CGEventTapLocation, CGEventTapOptions,
+            CGEventTapPlacement, CGEventType, CGMouseButton, EventField,
+        };
         use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
         use core_graphics::geometry::{CGPoint, CGRect};
+        use core_graphics::sys::{CGEventRef, CGEventSourceRef};
         use core_graphics::window::{
             create_description_from_array, create_image, create_window_list, kCGNullWindowID,
-            kCGWindowBounds, kCGWindowImageBoundsIgnoreFraming, kCGWindowImageNominalResolution,
-            kCGWindowLayer, kCGWindowListExcludeDesktopElements, kCGWindowListOptionAll,
-            kCGWindowListOptionIncludingWindow, kCGWindowListOptionOnScreenAboveWindow,
+            kCGWindowAlpha, kCGWindowBounds, kCGWindowImageBoundsIgnoreFraming,
+            kCGWindowImageNominalResolution, kCGWindowLayer, kCGWindowListExcludeDesktopElements,
+            kCGWindowListOptionAll, kCGWindowListOptionIncludingWindow,
+            kCGWindowListOptionOnScreenAboveWindow, kCGWindowListOptionOnScreenOnly,
             kCGWindowNumber, kCGWindowOwnerName, kCGWindowOwnerPID,
         };
+        use foreign_types::ForeignType;
+        use objc2::rc::Retained;
+        use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSWorkspace};
         use std::cell::Cell;
+        use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+        use std::sync::{Arc, Mutex, mpsc};
         use std::time::{Duration, Instant};
 
         /// Height of a standard macOS title bar in points; Unity windows have one unless
         /// fullscreen.
         const TITLE_BAR: f64 = 28.0;
 
+        /// `kCGEventSourceStateHIDSystemState`.
+        const HID_STATE: i32 = 1;
+
+        /// Marks the events a hop posts, so its own input hold lets them through.
+        const OURS: i64 = 0x636b_6870;
+
+        /// One frame of a 60 Hz game.
+        const FRAME: Duration = Duration::from_millis(17);
+
+        /// How long one way of activating an app gets before the next is tried.
+        const ACTIVATE_WAIT: Duration = Duration::from_millis(150);
+
+        /// How long activating an app may take in all, every way included, while the user's
+        /// input is held. Past that the click is skipped (or, on the way back, their held
+        /// input is dropped rather than replayed into the game).
+        const ACTIVATE_BUDGET: Duration = Duration::from_millis(700);
+
+        /// Caps lock's key code: its key state is the lock, not a key being held.
+        const CAPS_LOCK: u16 = 57;
+
+        const NEEDS_ACCESSIBILITY: &str = "Couldn't hold back your mouse and keyboard for the \
+             click. Allow coinKeeper under System Settings > Privacy & Security > Accessibility.";
+
         unsafe extern "C" {
             fn CGEventSourceSecondsSinceLastEventType(state: i32, event_type: u32) -> f64;
+            fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
+            fn CGEventSourceFlagsState(state: i32) -> u64;
+            fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
+            fn CGEventCreateCopy(event: CGEventRef) -> CGEventRef;
+            fn CGEventSetLocation(event: CGEventRef, location: CGPoint);
+            fn CGEventSourceSetLocalEventsSuppressionInterval(source: CGEventSourceRef, secs: f64);
         }
 
+        #[link(name = "ApplicationServices", kind = "framework")]
+        unsafe extern "C" {
+            fn AXUIElementCreateSystemWide() -> CFTypeRef;
+            fn AXUIElementCreateApplication(pid: i32) -> CFTypeRef;
+            fn AXUIElementCopyAttributeValue(
+                element: CFTypeRef,
+                attribute: CFStringRef,
+                value: *mut CFTypeRef,
+            ) -> i32;
+            fn AXUIElementSetAttributeValue(
+                element: CFTypeRef,
+                attribute: CFStringRef,
+                value: CFTypeRef,
+            ) -> i32;
+            fn AXUIElementCopyElementAtPosition(
+                element: CFTypeRef,
+                x: f32,
+                y: f32,
+                found: *mut CFTypeRef,
+            ) -> i32;
+            fn AXUIElementGetPid(element: CFTypeRef, pid: *mut i32) -> i32;
+            fn AXUIElementSetMessagingTimeout(element: CFTypeRef, secs: f32) -> i32;
+        }
+
+        /// Background mode on macOS is a brief focus hop (see the `screen` module docs). Shop
+        /// Titans (Unity) only acts on clicks while it's the active app (seen live on Windows;
+        /// Unity's input follows the app's focus everywhere), and only on clicks from the
+        /// system's HID event stream, preceded by a mouse move (`CGEventPostToPid` isn't
+        /// enough). On macOS the active app is whatever the window server says, and there's no
+        /// public way to activate an app without raising it, so for each click the game is
+        /// activated, clicked with HID events, and the user's app activated again, while an
+        /// event tap holds the user's input back. Needs Accessibility permission (the event tap,
+        /// posted events and the accessibility queries), like Idle mode's clicks.
         pub fn background_supported() -> Result<(), String> {
-            Err(
-                "Background mode isn't available on macOS: macOS can't click a window without \
-             moving your mouse. Use Idle mode, which plays while you're away."
-                    .into(),
+            Ok(())
+        }
+
+        pub fn background_style() -> BackgroundStyle {
+            BackgroundStyle::FocusHop
+        }
+
+        /// The user isn't using mouse or keyboard: no input for [`BACKGROUND_STILL_FOR`], no
+        /// mouse button down, and no key down (a held modifier would change what the click
+        /// means, and its release would land in the game).
+        fn input_still() -> bool {
+            let modifiers = (CGEventFlags::CGEventFlagShift
+                | CGEventFlags::CGEventFlagControl
+                | CGEventFlags::CGEventFlagAlternate
+                | CGEventFlags::CGEventFlagCommand)
+                .bits();
+            // SAFETY: plain queries; !0 = any input event; buttons 0-2 = left, right, center.
+            unsafe {
+                let secs = CGEventSourceSecondsSinceLastEventType(HID_STATE, !0);
+                secs.is_finite()
+                    && secs >= BACKGROUND_STILL_FOR.as_secs_f64()
+                    && no_buttons_or_keys_down()
+                    && CGEventSourceFlagsState(HID_STATE) & modifiers == 0
+            }
+        }
+
+        /// No mouse button (left, right, center) and no key but caps lock is down.
+        fn no_buttons_or_keys_down() -> bool {
+            // SAFETY: plain state queries.
+            unsafe {
+                !(0..3).any(|b| CGEventSourceButtonState(HID_STATE, b))
+                    && !(0..128)
+                        .filter(|&k| k != CAPS_LOCK)
+                        .any(|k| CGEventSourceKeyState(HID_STATE, k))
+            }
+        }
+
+        /// The pid of the app that owns the frontmost normal window.
+        fn front_window_pid() -> Option<i64> {
+            windows(
+                kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+                kCGNullWindowID,
             )
+            .into_iter()
+            .find(|w| w.layer == 0)
+            .map(|w| w.pid)
+        }
+
+        /// An accessibility element, released when dropped.
+        struct Ax(CFType);
+
+        impl Ax {
+            fn wrap(r: CFTypeRef) -> Option<Self> {
+                // SAFETY: a +1 reference (create or copy rule), owned from here.
+                (!r.is_null()).then(|| Self(unsafe { CFType::wrap_under_create_rule(r) }))
+            }
+
+            /// The whole system: what's focused, what's where. Asks apps for at most 0.25 s, so
+            /// a hung one can't stall a click.
+            fn system() -> Option<Self> {
+                // SAFETY: plain calls on a valid element.
+                let ax = Self::wrap(unsafe { AXUIElementCreateSystemWide() })?;
+                unsafe { AXUIElementSetMessagingTimeout(ax.0.as_CFTypeRef(), 0.25) };
+                Some(ax)
+            }
+
+            fn app(pid: i32) -> Option<Self> {
+                // SAFETY: plain calls on a valid element.
+                let ax = Self::wrap(unsafe { AXUIElementCreateApplication(pid) })?;
+                unsafe { AXUIElementSetMessagingTimeout(ax.0.as_CFTypeRef(), 0.25) };
+                Some(ax)
+            }
+
+            fn pid(&self) -> Option<i32> {
+                let mut pid = 0;
+                // SAFETY: valid element and out-pointer.
+                (unsafe { AXUIElementGetPid(self.0.as_CFTypeRef(), &mut pid) } == 0).then_some(pid)
+            }
+
+            fn attribute(&self, name: &'static str) -> Option<Self> {
+                let name = CFString::from_static_string(name);
+                let mut value: CFTypeRef = std::ptr::null();
+                // SAFETY: valid element, attribute name and out-pointer; the value is +1.
+                let err = unsafe {
+                    AXUIElementCopyAttributeValue(
+                        self.0.as_CFTypeRef(),
+                        name.as_concrete_TypeRef(),
+                        &mut value,
+                    )
+                };
+                if err == 0 { Self::wrap(value) } else { None }
+            }
+        }
+
+        /// The pid of the active app (the one that gets key events). Asked of the
+        /// accessibility server, which answers synchronously; AppKit's view (the fallback)
+        /// can lag on threads without a run loop.
+        fn active_pid() -> Option<i32> {
+            Ax::system()
+                .and_then(|s| s.attribute("AXFocusedApplication"))
+                .and_then(|app| app.pid())
+                .or_else(|| {
+                    NSWorkspace::sharedWorkspace()
+                        .frontmostApplication()
+                        .map(|a| a.processIdentifier())
+                })
+        }
+
+        /// The pid of the app whose window would get a click at `pt` (global points): the
+        /// window server's own hit test, so floating windows, the Dock, notification banners
+        /// and menus count, and click-through overlays don't. `None` if it can't tell.
+        fn pid_under(pt: CGPoint) -> Option<i32> {
+            let system = Ax::system()?;
+            let mut found: CFTypeRef = std::ptr::null();
+            // SAFETY: valid element and out-pointer; the result is +1.
+            let err = unsafe {
+                AXUIElementCopyElementAtPosition(
+                    system.0.as_CFTypeRef(),
+                    pt.x as f32,
+                    pt.y as f32,
+                    &mut found,
+                )
+            };
+            if err != 0 {
+                return None;
+            }
+            Ax::wrap(found)?.pid()
+        }
+
+        /// Something of another app's covers `pt` above window `id`: per the hit test, or if
+        /// that can't tell, any visible window above it there, whatever its layer.
+        fn covered(id: u32, pid: i64, pt: CGPoint) -> bool {
+            match pid_under(pt) {
+                Some(p) => i64::from(p) != pid,
+                None => windows(kCGWindowListOptionOnScreenAboveWindow, id)
+                    .iter()
+                    .any(|w| w.pid != pid && w.alpha > 0.0 && w.bounds.contains(&pt)),
+            }
+        }
+
+        /// Make the app with `pid` frontmost through System Events (works where other ways
+        /// are refused). Waits at most `wait`: the first run shows an Automation permission
+        /// prompt, and waiting on that would also hang Stop / closing the app.
+        fn set_frontmost(pid: i64, wait: Duration) {
+            let Ok(mut child) = std::process::Command::new("osascript")
+                .arg("-e")
+                .arg(format!(
+                    "tell application \"System Events\" to set frontmost of (first process \
+                     whose unix id is {pid}) to true"
+                ))
+                .spawn()
+            else {
+                return;
+            };
+            let deadline = Instant::now() + wait;
+            while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if !matches!(child.try_wait(), Ok(Some(_))) {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+
+        /// Poll `done` until `deadline`.
+        fn wait_for(done: &impl Fn() -> bool, deadline: Instant) -> bool {
+            loop {
+                if done() {
+                    return true;
+                }
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(4));
+            }
+        }
+
+        /// The way of activating an app that worked last ([`activate`]); tried first next
+        /// time, so a Mac that refuses one way doesn't wait it out on every click.
+        static ACTIVATE_WITH: AtomicU8 = AtomicU8::new(0);
+
+        /// Activate `app` until `done`, within [`ACTIVATE_BUDGET`]. Three ways, the last one
+        /// that worked first: AppKit (refused for background apps under macOS 14's cooperative
+        /// activation), the accessibility API (the app is asked to come to the front itself)
+        /// and System Events (slowest: a process per call).
+        fn activate(app: &NSRunningApplication, done: impl Fn() -> bool) -> bool {
+            if done() {
+                return true;
+            }
+            let pid = app.processIdentifier();
+            let deadline = Instant::now() + ACTIVATE_BUDGET;
+            let first = ACTIVATE_WITH.load(Ordering::Relaxed) % 3;
+            for way in (first..3).chain(0..first) {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                match way {
+                    0 => {
+                        // Deprecated in macOS 14 (where it's ignored, not harmful).
+                        #[allow(deprecated)]
+                        let options = NSApplicationActivationOptions::ActivateIgnoringOtherApps;
+                        app.activateWithOptions(options);
+                    }
+                    1 => {
+                        if let Some(ax) = Ax::app(pid) {
+                            let name = CFString::from_static_string("AXFrontmost");
+                            // SAFETY: valid element, attribute name and CFBoolean.
+                            unsafe {
+                                AXUIElementSetAttributeValue(
+                                    ax.0.as_CFTypeRef(),
+                                    name.as_concrete_TypeRef(),
+                                    CFBoolean::true_value().as_CFTypeRef(),
+                                )
+                            };
+                        }
+                    }
+                    _ => set_frontmost(pid.into(), left),
+                }
+                let until = deadline.min(Instant::now() + ACTIVATE_WAIT);
+                if wait_for(&done, until) {
+                    ACTIVATE_WITH.store(way, Ordering::Relaxed);
+                    return true;
+                }
+            }
+            false
+        }
+
+        fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+            m.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        /// What the user did while their input was held.
+        #[derive(Default)]
+        struct Held {
+            /// Sum of their mouse moves, in points.
+            moved: (f64, f64),
+            /// Copies of their events (moves, drags, buttons, keys, modifiers, scrolls), in
+            /// order, each with how far they had moved the mouse by then.
+            events: Vec<(HeldEvent, (f64, f64))>,
+        }
+
+        struct HeldEvent(CGEvent);
+
+        // SAFETY: a CGEvent is a CoreFoundation object (thread-safe retain/release). Each copy is
+        // only touched by one thread at a time: the tap thread makes it, the hop posts it after
+        // the tap has stopped.
+        unsafe impl Send for HeldEvent {}
+
+        /// The input a hop holds back.
+        const HELD_TYPES: [CGEventType; 14] = [
+            CGEventType::MouseMoved,
+            CGEventType::LeftMouseDown,
+            CGEventType::LeftMouseUp,
+            CGEventType::RightMouseDown,
+            CGEventType::RightMouseUp,
+            CGEventType::OtherMouseDown,
+            CGEventType::OtherMouseUp,
+            CGEventType::LeftMouseDragged,
+            CGEventType::RightMouseDragged,
+            CGEventType::OtherMouseDragged,
+            CGEventType::KeyDown,
+            CGEventType::KeyUp,
+            CGEventType::FlagsChanged,
+            CGEventType::ScrollWheel,
+        ];
+
+        /// The event tap's callback: drop the user's event before any app sees it (by turning
+        /// it into a null event, which the system discards), keeping a copy and how far the
+        /// user had moved by then. The hop's own events (marked [`OURS`]) pass.
+        fn hold(held: &Mutex<Held>, disabled: &AtomicBool, ty: CGEventType, ev: &CGEvent) {
+            if matches!(
+                ty,
+                CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
+            ) {
+                disabled.store(true, Ordering::SeqCst);
+                return;
+            }
+            if ev.get_integer_value_field(EventField::EVENT_SOURCE_USER_DATA) == OURS {
+                return;
+            }
+            let mut held = lock(held);
+            let is_move = matches!(ty, CGEventType::MouseMoved);
+            if is_move
+                || matches!(
+                    ty,
+                    CGEventType::LeftMouseDragged
+                        | CGEventType::RightMouseDragged
+                        | CGEventType::OtherMouseDragged
+                )
+            {
+                held.moved.0 += ev.get_integer_value_field(EventField::MOUSE_EVENT_DELTA_X) as f64;
+                held.moved.1 += ev.get_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y) as f64;
+            }
+            let moved = held.moved;
+            // A run of plain moves only needs its last one replayed.
+            if is_move
+                && let Some((last, at)) = held.events.last_mut()
+                && matches!(last.0.get_type(), CGEventType::MouseMoved)
+            {
+                *at = moved;
+            } else {
+                // SAFETY: `ev` is a valid event; the copy is a new reference (create rule),
+                // owned from here by the `CGEvent` wrapper.
+                let copy = unsafe { CGEventCreateCopy(ev.as_ptr()) };
+                if !copy.is_null() {
+                    // SAFETY: as above, non-null and owned.
+                    let copy = HeldEvent(unsafe { CGEvent::from_ptr(copy) });
+                    held.events.push((copy, moved));
+                }
+            }
+            ev.set_type(CGEventType::Null);
+        }
+
+        /// While alive, a HID-level event tap on its own thread holds the user's input back
+        /// (see [`hold`]). Needs Accessibility permission.
+        struct HoldInput {
+            held: Arc<Mutex<Held>>,
+            stop: Arc<AtomicBool>,
+            run_loop: CFRunLoop,
+            thread: Option<std::thread::JoinHandle<()>>,
+        }
+
+        impl HoldInput {
+            fn start() -> Result<Self, String> {
+                let held = Arc::new(Mutex::new(Held::default()));
+                let stop = Arc::new(AtomicBool::new(false));
+                let (tx, rx) = mpsc::channel();
+                let (h, s) = (held.clone(), stop.clone());
+                let thread = std::thread::spawn(move || {
+                    let disabled = Arc::new(AtomicBool::new(false));
+                    let d = disabled.clone();
+                    let Ok(tap) = CGEventTap::new(
+                        CGEventTapLocation::HID,
+                        CGEventTapPlacement::HeadInsertEventTap,
+                        CGEventTapOptions::Default,
+                        HELD_TYPES.to_vec(),
+                        move |_, ty, ev| {
+                            hold(&h, &d, ty, ev);
+                            None
+                        },
+                    ) else {
+                        let _ = tx.send(None);
+                        return;
+                    };
+                    let Ok(source) = tap.mach_port.create_runloop_source(0) else {
+                        let _ = tx.send(None);
+                        return;
+                    };
+                    let run_loop = CFRunLoop::get_current();
+                    // SAFETY: the run loop mode constants are static CFStrings.
+                    run_loop.add_source(&source, unsafe { kCFRunLoopCommonModes });
+                    tap.enable();
+                    let _ = tx.send(Some(run_loop.clone()));
+                    while !s.load(Ordering::SeqCst) {
+                        // The system switches a slow tap off; switch it back on.
+                        if disabled.swap(false, Ordering::SeqCst) {
+                            tap.enable();
+                        }
+                        // SAFETY: as above.
+                        let mode = unsafe { kCFRunLoopDefaultMode };
+                        CFRunLoop::run_in_mode(mode, Duration::from_millis(20), false);
+                    }
+                    // Remove the tap for good before this thread stops servicing it, so input
+                    // never waits on a tap nobody runs.
+                    // SAFETY: a valid mach port owned by `tap`.
+                    unsafe { CFMachPortInvalidate(tap.mach_port.as_concrete_TypeRef()) };
+                });
+                match rx.recv_timeout(Duration::from_secs(1)) {
+                    Ok(Some(run_loop)) => Ok(Self {
+                        held,
+                        stop,
+                        run_loop,
+                        thread: Some(thread),
+                    }),
+                    _ => {
+                        stop.store(true, Ordering::SeqCst);
+                        Err(NEEDS_ACCESSIBILITY.into())
+                    }
+                }
+            }
+
+            fn moved(&self) -> (f64, f64) {
+                lock(&self.held).moved
+            }
+
+            /// Stop holding; what the user did meanwhile.
+            fn finish(mut self) -> Held {
+                self.stop_tap();
+                std::mem::take(&mut *lock(&self.held))
+            }
+
+            fn stop_tap(&mut self) {
+                self.stop.store(true, Ordering::SeqCst);
+                self.run_loop.stop();
+                if let Some(t) = self.thread.take() {
+                    let _ = t.join();
+                }
+            }
+        }
+
+        impl Drop for HoldInput {
+            fn drop(&mut self) {
+                self.stop_tap();
+            }
+        }
+
+        /// Post a HID event marked as the hop's own, at `at`.
+        fn post_marked(ev: &CGEvent, at: Option<CGPoint>) {
+            if let Some(at) = at {
+                // SAFETY: a valid event.
+                unsafe { CGEventSetLocation(ev.as_ptr(), at) };
+            }
+            ev.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, OURS);
+            ev.post(CGEventTapLocation::HID);
+        }
+
+        /// Post a marked left-button mouse event of type `ty` at `at`.
+        fn post_mouse(ty: CGEventType, at: CGPoint) -> Result<(), String> {
+            let src = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+                .map_err(|_| "Couldn't create a mouse event source.")?;
+            // Don't mute the user's own mouse and keyboard after our event (by default macOS
+            // suppresses local input for 0.25 s after a posted event).
+            // SAFETY: a valid event source.
+            unsafe { CGEventSourceSetLocalEventsSuppressionInterval(src.as_ptr(), 0.0) };
+            let ev = CGEvent::new_mouse_event(src, ty, at, CGMouseButton::Left)
+                .map_err(|_| NEEDS_ACCESSIBILITY)?;
+            post_marked(&ev, None);
+            Ok(())
+        }
+
+        /// The cursor position.
+        fn cursor() -> Option<CGPoint> {
+            CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+                .ok()
+                .and_then(|src| CGEvent::new(src).ok())
+                .map(|e| e.location())
+        }
+
+        fn running(pid: i64) -> Option<Retained<NSRunningApplication>> {
+            NSRunningApplication::runningApplicationWithProcessIdentifier(pid.try_into().ok()?)
+        }
+
+        /// One focus hop. While it lives, the user's input is held; [`Hop::restore`], or
+        /// dropping it on any early return, reactivates the app that was active, replays the
+        /// user's held events in order (each where their pointer was at the time), puts the
+        /// cursor where they moved it and stops holding.
+        struct Hop {
+            hold: Option<HoldInput>,
+            game_pid: i32,
+            /// The active app before the hop.
+            prev: Option<Retained<NSRunningApplication>>,
+            /// The app whose window was in front before the hop, if not `prev` or the game
+            /// (`prev` then has no window in front, e.g. Finder showing only the desktop).
+            prev_front: Option<Retained<NSRunningApplication>>,
+            home: CGPoint,
+            activated: bool,
+            moved_cursor: bool,
+        }
+
+        impl Hop {
+            fn start(game_pid: i32) -> Result<Self, String> {
+                let home = cursor().ok_or("Couldn't read the mouse position.")?;
+                let hold = HoldInput::start()?;
+                let prev = active_pid().and_then(|p| running(p.into()));
+                let prev_pid = prev.as_ref().map(|a| i64::from(a.processIdentifier()));
+                let prev_front = front_window_pid()
+                    .filter(|&p| Some(p) != prev_pid && p != i64::from(game_pid))
+                    .and_then(running);
+                let hop = Self {
+                    hold: Some(hold),
+                    game_pid,
+                    prev,
+                    prev_front,
+                    home,
+                    activated: false,
+                    moved_cursor: false,
+                };
+                // Input from before the tap was in place wasn't held: a button or key pressed
+                // then is still down. Check again now that it is (dropping the hop replays
+                // anything held meanwhile; nothing has changed yet).
+                if !no_buttons_or_keys_down() {
+                    return Err(USER_BUSY_ERR.into());
+                }
+                Ok(hop)
+            }
+
+            fn prev_pid(&self) -> Option<i32> {
+                self.prev.as_ref().map(|a| a.processIdentifier())
+            }
+
+            fn activate(&mut self, game: &NSRunningApplication, done: impl Fn() -> bool) -> bool {
+                self.activated = true;
+                activate(game, done)
+            }
+
+            fn post(&mut self, ty: CGEventType, at: CGPoint) -> Result<(), String> {
+                self.moved_cursor = true;
+                post_mouse(ty, at)
+            }
+
+            /// End the hop (see [`Hop`]); returns where the cursor was put.
+            fn restore(&mut self) -> CGPoint {
+                let Some(hold) = self.hold.take() else {
+                    return self.home;
+                };
+                // Back to the user's apps, still holding their input. Their held events may
+                // only be replayed once the game isn't the active app any more (or if it was
+                // never activated): replaying them into the game would type and click in it.
+                let mut safe = !self.activated;
+                if self.activated {
+                    let game = self.game_pid;
+                    let usable = |a: &&Retained<NSRunningApplication>| {
+                        !a.isTerminated() && a.processIdentifier() != game
+                    };
+                    // First the app whose window was in front, so the game's window doesn't
+                    // stay on top of the user's when their active app has none in front.
+                    if let Some(front) = self.prev_front.as_ref().filter(usable) {
+                        let p = front.processIdentifier();
+                        activate(front, || active_pid() == Some(p));
+                    }
+                    if let Some(prev) = self.prev.as_ref().filter(usable) {
+                        let p = prev.processIdentifier();
+                        activate(prev, || active_pid() == Some(p));
+                    }
+                    // Nothing to go back to (nothing was active, the app quit, activation was
+                    // refused): the game stays active, so nothing is replayed into it.
+                    safe = active_pid().is_some_and(|p| p != game);
+                }
+                let at = |(dx, dy): (f64, f64)| CGPoint::new(self.home.x + dx, self.home.y + dy);
+                // The cursor goes where the user moved it before the hold ends, so their next
+                // moves carry on from there.
+                let moved = hold.moved();
+                if self.moved_cursor || moved != (0.0, 0.0) {
+                    let _ = post_mouse(CGEventType::MouseMoved, at(moved));
+                }
+                let held = hold.finish();
+                if safe {
+                    for (HeldEvent(ev), by) in &held.events {
+                        post_marked(ev, Some(at(*by)));
+                    }
+                }
+                let end = at(held.moved);
+                if (safe && !held.events.is_empty()) || held.moved != moved {
+                    let _ = post_mouse(CGEventType::MouseMoved, end);
+                }
+                end
+            }
+        }
+
+        impl Drop for Hop {
+            fn drop(&mut self) {
+                self.restore();
+            }
         }
 
         struct Info {
@@ -1725,6 +3702,7 @@ pub mod screen {
             pid: i64,
             owner: String,
             layer: i64,
+            alpha: f64,
             bounds: CGRect,
         }
 
@@ -1741,21 +3719,18 @@ pub mod screen {
                     // SAFETY: the kCGWindow* keys are valid static CFStrings.
                     let get =
                         |key: CFStringRef| d.find(unsafe { CFString::wrap_under_get_rule(key) });
-                    let num = |key| {
-                        get(key)
-                            .and_then(|v| v.downcast::<CFNumber>())
-                            .and_then(|n| n.to_i64())
-                    };
+                    let num = |key| get(key).and_then(|v| v.downcast::<CFNumber>());
                     // SAFETY: as above.
                     unsafe {
                         Some(Info {
-                            id: num(kCGWindowNumber)? as u32,
-                            pid: num(kCGWindowOwnerPID).unwrap_or(0),
+                            id: num(kCGWindowNumber)?.to_i64()? as u32,
+                            pid: num(kCGWindowOwnerPID).and_then(|n| n.to_i64()).unwrap_or(0),
                             owner: get(kCGWindowOwnerName)
                                 .and_then(|v| v.downcast::<CFString>())
                                 .map(|s| s.to_string())
                                 .unwrap_or_default(),
-                            layer: num(kCGWindowLayer).unwrap_or(0),
+                            layer: num(kCGWindowLayer).and_then(|n| n.to_i64()).unwrap_or(0),
+                            alpha: num(kCGWindowAlpha).and_then(|n| n.to_f64()).unwrap_or(1.0),
                             bounds: get(kCGWindowBounds)
                                 .and_then(|v| v.downcast::<CFDictionary>())
                                 .and_then(|b| CGRect::from_dict_representation(&b))?,
@@ -1768,6 +3743,21 @@ pub mod screen {
         fn is_game(owner: &str) -> bool {
             let o = owner.to_ascii_lowercase().replace(' ', "");
             o == "shoptitans" || o == "shoptitan"
+        }
+
+        /// `b` covers a whole display exactly: a fullscreen window, which has no title bar.
+        fn fills_a_display(b: &CGRect) -> bool {
+            let near = |a: f64, b: f64| (a - b).abs() < 1.0;
+            CGDisplay::active_displays()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|id| CGDisplay::new(id).bounds())
+                .any(|d| {
+                    near(d.origin.x, b.origin.x)
+                        && near(d.origin.y, b.origin.y)
+                        && near(d.size.width, b.size.width)
+                        && near(d.size.height, b.size.height)
+                })
         }
 
         pub struct Window {
@@ -1804,11 +3794,12 @@ pub mod screen {
                     .ok_or_else(|| GAME_CLOSED.to_string())
             }
 
-            /// Client area in global points: the window minus its title bar (heuristic: a window
-            /// that starts at the top of a display is treated as fullscreen).
+            /// Client area in global points: the window minus its title bar, unless it fills a
+            /// display (fullscreen). Global y can be negative (a display above the main one),
+            /// so where the window starts says nothing by itself.
             fn client_bounds(&self) -> Result<CGRect, String> {
                 let mut b = self.info()?.bounds;
-                if b.origin.y > 0.0 {
+                if !fills_a_display(&b) {
                     b.origin.y += TITLE_BAR;
                     b.size.height = (b.size.height - TITLE_BAR).max(0.0);
                 }
@@ -1855,43 +3846,78 @@ pub mod screen {
                 })
             }
 
-            pub fn post_click(&mut self, _x: u32, _y: u32) -> Result<(), String> {
-                background_supported()
-            }
-
-            pub fn real_click(&mut self, x: u32, y: u32) -> Result<(), String> {
+            /// Brief focus hop (see [`background_supported`] and [`Hop`]).
+            pub fn background_click(
+                &mut self,
+                x: u32,
+                y: u32,
+                guard: &mut Guard,
+            ) -> Result<(), String> {
+                let deadline = Instant::now() + BACKGROUND_STILL_WAIT;
+                loop {
+                    guard.cancelled()?;
+                    if input_still() {
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(USER_BUSY_ERR.into());
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                // Activating a game on another Space (or minimized) would switch Spaces.
+                let on_screen = windows(kCGWindowListOptionOnScreenOnly, kCGNullWindowID)
+                    .iter()
+                    .any(|w| w.id == self.id);
+                if !on_screen {
+                    return Err(
+                        "Shop Titans isn't on your current desktop. Keep its window on \
+                         this Space (other windows may cover it) or use Idle mode."
+                            .into(),
+                    );
+                }
+                // The wait can be long: last look before the hop.
+                guard.confirm(|| self.capture())?;
                 let b = self.client_bounds()?;
                 let pt = CGPoint::new(b.origin.x + x as f64, b.origin.y + y as f64);
-                // If another window covers the spot, bring the game to the front first.
-                let covered = windows(kCGWindowListOptionOnScreenAboveWindow, self.id)
-                    .iter()
-                    .any(|w| w.layer == 0 && w.bounds.contains(&pt));
-                if covered {
-                    let pid = self.info()?.pid;
-                    // Don't block on it: the first run shows an Automation permission prompt, and
-                    // waiting on that would also hang Stop / closing the app.
-                    if let Ok(mut child) = std::process::Command::new("osascript")
-                        .arg("-e")
-                        .arg(format!(
-                            "tell application \"System Events\" to set frontmost of (first process \
-                         whose unix id is {pid}) to true"
-                        ))
-                        .spawn()
-                    {
-                        let deadline = Instant::now() + Duration::from_secs(2);
-                        while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
-                            std::thread::sleep(Duration::from_millis(50));
-                        }
-                        if !matches!(child.try_wait(), Ok(Some(_))) {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                        }
-                    }
+                let pid = self.info()?.pid as i32;
+                let game = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+                    .ok_or(GAME_CLOSED)?;
+                // HID clicks land on whatever is on top: click only once the game is the
+                // active app and it's what's under the point.
+                let id = self.id;
+                let on_top = || active_pid() == Some(pid) && !covered(id, pid.into(), pt);
+                let mut hop = Hop::start(pid)?;
+                let already = hop.prev_pid() == Some(pid) && on_top();
+                if !already && !hop.activate(&game, on_top) {
+                    return Err(
+                        "Shop Titans didn't come to the front in time, so the click was skipped."
+                            .into(),
+                    );
+                }
+                // Unity acts on a click only after a move, and wants the activation a frame
+                // before the press; press and release go in different frames.
+                hop.post(CGEventType::MouseMoved, pt)?;
+                std::thread::sleep(FRAME);
+                guard.cancelled()?;
+                hop.post(CGEventType::LeftMouseDown, pt)?;
+                std::thread::sleep(2 * FRAME);
+                hop.post(CGEventType::LeftMouseUp, pt)?;
+                std::thread::sleep(FRAME);
+                let at = hop.restore();
+                self.bot_input_at = Some((Instant::now(), at));
+                Ok(())
+            }
+
+            pub fn real_click(&mut self, x: u32, y: u32, guard: &mut Guard) -> Result<(), String> {
+                guard.confirm(|| self.capture())?;
+                let b = self.client_bounds()?;
+                let pt = CGPoint::new(b.origin.x + x as f64, b.origin.y + y as f64);
+                let pid = self.info()?.pid;
+                // If something covers the spot, bring the game to the front first.
+                if covered(self.id, pid, pt) {
+                    set_frontmost(pid, Duration::from_secs(2));
                     std::thread::sleep(Duration::from_millis(300));
-                    if windows(kCGWindowListOptionOnScreenAboveWindow, self.id)
-                        .iter()
-                        .any(|w| w.layer == 0 && w.bounds.contains(&pt))
-                    {
+                    if covered(self.id, pid, pt) {
                         return Err("Another window is covering Shop Titans.".into());
                     }
                 }
@@ -1945,15 +3971,11 @@ pub mod screen {
                     .map_or(Duration::MAX, |t| now.saturating_duration_since(t))
             }
         }
-
-        // Silence "unused" for CFType on some SDK combinations.
-        #[allow(dead_code)]
-        type _Unused = CFType;
     }
 
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     mod imp {
-        use super::Frame;
+        use super::{Frame, Guard};
         use crate::types::PlayMode;
         use std::time::Duration;
 
@@ -1961,6 +3983,10 @@ pub mod screen {
 
         pub fn background_supported() -> Result<(), String> {
             Err(UNSUPPORTED.into())
+        }
+
+        pub fn background_style() -> super::BackgroundStyle {
+            super::BackgroundStyle::Seamless
         }
 
         pub struct Window;
@@ -1978,10 +4004,20 @@ pub mod screen {
             pub fn capture(&mut self) -> Result<Frame, String> {
                 Err(UNSUPPORTED.into())
             }
-            pub fn post_click(&mut self, _x: u32, _y: u32) -> Result<(), String> {
+            pub fn background_click(
+                &mut self,
+                _x: u32,
+                _y: u32,
+                _guard: &mut Guard,
+            ) -> Result<(), String> {
                 Err(UNSUPPORTED.into())
             }
-            pub fn real_click(&mut self, _x: u32, _y: u32) -> Result<(), String> {
+            pub fn real_click(
+                &mut self,
+                _x: u32,
+                _y: u32,
+                _guard: &mut Guard,
+            ) -> Result<(), String> {
                 Err(UNSUPPORTED.into())
             }
             pub fn user_idle_for(&self) -> Duration {

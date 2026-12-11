@@ -1,13 +1,20 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-//! The window: Basic and Advanced tabs, play-mode picker, start/stop, updates.
+//! The window: a dashboard (Start/Stop, status, session stats, live view, activity log), a
+//! first-run checklist, Basic and Advanced settings tabs, the update bar and a global stop hotkey.
 //! This is the app's entry point; the bot and its types live in the `coinkeeper` library.
 
 use coinkeeper::bot::Bot;
-use coinkeeper::game::screen;
-use coinkeeper::types::{BotStatus, PlayMode, Settings};
+use coinkeeper::game::{self, GameInstall, screen};
+use coinkeeper::types::{BotStats, BotStatus, PlayMode, Preview, STOP_HOTKEYS, Settings};
 use coinkeeper::update::{self, Release};
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{
+    self, Align, Align2, Color32, FontFamily, FontId, Layout, RichText, Sense, Stroke, StrokeKind,
+    vec2,
+};
+use global_hotkey::hotkey::HotKey;
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -16,19 +23,63 @@ use std::time::{Duration, Instant};
 const SAVE_DELAY: Duration = Duration::from_millis(500);
 /// How often to look for a new release while the app stays open.
 const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+/// How often the first-run checks (game installed/running, macOS permissions) are redone.
+const RECHECK_EVERY: Duration = Duration::from_secs(4);
+/// Font family name for the semibold UI face (see [`load_fonts`]).
+const BOLD: &str = "bold";
+
+/// Colours. Status colours are reserved for state and always come with a label.
+mod theme {
+    use eframe::egui::Color32;
+    const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
+        Color32::from_rgb(r, g, b)
+    }
+    pub const BG: Color32 = rgb(0x14, 0x16, 0x1b);
+    pub const BAR: Color32 = rgb(0x0f, 0x11, 0x15);
+    pub const CARD: Color32 = rgb(0x1c, 0x1f, 0x26);
+    pub const TILE: Color32 = rgb(0x23, 0x27, 0x2f);
+    pub const RAISED: Color32 = rgb(0x2a, 0x2e, 0x38);
+    pub const HOVER: Color32 = rgb(0x33, 0x38, 0x44);
+    pub const LINE: Color32 = rgb(0x2b, 0x30, 0x3a);
+    pub const TEXT: Color32 = rgb(0xec, 0xee, 0xf2);
+    pub const MUTED: Color32 = rgb(0x9a, 0xa1, 0xad);
+    pub const GOLD: Color32 = rgb(0xf2, 0xb3, 0x3d);
+    pub const GOLD_DIM: Color32 = rgb(0x6e, 0x53, 0x1d);
+    pub const ON_GOLD: Color32 = rgb(0x1f, 0x17, 0x05);
+    pub const STOP: Color32 = rgb(0xc8, 0x3a, 0x3b);
+    pub const GOOD: Color32 = rgb(0x0a, 0xac, 0x23);
+    pub const INFO: Color32 = rgb(0x33, 0x8c, 0xed);
+    pub const WARN: Color32 = rgb(0xfb, 0xb3, 0x15);
+    pub const BAD: Color32 = rgb(0xdc, 0x3c, 0x3d);
+    /// Live-view box colours, picked per label so each kind of thing keeps its colour.
+    pub const BOXES: [Color32; 8] = [
+        rgb(0x33, 0x8c, 0xed),
+        rgb(0xe7, 0x66, 0x24),
+        rgb(0x00, 0xa8, 0x88),
+        rgb(0xd2, 0x8e, 0x05),
+        rgb(0xe2, 0x4d, 0x8b),
+        rgb(0x0a, 0xac, 0x23),
+        rgb(0x98, 0x87, 0xef),
+        rgb(0xeb, 0x62, 0x63),
+    ];
+}
 
 fn run(settings: Settings) -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("coinKeeper")
-            .with_inner_size([460.0, 580.0])
-            .with_min_inner_size([380.0, 440.0]),
+            .with_icon(app_icon())
+            .with_inner_size([1060.0, 760.0])
+            .with_min_inner_size([560.0, 480.0]),
         ..Default::default()
     };
     eframe::run_native(
         "coinKeeper",
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, settings)))),
+        Box::new(move |cc| {
+            apply_theme(&cc.egui_ctx);
+            Ok(Box::new(App::new(&cc.egui_ctx, settings)))
+        }),
     )
 }
 
@@ -42,6 +93,7 @@ fn is_active(status: &BotStatus) -> bool {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
+    Dashboard,
     Basic,
     Advanced,
 }
@@ -58,6 +110,112 @@ enum UpdateState {
     Failed(String),
 }
 
+/// The last frame the bot showed us, uploaded to the GPU.
+struct LiveView {
+    frame_id: u64,
+    texture: egui::TextureHandle,
+    size: [u32; 2],
+    boxes: Vec<(String, [u32; 4])>,
+}
+
+/// First-run checks, redone every [`RECHECK_EVERY`].
+struct Checks {
+    game: Result<GameInstall, String>,
+    game_running: bool,
+    /// macOS: Screen Recording and Accessibility are allowed. Always true elsewhere.
+    screen_recording: bool,
+    accessibility: bool,
+    /// `Settings::game_path` the checks ran with, and when.
+    path: Option<PathBuf>,
+    at: Instant,
+}
+
+impl Checks {
+    fn run(settings: &Settings) -> Self {
+        Self {
+            game: game::find(settings),
+            game_running: game::is_running(),
+            screen_recording: mac::screen_recording_allowed(),
+            accessibility: mac::accessibility_allowed(),
+            path: settings.game_path.clone(),
+            at: Instant::now(),
+        }
+    }
+
+    fn all_ok(&self) -> bool {
+        self.game.is_ok() && self.screen_recording && self.accessibility
+    }
+}
+
+/// The system-wide stop hotkey. It is only registered while the bot plays.
+struct StopKey {
+    manager: Result<GlobalHotKeyManager, String>,
+    held: Option<HotKey>,
+    /// The combination last asked for (registered or failed), so a failure isn't retried every frame.
+    wanted: Option<String>,
+    error: Option<String>,
+    pressed: Arc<AtomicBool>,
+}
+
+impl StopKey {
+    fn new(ctx: &egui::Context) -> Self {
+        let pressed = Arc::new(AtomicBool::new(false));
+        let (flag, ctx) = (pressed.clone(), ctx.clone());
+        GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
+            if e.state == HotKeyState::Pressed {
+                flag.store(true, Ordering::Relaxed);
+                ctx.request_repaint();
+            }
+        }));
+        Self {
+            manager: GlobalHotKeyManager::new()
+                .map_err(|e| format!("The stop hotkey isn't available on this system ({e}).")),
+            held: None,
+            wanted: None,
+            error: None,
+            pressed,
+        }
+    }
+
+    /// Hold `want` (or nothing). Cheap when nothing changed.
+    fn sync(&mut self, want: Option<&str>) {
+        if self.wanted.as_deref() == want {
+            return;
+        }
+        self.wanted = want.map(str::to_owned);
+        self.error = None;
+        if let (Ok(m), Some(h)) = (&self.manager, self.held.take()) {
+            let _ = m.unregister(h);
+        }
+        let Some(want) = want else { return };
+        let manager = match &self.manager {
+            Ok(m) => m,
+            Err(e) => {
+                self.error = Some(e.clone());
+                return;
+            }
+        };
+        match want.parse::<HotKey>() {
+            Ok(h) => match manager.register(h) {
+                Ok(()) => self.held = Some(h),
+                Err(_) => {
+                    self.error = Some(format!(
+                        "{want} is already used by another app, so it can't stop the bot. \
+                         Pick another key under Basic > Stop hotkey."
+                    ))
+                }
+            },
+            Err(e) => self.error = Some(format!("Stop hotkey \"{want}\" isn't valid ({e}).")),
+        }
+        // Drop presses that arrived for the previous key.
+        self.pressed.store(false, Ordering::Relaxed);
+    }
+
+    fn take_press(&self) -> bool {
+        self.pressed.swap(false, Ordering::Relaxed)
+    }
+}
+
 struct App {
     settings: Settings,
     /// What is on disk; differs from `settings` while a save is pending.
@@ -67,9 +225,24 @@ struct App {
     tab: Tab,
     /// `screen::background_supported()`, asked once at startup.
     background: Result<(), String>,
+    /// How Background mode clicks here (seamless or a brief focus hop), asked at startup.
+    background_style: screen::BackgroundStyle,
     bot: Option<Bot>,
+    /// Settings the running bot was started with, to tell the user when edits are pending.
+    started_with: Option<Settings>,
     /// A bot being stopped on a helper thread (stopping joins its thread, which may take a moment).
     stopping: Option<JoinHandle<()>>,
+    /// The latest session's numbers, log and picture; kept after Stop so the summary stays up.
+    stats: BotStats,
+    log: Vec<String>,
+    live: Option<LiveView>,
+    show_boxes: bool,
+    /// When this session started, and how long it ran once it ended.
+    session: Option<(Instant, Option<Duration>)>,
+    /// One-line note under the status, e.g. "Stopped with Ctrl+Shift+X."
+    notice: Option<String>,
+    checks: Checks,
+    stop_key: StopKey,
     use_local_game: bool,
     game_path_text: String,
     update: Arc<Mutex<UpdateState>>,
@@ -81,8 +254,15 @@ impl App {
     fn new(ctx: &egui::Context, mut settings: Settings) -> Self {
         let saved = settings.clone();
         let background = screen::background_supported();
+        let background_style = screen::background_style();
         if background.is_err() && settings.mode == PlayMode::Background {
             settings.mode = PlayMode::Idle;
+        }
+        // "" is "Off", a choice of its own; anything else must be a key we offer.
+        if !settings.stop_hotkey.is_empty()
+            && !STOP_HOTKEYS.contains(&settings.stop_hotkey.as_str())
+        {
+            settings.stop_hotkey = Settings::default().stop_hotkey;
         }
         let app = Self {
             use_local_game: settings.game_path.is_some(),
@@ -91,14 +271,24 @@ impl App {
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
+            checks: Checks::run(&settings),
+            stop_key: StopKey::new(ctx),
             settings,
             saved,
             dirty_since: None,
             save_error: None,
-            tab: Tab::Basic,
+            tab: Tab::Dashboard,
             background,
+            background_style,
             bot: None,
+            started_with: None,
             stopping: None,
+            stats: BotStats::default(),
+            log: Vec::new(),
+            live: None,
+            show_boxes: true,
+            session: None,
+            notice: None,
             update: Arc::new(Mutex::new(UpdateState::Idle)),
             last_update_check: Instant::now(),
             relaunch_on_exit: false,
@@ -116,16 +306,91 @@ impl App {
     fn start_bot(&mut self, ctx: &egui::Context) {
         self.stop_bot(ctx);
         self.save();
+        self.stats = BotStats::default();
+        self.log.clear();
+        self.live = None;
+        self.notice = None;
+        self.session = Some((Instant::now(), None));
+        self.started_with = Some(self.settings.clone());
         self.bot = Some(Bot::start(self.settings.clone()));
     }
 
     fn stop_bot(&mut self, ctx: &egui::Context) {
         if let Some(bot) = self.bot.take() {
+            // Keep the session's last numbers on screen.
+            self.stats = bot.stats();
+            self.log = bot.log();
+            self.end_session();
             let ctx = ctx.clone();
             self.stopping = Some(std::thread::spawn(move || {
                 bot.stop();
                 ctx.request_repaint();
             }));
+        }
+        self.started_with = None;
+    }
+
+    /// Stop the session clock (on Stop, or once the bot stopped by itself, e.g. on an error).
+    /// Freezes it at what it showed: the bot's own count if it reported one.
+    fn end_session(&mut self) {
+        let bots = self.stats.session_secs;
+        if let Some((start, end @ None)) = &mut self.session {
+            *end = Some(if bots > 0 {
+                Duration::from_secs(bots)
+            } else {
+                start.elapsed()
+            });
+        }
+    }
+
+    /// Pull the bot's latest numbers, log lines and picture.
+    fn poll_bot(&mut self, ctx: &egui::Context) {
+        let Some(bot) = &self.bot else { return };
+        self.stats = bot.stats();
+        self.log = bot.log();
+        let preview = bot.preview();
+        if !is_active(&bot.status()) {
+            self.end_session();
+        }
+        if let Some(p) = preview
+            && self.live.as_ref().map(|l| l.frame_id) != Some(p.frame_id)
+        {
+            self.show_preview(ctx, p);
+        }
+    }
+
+    fn show_preview(&mut self, ctx: &egui::Context, p: Preview) {
+        let (w, h) = (p.width as usize, p.height as usize);
+        if w == 0 || h == 0 || p.rgba.len() != w * h * 4 {
+            return;
+        }
+        let image = egui::ColorImage::from_rgba_unmultiplied([w, h], &p.rgba);
+        let options = egui::TextureOptions::LINEAR;
+        match &mut self.live {
+            Some(live) => {
+                live.texture.set(image, options);
+                live.frame_id = p.frame_id;
+                live.size = [p.width, p.height];
+                live.boxes = p.boxes;
+            }
+            None => {
+                self.live = Some(LiveView {
+                    frame_id: p.frame_id,
+                    texture: ctx.load_texture("live-view", image, options),
+                    size: [p.width, p.height],
+                    boxes: p.boxes,
+                })
+            }
+        }
+    }
+
+    fn session_secs(&self) -> u64 {
+        match self.session {
+            // Ended: frozen. (A bot that stopped on an error still reports a growing count.)
+            Some((_, Some(d))) => d.as_secs(),
+            Some(_) if self.stats.session_secs > 0 => self.stats.session_secs,
+            Some((start, None)) => start.elapsed().as_secs(),
+            None => 0,
         }
     }
 
@@ -157,6 +422,19 @@ impl App {
         } else {
             ctx.request_repaint_after(SAVE_DELAY);
         }
+    }
+
+    /// Settings edited since Start that the running bot doesn't know about yet.
+    fn edits_pending(&self) -> bool {
+        self.started_with.as_ref().is_some_and(|s| {
+            let strip = |s: &Settings| Settings {
+                auto_update: false,
+                setup_done: false,
+                stop_hotkey: String::new(),
+                ..s.clone()
+            };
+            strip(s) != strip(&self.settings)
+        })
     }
 
     // ---- updates ----
@@ -224,6 +502,7 @@ impl App {
     }
 
     fn on_close(&mut self) {
+        self.stop_key.sync(None);
         if let Some(bot) = self.bot.take() {
             bot.stop();
         }
@@ -238,230 +517,53 @@ impl App {
         }
     }
 
-    // ---- UI ----
+    // ---- top and bottom bars ----
 
-    fn basic_tab(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
-        let status = self.status();
-        let stopping = self.stopping.is_some();
-        let active = is_active(&status);
-
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            let label = if active { "Stop" } else { "Start" };
-            let button = egui::Button::new(RichText::new(label).size(18.0).strong())
-                .min_size(egui::vec2(100.0, 40.0));
-            if ui.add_enabled(!stopping, button).clicked() {
-                if active {
-                    self.stop_bot(&ctx);
-                } else {
-                    self.start_bot(&ctx);
+            let (rect, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
+            paint_coin(ui.painter(), rect.center(), 14.0);
+            ui.add_space(2.0);
+            ui.label(bold("coinKeeper", 20.0).color(theme::TEXT));
+            ui.add_space(18.0);
+            egui::Frame::new()
+                .fill(theme::BAR)
+                .corner_radius(10)
+                .inner_margin(3)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for (tab, label) in [
+                        (Tab::Dashboard, "Dashboard"),
+                        (Tab::Basic, "Basic"),
+                        (Tab::Advanced, "Advanced"),
+                    ] {
+                        tab_button(ui, &mut self.tab, tab, label);
+                    }
+                });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if self.tab != Tab::Dashboard {
+                    let (color, title, _) = self.status_look();
+                    if ui
+                        .add(
+                            egui::Label::new(RichText::new(title).color(theme::TEXT))
+                                .sense(Sense::click()),
+                        )
+                        .on_hover_text("Open the dashboard")
+                        .clicked()
+                    {
+                        self.tab = Tab::Dashboard;
+                    }
+                    status_dot(ui, color, 5.0);
                 }
-            }
-            let (text, color) = if stopping {
-                ("Stopping...".to_string(), ui.visuals().weak_text_color())
-            } else {
-                (status.describe(), status_color(ui, &status))
-            };
-            ui.add(egui::Label::new(RichText::new(text).color(color).size(15.0)).wrap());
-        });
-        if let BotStatus::GameNotFound(_) = status {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    "Install Shop Titans through Steam, or point coinKeeper at your copy under",
-                );
-                if ui.link("Advanced > Game location").clicked() {
-                    self.tab = Tab::Advanced;
-                }
-                ui.label(".");
-            });
-        }
-        if self.bot.is_some() && active {
-            ui.label(
-                RichText::new("Setting changes apply the next time you press Start.")
-                    .small()
-                    .weak(),
-            );
-        }
-
-        section(ui, "Play mode");
-        let s = &mut self.settings;
-        let mut bg = ui.add_enabled(
-            self.background.is_ok(),
-            egui::RadioButton::new(s.mode == PlayMode::Background, "Background"),
-        );
-        if let Err(reason) = &self.background {
-            bg = bg.on_disabled_hover_text(reason);
-        }
-        if bg.clicked() {
-            s.mode = PlayMode::Background;
-        }
-        hint(
-            ui,
-            "Plays inside the game window while you keep using your PC.",
-        );
-        if let Err(reason) = &self.background {
-            ui.label(
-                RichText::new(format!("Not available: {reason}"))
-                    .small()
-                    .color(ui.visuals().warn_fg_color),
-            );
-        }
-        if ui.radio(s.mode == PlayMode::Idle, "Idle").clicked() {
-            s.mode = PlayMode::Idle;
-        }
-        hint(
-            ui,
-            "Uses your mouse and keyboard, only while you're away. Pauses as soon as you touch them.",
-        );
-
-        section(ui, "Market");
-        ui.checkbox(&mut s.use_market, "Use the market");
-        ui.add_enabled_ui(s.use_market, |ui| {
-            ui.horizontal(|ui| {
-                ui.label("once the shop reaches level");
-                ui.add(egui::DragValue::new(&mut s.market_level).range(1..=100));
             });
         });
-
-        section(ui, "Surcharge");
-        ui.add(
-            egui::Slider::new(&mut s.surcharge_at_energy_pct, 0..=100)
-                .suffix("%")
-                .text("energy"),
-        );
-        hint(
-            ui,
-            &if s.surcharge_at_energy_pct == 0 {
-                "Never surcharge customers.".to_string()
-            } else {
-                format!(
-                    "Surcharge customers when energy is at least {}% of max.",
-                    s.surcharge_at_energy_pct
-                )
-            },
-        );
-    }
-
-    fn advanced_tab(&mut self, ui: &mut egui::Ui) {
-        section(ui, "Game location");
-        ui.radio_value(
-            &mut self.use_local_game,
-            false,
-            "Steam (found automatically)",
-        );
-        ui.radio_value(&mut self.use_local_game, true, "A copy on this PC:");
-        ui.add_enabled_ui(self.use_local_game, |ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.game_path_text)
-                    .hint_text("Path to ShopTitan.exe")
-                    .desired_width(f32::INFINITY),
-            );
-        });
-        let path = self.game_path_text.trim();
-        self.settings.game_path =
-            (self.use_local_game && !path.is_empty()).then(|| PathBuf::from(path));
-        if let Some(p) = &self.settings.game_path
-            && !p.is_file()
-        {
-            ui.label(
-                RichText::new("No file at that path.")
-                    .small()
-                    .color(ui.visuals().warn_fg_color),
-            );
-        }
-
-        let s = &mut self.settings;
-        section(ui, "Timing");
-        egui::Grid::new("timing")
-            .num_columns(2)
-            .spacing([12.0, 6.0])
-            .show(ui, |ui| {
-                row(
-                    ui,
-                    "Look at the screen every",
-                    "Pause between bot steps. Lower is faster but uses more CPU.",
-                    egui::DragValue::new(&mut s.tick_ms)
-                        .range(50..=10_000)
-                        .speed(10)
-                        .suffix(" ms"),
-                );
-                row(
-                    ui,
-                    "Wait after each click",
-                    "Gives the game time to react before the next look.",
-                    egui::DragValue::new(&mut s.click_delay_ms)
-                        .range(0..=5_000)
-                        .speed(5)
-                        .suffix(" ms"),
-                );
-                row(
-                    ui,
-                    "Random extra wait, up to",
-                    "Added to each click so the timing isn't robotic.",
-                    egui::DragValue::new(&mut s.click_jitter_ms)
-                        .range(0..=2_000)
-                        .speed(5)
-                        .suffix(" ms"),
-                );
-                row(
-                    ui,
-                    "Idle mode: start after you're away for",
-                    "How long the mouse and keyboard must be untouched before Idle mode plays.",
-                    egui::DragValue::new(&mut s.idle_after_secs)
-                        .range(5..=3_600)
-                        .suffix(" s"),
-                );
-                row(
-                    ui,
-                    "Give the game this long to open",
-                    "After launching Shop Titans, wait this long for its window before giving up.",
-                    egui::DragValue::new(&mut s.launch_timeout_secs)
-                        .range(15..=900)
-                        .suffix(" s"),
-                );
-                row(
-                    ui,
-                    "Restart the game if stuck for",
-                    "If the screen doesn't change for this long, restart Shop Titans. 0 = never.",
-                    egui::DragValue::new(&mut s.stuck_restart_secs)
-                        .range(0..=3_600)
-                        .suffix(" s"),
-                );
-            });
-
-        section(ui, "Screen reading");
-        egui::Grid::new("thresholds")
-            .num_columns(2)
-            .spacing([12.0, 6.0])
-            .show(ui, |ui| {
-                row(
-                    ui,
-                    "Frozen-screen tolerance",
-                    "How much (0-255 per colour channel) a pixel may flicker while the game still \
-                     counts as frozen, for \"Restart the game if stuck\". Raise it if animations \
-                     stop the game from ever counting as stuck.",
-                    egui::DragValue::new(&mut s.pixel_tolerance).range(0..=128),
-                );
-            });
-
-        ui.add_space(12.0);
-        if ui
-            .button("Reset timing and screen reading to defaults")
-            .clicked()
-        {
-            s.reset_advanced();
-        }
-        ui.add_space(8.0);
-        hint(
-            ui,
-            &format!("Settings file: {}", Settings::path().display()),
-        );
     }
 
     fn update_bar(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(format!("v{}", update::CURRENT_VERSION)).weak());
+        ui.horizontal(|ui| {
+            ui.label(muted(format!("v{}", update::CURRENT_VERSION)));
+            ui.label(muted("·"));
             match self.update_state() {
                 UpdateState::Idle => {
                     if ui.small_button("Check for updates").clicked() {
@@ -470,22 +572,20 @@ impl App {
                 }
                 UpdateState::Checking => {
                     ui.spinner();
-                    ui.label("Checking for updates...");
+                    ui.label(muted("Checking for updates..."));
                 }
                 UpdateState::UpToDate => {
-                    ui.label("Up to date");
+                    ui.label(RichText::new("✔").color(theme::GOOD));
+                    ui.label(muted("Up to date"));
                     if ui.small_button("Check again").clicked() {
                         self.check_for_update(&ctx);
                     }
                 }
                 UpdateState::Available(release) => {
-                    ui.label(
-                        RichText::new(format!("v{} is out", release.version))
-                            .color(ui.visuals().hyperlink_color),
-                    );
+                    ui.label(bold(format!("v{} is out", release.version), 14.0).color(theme::GOLD));
                     ui.hyperlink_to("What's new", &release.page_url);
                     if release.download_url.is_some() {
-                        if ui.button("Install").clicked() {
+                        if gold_button(ui, "Install update", 26.0).clicked() {
                             self.install_update(&ctx, release, false);
                         }
                     } else {
@@ -497,25 +597,865 @@ impl App {
                     ui.label(format!("Installing v{v}..."));
                 }
                 UpdateState::Installed(v, _) => {
-                    ui.label(format!("v{v} installed."));
-                    if ui.button("Restart now").clicked() {
+                    ui.label(format!("v{v} is installed."));
+                    if gold_button(ui, "Restart now", 26.0).clicked() {
                         self.restart(&ctx);
                     }
                 }
                 UpdateState::Failed(e) => {
-                    ui.label(RichText::new(e).color(ui.visuals().error_fg_color).small());
+                    ui.label(RichText::new("Couldn't check for updates").color(theme::MUTED))
+                        .on_hover_text(e);
                     ui.hyperlink_to("Releases", update::releases_page());
                     if ui.small_button("Retry").clicked() {
                         self.check_for_update(&ctx);
                     }
                 }
             }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.checkbox(
+                    &mut self.settings.auto_update,
+                    "Install updates automatically",
+                )
+                .on_hover_text(
+                    "Off: you're told when an update is out and click to install it.\n\
+                         On: updates install by themselves and the app restarts when the bot \
+                         isn't playing.",
+                );
+            });
         });
-        ui.checkbox(&mut self.settings.auto_update, "Install updates automatically")
-            .on_hover_text(
-                "Off: you're told when an update is out and click to install it.\n\
-                 On: updates install by themselves and the app restarts when the bot isn't playing.",
+        if let Some(e) = &self.save_error {
+            ui.label(RichText::new(e).small().color(theme::BAD));
+        }
+    }
+
+    // ---- dashboard ----
+
+    /// Colour, title and detail line for the current state.
+    fn status_look(&self) -> (Color32, String, String) {
+        if self.stopping.is_some() {
+            return (theme::MUTED, "Stopping...".into(), String::new());
+        }
+        let away = fmt_duration(self.settings.idle_after_secs);
+        match self.status() {
+            BotStatus::Stopped => (
+                theme::MUTED,
+                "Ready".into(),
+                match self.settings.mode {
+                    PlayMode::Idle => format!(
+                        "Press Start, then leave your PC alone. coinKeeper starts playing after \
+                         {away} and hands control back the moment you touch the mouse or keyboard."
+                    ),
+                    PlayMode::Background => {
+                        "Press Start. coinKeeper plays in the game window while you keep using \
+                         your PC."
+                            .into()
+                    }
+                },
+            ),
+            BotStatus::LaunchingGame => (
+                theme::INFO,
+                "Starting Shop Titans".into(),
+                "Opening the game and waiting for its window...".into(),
+            ),
+            BotStatus::Running(what) => (
+                theme::GOOD,
+                "Playing".into(),
+                if what.is_empty() {
+                    "Watching the shop.".into()
+                } else {
+                    what
+                },
+            ),
+            BotStatus::PausedForUser => (
+                theme::INFO,
+                "Waiting for you to step away".into(),
+                format!(
+                    "You're using the PC, so the bot is holding off. It plays after {away} \
+                     without mouse or keyboard input."
+                ),
+            ),
+            BotStatus::GameNotFound(msg) => (theme::BAD, "Shop Titans not found".into(), msg),
+            BotStatus::Error(e) => (theme::BAD, "Stopped by a problem".into(), e),
+        }
+    }
+
+    fn dashboard(&mut self, ui: &mut egui::Ui) {
+        if !self.settings.setup_done || !self.checks.all_ok() {
+            self.setup_card(ui);
+            ui.add_space(GAP);
+        }
+        let width = ui.available_width();
+        if width >= 820.0 {
+            let left = ((width - GAP) * 0.42).floor();
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = GAP;
+                column(ui, left, |ui| {
+                    self.control_card(ui);
+                    ui.add_space(GAP);
+                    self.stats_card(ui);
+                });
+                column(ui, ui.available_width(), |ui| {
+                    self.live_card(ui);
+                    ui.add_space(GAP);
+                    self.log_card(ui);
+                });
+            });
+        } else {
+            self.control_card(ui);
+            ui.add_space(GAP);
+            self.stats_card(ui);
+            ui.add_space(GAP);
+            self.live_card(ui);
+            ui.add_space(GAP);
+            self.log_card(ui);
+        }
+    }
+
+    fn control_card(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let status = self.status();
+        let active = is_active(&status);
+        let stopping = self.stopping.is_some();
+        let (color, title, detail) = self.status_look();
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                if matches!(status, BotStatus::LaunchingGame) || stopping {
+                    ui.add(egui::Spinner::new().size(14.0).color(color));
+                } else {
+                    status_dot(ui, color, 6.0);
+                }
+                ui.label(bold(&title, 22.0).color(theme::TEXT));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if self.session.is_some() {
+                        ui.label(
+                            RichText::new(fmt_clock(self.session_secs()))
+                                .font(FontId::monospace(15.0))
+                                .color(theme::MUTED),
+                        )
+                        .on_hover_text("How long this session has run");
+                    }
+                });
+            });
+            ui.add_space(2.0);
+            ui.add(egui::Label::new(RichText::new(&detail).color(theme::MUTED)).wrap());
+            if let BotStatus::GameNotFound(_) = status
+                && ui.link("Set where Shop Titans is installed").clicked()
+            {
+                self.tab = Tab::Advanced;
+            }
+            ui.add_space(10.0);
+
+            let (label, fill, text) = if stopping {
+                ("Stopping...", theme::RAISED, theme::MUTED)
+            } else if active {
+                ("■  Stop", theme::STOP, Color32::WHITE)
+            } else {
+                ("▶  Start", theme::GOLD, theme::ON_GOLD)
+            };
+            let button = egui::Button::new(bold(label, 20.0).color(text))
+                .fill(fill)
+                .stroke(Stroke::NONE)
+                .corner_radius(12)
+                .min_size(vec2(ui.available_width(), 54.0));
+            if ui.add_enabled(!stopping, button).clicked() {
+                if active {
+                    self.stop_bot(&ctx);
+                } else {
+                    self.start_bot(&ctx);
+                }
+            }
+            ui.add_space(8.0);
+
+            if let Some(e) = &self.stop_key.error {
+                ui.add(egui::Label::new(RichText::new(e).small().color(theme::WARN)).wrap());
+            } else if !self.settings.stop_hotkey.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label(muted("Stop from anywhere with").small());
+                    key_cap(ui, &self.settings.stop_hotkey);
+                });
+            }
+            if self.edits_pending() {
+                hint(ui, "Setting changes apply the next time you press Start.");
+            }
+            if let Some(n) = &self.notice {
+                hint(ui, n);
+            }
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                chip(
+                    ui,
+                    match self.settings.mode {
+                        PlayMode::Idle => "Idle mode",
+                        PlayMode::Background => "Background mode",
+                    },
+                );
+                if self.settings.surcharge_at_energy_pct > 0 {
+                    chip(
+                        ui,
+                        &format!(
+                            "Surcharge at {}% energy",
+                            self.settings.surcharge_at_energy_pct
+                        ),
+                    );
+                }
+                if self.settings.use_market {
+                    chip(
+                        ui,
+                        &format!("Market from level {}", self.settings.market_level),
+                    );
+                }
+                if ui
+                    .add(
+                        egui::Label::new(RichText::new("Change").color(theme::GOLD).small())
+                            .sense(Sense::click()),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    self.tab = Tab::Basic;
+                }
+            });
+        });
+    }
+
+    fn stats_card(&mut self, ui: &mut egui::Ui) {
+        let s = &self.stats;
+        card(ui, |ui| {
+            card_title(ui, "This session", None);
+            let tiles = [
+                ("Customers served", compact(s.customers_served.into())),
+                ("Surcharged", compact(s.surcharged.into())),
+                ("Discounted", compact(s.discounted.into())),
+                ("Turned away", compact(s.refused.into())),
+                ("Crafts collected", compact(s.crafts_collected.into())),
+                ("Crafts started", compact(s.crafts_started.into())),
+                ("Trades collected", compact(s.trades_collected.into())),
+                ("Offers listed", compact(s.offers_listed.into())),
+                ("Buildings done", compact(s.buildings_completed.into())),
+                ("Quests started", compact(s.quests_started.into())),
+                ("Quests collected", compact(s.quests_collected.into())),
+                ("Rewards claimed", compact(s.rewards_claimed.into())),
+                ("Market trips", compact(s.market_trips.into())),
+            ];
+            tile_grid(ui, &tiles);
+            ui.add_space(10.0);
+            card_title(ui, "In the game", Some("Read off the screen"));
+            let hud = [
+                ("Gold", s.gold.map(compact)),
+                ("Gems", s.gems.map(compact)),
+                ("Shop level", s.shop_level.map(|l| l.to_string())),
+            ]
+            .map(|(k, v)| (k, v.unwrap_or_else(|| "—".into())));
+            tile_grid(ui, &hud);
+            ui.add_space(10.0);
+            energy_meter(ui, s.energy_pct);
+            ui.add_space(8.0);
+            let mut foot = format!("{} clicks", compact(s.clicks.into()));
+            if s.crafts_started > 0 {
+                foot += &format!(" · {} crafts started", s.crafts_started);
+            }
+            if s.fps > 0.0 {
+                foot += &format!(" · {:.1} looks/s · {:.0} ms each", s.fps, s.frame_ms);
+            }
+            ui.label(muted(foot).small());
+        });
+    }
+
+    fn live_card(&mut self, ui: &mut egui::Ui) {
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                card_title(ui, "Live view", Some("What the bot sees and recognizes"));
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                    if self.live.is_some() {
+                        ui.checkbox(&mut self.show_boxes, "Boxes");
+                    }
+                });
+            });
+            let w = ui.available_width();
+            match &self.live {
+                Some(live) => {
+                    let [pw, ph] = live.size.map(|v| v as f32);
+                    let (rect, _) = ui.allocate_exact_size(vec2(w, w * ph / pw), Sense::hover());
+                    let painter = ui.painter_at(rect);
+                    let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                    painter.image(live.texture.id(), rect, uv, Color32::WHITE);
+                    if self.show_boxes {
+                        let k = rect.width() / pw;
+                        for (label, [x, y, bw, bh]) in &live.boxes {
+                            let r = egui::Rect::from_min_size(
+                                rect.min + vec2(*x as f32, *y as f32) * k,
+                                vec2(*bw as f32, *bh as f32) * k,
+                            );
+                            let c = box_color(label);
+                            painter.rect_stroke(r, 3, stroke(2.0, c), StrokeKind::Outside);
+                            let font = FontId::proportional(11.0);
+                            let galley =
+                                painter.layout_no_wrap(label.clone(), font, Color32::WHITE);
+                            let tag = egui::Rect::from_min_size(
+                                egui::pos2(
+                                    r.min.x - 2.0,
+                                    (r.min.y - galley.size().y - 4.0).max(rect.min.y),
+                                ),
+                                galley.size() + vec2(8.0, 2.0),
+                            );
+                            painter.rect_filled(tag, 3, c);
+                            painter.galley(tag.min + vec2(4.0, 1.0), galley, Color32::WHITE);
+                        }
+                    }
+                    painter.rect_stroke(rect, 8, stroke(1.0, theme::LINE), StrokeKind::Inside);
+                    ui.add_space(4.0);
+                    ui.label(
+                        muted(format!(
+                            "{} thing{} recognized in the last look",
+                            live.boxes.len(),
+                            if live.boxes.len() == 1 { "" } else { "s" }
+                        ))
+                        .small(),
+                    );
+                }
+                None => {
+                    let (rect, _) = ui.allocate_exact_size(vec2(w, w * 9.0 / 16.0), Sense::hover());
+                    let p = ui.painter();
+                    p.rect_filled(rect, 8, theme::TILE);
+                    paint_coin(p, rect.center() - vec2(0.0, 22.0), 18.0);
+                    p.text(
+                        rect.center() + vec2(0.0, 14.0),
+                        Align2::CENTER_CENTER,
+                        "The game shows up here while the bot plays.",
+                        FontId::proportional(14.0),
+                        theme::MUTED,
+                    );
+                }
+            }
+        });
+    }
+
+    fn log_card(&mut self, ui: &mut egui::Ui) {
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                card_title(
+                    ui,
+                    "Activity",
+                    Some("What the bot did, newest at the bottom"),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                    if !self.log.is_empty() && ui.small_button("Copy").clicked() {
+                        ui.ctx().copy_text(self.log.join("\n"));
+                    }
+                });
+            });
+            egui::Frame::new()
+                .fill(theme::BAR)
+                .corner_radius(8)
+                .inner_margin(10)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    egui::ScrollArea::vertical()
+                        .id_salt("log")
+                        .min_scrolled_height(200.0)
+                        .max_height(200.0)
+                        .auto_shrink([false, false])
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            if self.log.is_empty() {
+                                ui.label(muted(
+                                    "Nothing yet. Each thing the bot does is listed here.",
+                                ));
+                            }
+                            for line in &self.log {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(line)
+                                            .font(FontId::monospace(12.5))
+                                            .color(theme::TEXT),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        });
+                });
+        });
+    }
+
+    /// First-run checklist. Shown until dismissed, and again whenever a check fails.
+    fn setup_card(&mut self, ui: &mut egui::Ui) {
+        let first_run = !self.settings.setup_done;
+        let mut recheck = false;
+        card(ui, |ui| {
+            card_title(
+                ui,
+                if first_run {
+                    "Getting started"
+                } else {
+                    "Needs attention"
+                },
+                Some(if first_run {
+                    "A quick check before your first run"
+                } else {
+                    "Fix this before pressing Start"
+                }),
             );
+            let c = &self.checks;
+            match &c.game {
+                Ok(install) if first_run => {
+                    let where_ = match install {
+                        GameInstall::Steam => "Installed through Steam".to_string(),
+                        GameInstall::Local(p) => format!("Using your copy at {}", p.display()),
+                    };
+                    let running = if c.game_running {
+                        "; it's running now"
+                    } else {
+                        ". coinKeeper opens it when you press Start"
+                    };
+                    check_row(
+                        ui,
+                        Check::Ok,
+                        "Shop Titans found",
+                        &format!("{where_}{running}."),
+                    );
+                }
+                Ok(_) => {}
+                Err(msg) => {
+                    check_row(ui, Check::Bad, "Shop Titans not found", msg);
+                    ui.horizontal(|ui| {
+                        ui.add_space(ROW_INDENT);
+                        if ui.button("Set game location").clicked() {
+                            self.tab = Tab::Advanced;
+                        }
+                        if ui.button("Check again").clicked() {
+                            recheck = true;
+                        }
+                    });
+                }
+            }
+            if cfg!(target_os = "macos") {
+                if !c.screen_recording || first_run {
+                    let ok = c.screen_recording;
+                    check_row(
+                        ui,
+                        if ok { Check::Ok } else { Check::Bad },
+                        "Screen Recording",
+                        if ok {
+                            "Allowed, so coinKeeper can see the game."
+                        } else {
+                            "coinKeeper needs this to see the game. Allow it, then quit and \
+                             reopen coinKeeper."
+                        },
+                    );
+                    if !ok {
+                        ui.horizontal(|ui| {
+                            ui.add_space(ROW_INDENT);
+                            if ui.button("Allow Screen Recording").clicked() {
+                                mac::request_screen_recording();
+                            }
+                        });
+                    }
+                }
+                if !c.accessibility || first_run {
+                    let ok = c.accessibility;
+                    check_row(
+                        ui,
+                        if ok { Check::Ok } else { Check::Bad },
+                        "Accessibility",
+                        if ok {
+                            "Allowed, so coinKeeper can click in the game."
+                        } else {
+                            "coinKeeper needs this to click in the game. Turn coinKeeper on in \
+                             the list."
+                        },
+                    );
+                    if !ok {
+                        ui.horizontal(|ui| {
+                            ui.add_space(ROW_INDENT);
+                            if ui.button("Open Accessibility settings").clicked() {
+                                mac::open_accessibility_settings();
+                            }
+                        });
+                    }
+                }
+            }
+            if first_run {
+                let away = fmt_duration(self.settings.idle_after_secs);
+                check_row(
+                    ui,
+                    Check::Info,
+                    "Plays while you're away",
+                    &format!(
+                        "Idle mode uses your mouse, so it waits until you've left the PC alone \
+                         for {away}, and stops clicking the moment you come back. Playing while \
+                         you use the PC isn't possible yet."
+                    ),
+                );
+                if !self.settings.stop_hotkey.is_empty() {
+                    check_row(
+                        ui,
+                        Check::Info,
+                        &format!(
+                            "Press {} to stop it from anywhere",
+                            self.settings.stop_hotkey
+                        ),
+                        "Even while Shop Titans is in front. Change the key under Basic.",
+                    );
+                }
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Using a bot is against Shop Titans' terms of service and can get your \
+                             account banned. Use it at your own risk.",
+                        )
+                        .small()
+                        .color(theme::MUTED),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if gold_button(ui, "Got it", 32.0).clicked() {
+                        self.settings.setup_done = true;
+                    }
+                    if ui.button("Basic settings").clicked() {
+                        self.tab = Tab::Basic;
+                    }
+                });
+            }
+        });
+        if recheck {
+            self.checks = Checks::run(&self.settings);
+        }
+    }
+
+    // ---- Basic tab ----
+
+    fn basic_tab(&mut self, ui: &mut egui::Ui) {
+        let background = self.background.clone();
+        let style = self.background_style.describe();
+        let s = &mut self.settings;
+        settings_column(ui, |ui| {
+            page_title(
+                ui,
+                "Basic settings",
+                "The few things most players want to set.",
+            );
+
+            card(ui, |ui| {
+                card_title(ui, "How it plays", None);
+                ui.horizontal(|ui| {
+                    let w = ((ui.available_width() - 10.0) / 2.0).max(150.0);
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    if mode_option(
+                        ui,
+                        w,
+                        s.mode == PlayMode::Idle,
+                        true,
+                        "Idle",
+                        "Plays while you're away from the PC and pauses the moment you touch the \
+                         mouse or keyboard.",
+                    ) {
+                        s.mode = PlayMode::Idle;
+                    }
+                    let reason = background
+                        .as_ref()
+                        .err()
+                        .map(|r| r.trim_start_matches("Not available yet: "));
+                    let resp = mode_option(
+                        ui,
+                        w,
+                        s.mode == PlayMode::Background,
+                        reason.is_none(),
+                        "Background",
+                        reason.unwrap_or(style),
+                    );
+                    if resp && reason.is_none() {
+                        s.mode = PlayMode::Background;
+                    }
+                });
+                ui.add_space(12.0);
+                ui.add_enabled_ui(s.mode == PlayMode::Idle, |ui| {
+                    setting_row(
+                        ui,
+                        "Start playing after you've been away for",
+                        "How long the mouse and keyboard must be untouched before the bot takes over.",
+                        |ui| {
+                            ui.add(
+                                egui::Slider::new(&mut s.idle_after_secs, 10..=1_800)
+                                    .logarithmic(true)
+                                    .custom_formatter(|v, _| fmt_duration(v as u64)),
+                            );
+                        },
+                    );
+                });
+            });
+            ui.add_space(GAP);
+
+            card(ui, |ui| {
+                card_title(ui, "Customers", None);
+                setting_row(
+                    ui,
+                    "Surcharge when energy is at least",
+                    &if s.surcharge_at_energy_pct == 0 {
+                        "Never surcharge: always sell at the normal price.".to_string()
+                    } else {
+                        format!(
+                            "Charge extra when energy is at least {}% of max.",
+                            s.surcharge_at_energy_pct
+                        )
+                    },
+                    |ui| {
+                        ui.add(
+                            egui::Slider::new(&mut s.surcharge_at_energy_pct, 0..=100)
+                                .custom_formatter(|v, _| {
+                                    if v == 0.0 {
+                                        "Never".into()
+                                    } else {
+                                        format!("{v:.0}%")
+                                    }
+                                }),
+                        );
+                    },
+                );
+                setting_row(
+                    ui,
+                    "Discount when energy is below",
+                    &if s.discount_below_energy_pct == 0 {
+                        "Never discount.".to_string()
+                    } else {
+                        format!(
+                            "Sell at a discount to refill energy when it's below {}% of max.",
+                            s.discount_below_energy_pct
+                        )
+                    },
+                    |ui| {
+                        ui.add(
+                            egui::Slider::new(&mut s.discount_below_energy_pct, 0..=100)
+                                .custom_formatter(|v, _| {
+                                    if v == 0.0 {
+                                        "Never".into()
+                                    } else {
+                                        format!("{v:.0}%")
+                                    }
+                                }),
+                        );
+                    },
+                );
+            });
+            ui.add_space(GAP);
+
+            card(ui, |ui| {
+                card_title(ui, "Market", None);
+                setting_row(
+                    ui,
+                    "Visit the market",
+                    "Once the shop is big enough, the bot also makes trips to the market.",
+                    |ui| {
+                        ui.checkbox(&mut s.use_market, "");
+                    },
+                );
+                ui.add_enabled_ui(s.use_market, |ui| {
+                    setting_row(
+                        ui,
+                        "Starting at shop level",
+                        "The market isn't worth it (or unlocked) before this level.",
+                        |ui| {
+                            ui.add(egui::DragValue::new(&mut s.market_level).range(1..=100));
+                        },
+                    );
+                });
+            });
+            ui.add_space(GAP);
+
+            card(ui, |ui| {
+                card_title(ui, "Stop hotkey", None);
+                setting_row(
+                    ui,
+                    "Stop the bot from anywhere with",
+                    "Works even while Shop Titans is in front. The key is only taken while the \
+                     bot plays.",
+                    |ui| {
+                        let shown = if s.stop_hotkey.is_empty() {
+                            "Off"
+                        } else {
+                            s.stop_hotkey.as_str()
+                        };
+                        egui::ComboBox::from_id_salt("stop_hotkey")
+                            .selected_text(shown.to_string())
+                            .show_ui(ui, |ui| {
+                                for key in STOP_HOTKEYS {
+                                    // Macs have no Pause key.
+                                    if cfg!(target_os = "macos") && *key == "Pause" {
+                                        continue;
+                                    }
+                                    ui.selectable_value(&mut s.stop_hotkey, key.to_string(), *key);
+                                }
+                                ui.selectable_value(&mut s.stop_hotkey, String::new(), "Off");
+                            });
+                    },
+                );
+            });
+        });
+    }
+
+    // ---- Advanced tab ----
+
+    fn advanced_tab(&mut self, ui: &mut egui::Ui) {
+        settings_column(ui, |ui| {
+            page_title(
+                ui,
+                "Advanced settings",
+                "Fine-tuning. The defaults work for most players.",
+            );
+
+            card(ui, |ui| {
+                card_title(ui, "Game location", None);
+                ui.radio_value(
+                    &mut self.use_local_game,
+                    false,
+                    "Steam (found automatically)",
+                );
+                ui.radio_value(&mut self.use_local_game, true, "A copy on this PC:");
+                ui.add_enabled_ui(self.use_local_game, |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.game_path_text)
+                            .hint_text(game_exe_hint())
+                            .desired_width(f32::INFINITY),
+                    );
+                });
+                let path = self.game_path_text.trim();
+                self.settings.game_path =
+                    (self.use_local_game && !path.is_empty()).then(|| PathBuf::from(path));
+                ui.add_space(4.0);
+                let (icon, color, text) = match (&self.settings.game_path, &self.checks.game) {
+                    (Some(p), _) if !p.exists() => {
+                        ("✖", theme::BAD, "Nothing at that path.".to_string())
+                    }
+                    (_, Ok(GameInstall::Local(p))) => {
+                        ("✔", theme::GOOD, format!("Found {}", p.display()))
+                    }
+                    (_, Ok(GameInstall::Steam)) => {
+                        ("✔", theme::GOOD, "Found Shop Titans in Steam.".into())
+                    }
+                    (_, Err(_)) => ("✖", theme::BAD, "Shop Titans wasn't found.".into()),
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(icon).color(color));
+                    ui.label(muted(text).small());
+                });
+            });
+            ui.add_space(GAP);
+
+            let s = &mut self.settings;
+            card(ui, |ui| {
+                card_title(ui, "Timing", None);
+                setting_row(
+                    ui,
+                    "Look at the screen every",
+                    "How often the bot checks the game while waiting for something to happen. Lower reacts faster but uses more CPU.",
+                    |ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut s.tick_ms)
+                                .range(10..=100)
+                                .speed(10)
+                                .suffix(" ms"),
+                        );
+                    },
+                );
+                setting_row(
+                    ui,
+                    "Wait after each click",
+                    "Gives the game time to react before the next look.",
+                    |ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut s.click_delay_ms)
+                                .range(0..=5_000)
+                                .speed(5)
+                                .suffix(" ms"),
+                        );
+                    },
+                );
+                setting_row(
+                    ui,
+                    "Random extra wait, up to",
+                    "Added to each click so the timing isn't robotic.",
+                    |ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut s.click_jitter_ms)
+                                .range(0..=2_000)
+                                .speed(5)
+                                .suffix(" ms"),
+                        );
+                    },
+                );
+                setting_row(
+                    ui,
+                    "Give the game this long to open",
+                    "After launching Shop Titans, wait this long for its window before giving up.",
+                    |ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut s.launch_timeout_secs)
+                                .range(15..=900)
+                                .suffix(" s"),
+                        );
+                    },
+                );
+                setting_row(
+                    ui,
+                    "Restart the game if stuck for",
+                    "If the screen doesn't change for this long, restart Shop Titans. 0 = never.",
+                    |ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut s.stuck_restart_secs)
+                                .range(0..=3_600)
+                                .suffix(" s"),
+                        );
+                    },
+                );
+            });
+            ui.add_space(GAP);
+
+            card(ui, |ui| {
+                card_title(ui, "Screen reading", None);
+                setting_row(
+                    ui,
+                    "Frozen-screen tolerance",
+                    "How much (0-255 per colour channel) a pixel may flicker while the game still \
+                     counts as frozen, for \"Restart the game if stuck\". Raise it if animations \
+                     stop the game from ever counting as stuck.",
+                    |ui| {
+                        ui.add(egui::DragValue::new(&mut s.pixel_tolerance).range(0..=128));
+                    },
+                );
+            });
+            ui.add_space(GAP);
+
+            card(ui, |ui| {
+                card_title(ui, "Settings file", None);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(Settings::path().display().to_string())
+                            .font(FontId::monospace(12.0))
+                            .color(theme::MUTED),
+                    );
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Reset timing and screen reading").clicked() {
+                        s.reset_advanced();
+                    }
+                    if ui.button("Open settings folder").clicked()
+                        && let Some(dir) = Settings::path().parent()
+                    {
+                        let _ = std::fs::create_dir_all(dir);
+                        open_path(dir);
+                    }
+                    if ui.button("Show getting started again").clicked() {
+                        s.setup_done = false;
+                        self.tab = Tab::Dashboard;
+                    }
+                });
+            });
+        });
     }
 }
 
@@ -526,37 +1466,65 @@ impl eframe::App for App {
         {
             let _ = t.join();
         }
-        // Keep the status line live while the bot runs; otherwise a slow tick for update checks.
+        self.poll_bot(ctx);
+        let active = is_active(&self.status()) && self.stopping.is_none();
+
+        // Stop hotkey: held only while playing.
+        let want = (active && !self.settings.stop_hotkey.is_empty())
+            .then(|| self.settings.stop_hotkey.clone());
+        self.stop_key.sync(want.as_deref());
+        if self.stop_key.take_press() && active {
+            self.stop_bot(ctx);
+            self.notice = Some(format!("Stopped with {}.", self.settings.stop_hotkey));
+        }
+
+        if self.checks.at.elapsed() >= RECHECK_EVERY || self.checks.path != self.settings.game_path
+        {
+            self.checks = Checks::run(&self.settings);
+        }
+
+        // Keep the dashboard live while the bot runs; otherwise a slow tick for the checks.
         ctx.request_repaint_after(if self.bot.is_some() || self.stopping.is_some() {
-            Duration::from_millis(250)
+            Duration::from_millis(200)
         } else {
-            Duration::from_secs(60)
+            RECHECK_EVERY
         });
 
-        egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.heading("coinKeeper");
-                ui.add_space(12.0);
-                ui.selectable_value(&mut self.tab, Tab::Basic, "Basic");
-                ui.selectable_value(&mut self.tab, Tab::Advanced, "Advanced");
+        egui::TopBottomPanel::top("top")
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BAR)
+                    .inner_margin(egui::Margin::symmetric(16, 10)),
+            )
+            .show_separator_line(false)
+            .show(ctx, |ui| self.top_bar(ui));
+        egui::TopBottomPanel::bottom("updates")
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BAR)
+                    .inner_margin(egui::Margin::symmetric(16, 8)),
+            )
+            .show_separator_line(false)
+            .show(ctx, |ui| self.update_bar(ui));
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG)
+                    .inner_margin(egui::Margin::same(16)),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        // Keep content clear of the floating scroll bar.
+                        ui.set_width(ui.available_width() - 12.0);
+                        match self.tab {
+                            Tab::Dashboard => self.dashboard(ui),
+                            Tab::Basic => self.basic_tab(ui),
+                            Tab::Advanced => self.advanced_tab(ui),
+                        }
+                    });
             });
-            ui.add_space(2.0);
-        });
-        egui::TopBottomPanel::bottom("updates").show(ctx, |ui| {
-            ui.add_space(4.0);
-            self.update_bar(ui);
-            if let Some(e) = &self.save_error {
-                ui.label(RichText::new(e).small().color(ui.visuals().error_fg_color));
-            }
-            ui.add_space(2.0);
-        });
-        egui::CentralPanel::default().show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
-                Tab::Basic => self.basic_tab(ui),
-                Tab::Advanced => self.advanced_tab(ui),
-            });
-        });
 
         self.save_if_changed(ctx);
         self.drive_updates(ctx);
@@ -566,29 +1534,555 @@ impl eframe::App for App {
     }
 }
 
-fn status_color(ui: &egui::Ui, status: &BotStatus) -> Color32 {
-    match status {
-        BotStatus::Running(_) => Color32::from_rgb(0x3c, 0xb3, 0x71),
-        BotStatus::GameNotFound(_) | BotStatus::Error(_) => ui.visuals().error_fg_color,
-        BotStatus::PausedForUser => ui.visuals().warn_fg_color,
-        BotStatus::Stopped | BotStatus::LaunchingGame => ui.visuals().text_color(),
-    }
+// ---- look and feel ----
+
+/// Space between cards.
+const GAP: f32 = 12.0;
+/// Left indent of a checklist row's text and buttons (past its icon).
+const ROW_INDENT: f32 = 30.0;
+
+fn apply_theme(ctx: &egui::Context) {
+    load_fonts(ctx);
+    ctx.set_theme(egui::ThemePreference::Dark);
+    ctx.all_styles_mut(|style| {
+        use egui::{FontFamily::Proportional, TextStyle};
+        style.text_styles = [
+            (
+                TextStyle::Heading,
+                FontId::new(22.0, FontFamily::Name(BOLD.into())),
+            ),
+            (TextStyle::Body, FontId::new(14.5, Proportional)),
+            (TextStyle::Button, FontId::new(14.5, Proportional)),
+            (TextStyle::Small, FontId::new(12.5, Proportional)),
+            (TextStyle::Monospace, FontId::monospace(13.0)),
+        ]
+        .into();
+        let sp = &mut style.spacing;
+        sp.item_spacing = vec2(8.0, 7.0);
+        sp.button_padding = vec2(12.0, 5.0);
+        sp.interact_size = vec2(40.0, 28.0);
+        sp.slider_width = 200.0;
+        sp.combo_width = 160.0;
+
+        let v = &mut style.visuals;
+        *v = egui::Visuals::dark();
+        v.panel_fill = theme::BG;
+        v.window_fill = theme::CARD;
+        v.window_stroke = stroke(1.0, theme::LINE);
+        v.window_corner_radius = 12.into();
+        v.menu_corner_radius = 10.into();
+        v.extreme_bg_color = theme::BAR;
+        v.faint_bg_color = theme::TILE;
+        v.hyperlink_color = theme::GOLD;
+        v.warn_fg_color = theme::WARN;
+        v.error_fg_color = theme::BAD;
+        v.selection.bg_fill = theme::GOLD_DIM;
+        v.selection.stroke = stroke(1.5, theme::GOLD);
+        v.slider_trailing_fill = true;
+        let w = &mut v.widgets;
+        w.noninteractive.bg_fill = theme::CARD;
+        w.noninteractive.bg_stroke = stroke(1.0, theme::LINE);
+        w.noninteractive.fg_stroke = stroke(1.0, theme::TEXT);
+        for (state, fill, border) in [
+            (&mut w.inactive, theme::RAISED, stroke(1.0, theme::LINE)),
+            (&mut w.hovered, theme::HOVER, stroke(1.0, theme::MUTED)),
+            (&mut w.active, theme::HOVER, stroke(1.0, theme::GOLD)),
+            (&mut w.open, theme::HOVER, stroke(1.0, theme::LINE)),
+        ] {
+            state.bg_fill = fill;
+            state.weak_bg_fill = fill;
+            state.bg_stroke = border;
+            state.fg_stroke = stroke(1.5, theme::TEXT);
+            state.corner_radius = 4.into();
+            state.expansion = 0.0;
+        }
+        w.noninteractive.corner_radius = 4.into();
+    });
 }
 
-fn section(ui: &mut egui::Ui, title: &str) {
-    ui.add_space(10.0);
-    ui.label(RichText::new(title).strong().size(15.0));
-    ui.separator();
+/// Use the OS's UI font (Segoe UI, Arial on macOS, Noto/DejaVu on Linux) with a semibold face
+/// for headings; egui's built-in fonts stay as fallbacks for symbols.
+fn load_fonts(ctx: &egui::Context) {
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
+    let candidates: Vec<(String, String)> = if cfg!(windows) {
+        vec![(
+            format!(r"{windir}\Fonts\segoeui.ttf"),
+            format!(r"{windir}\Fonts\seguisb.ttf"),
+        )]
+    } else if cfg!(target_os = "macos") {
+        vec![(
+            "/System/Library/Fonts/Supplemental/Arial.ttf".into(),
+            "/System/Library/Fonts/Supplemental/Arial Bold.ttf".into(),
+        )]
+    } else {
+        [
+            ("noto/NotoSans-Regular.ttf", "noto/NotoSans-SemiBold.ttf"),
+            ("noto/NotoSans-Regular.ttf", "noto/NotoSans-Bold.ttf"),
+            ("dejavu/DejaVuSans.ttf", "dejavu/DejaVuSans-Bold.ttf"),
+            ("ubuntu/Ubuntu-R.ttf", "ubuntu/Ubuntu-M.ttf"),
+        ]
+        .iter()
+        .map(|(r, b)| {
+            (
+                format!("/usr/share/fonts/truetype/{r}"),
+                format!("/usr/share/fonts/truetype/{b}"),
+            )
+        })
+        .collect()
+    };
+    let mut fonts = egui::FontDefinitions::default();
+    let mut fallbacks = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    let mut bold_family = fallbacks.clone();
+    if let Some((regular, semibold)) = candidates
+        .iter()
+        .find_map(|(r, b)| Some((std::fs::read(r).ok()?, std::fs::read(b).ok()?)))
+    {
+        fonts
+            .font_data
+            .insert("ui".into(), Arc::new(egui::FontData::from_owned(regular)));
+        fonts.font_data.insert(
+            "ui-bold".into(),
+            Arc::new(egui::FontData::from_owned(semibold)),
+        );
+        fallbacks.insert(0, "ui".into());
+        bold_family.insert(0, "ui-bold".into());
+        fonts.families.insert(FontFamily::Proportional, fallbacks);
+    }
+    fonts
+        .families
+        .insert(FontFamily::Name(BOLD.into()), bold_family);
+    ctx.set_fonts(fonts);
+}
+
+fn bold(text: impl Into<String>, size: f32) -> RichText {
+    RichText::new(text.into())
+        .family(FontFamily::Name(BOLD.into()))
+        .size(size)
+}
+
+fn stroke(width: f32, color: Color32) -> Stroke {
+    Stroke::new(width, color)
+}
+
+fn muted(text: impl Into<String>) -> RichText {
+    RichText::new(text.into()).color(theme::MUTED)
 }
 
 fn hint(ui: &mut egui::Ui, text: &str) {
-    ui.add(egui::Label::new(RichText::new(text).small().weak()).wrap());
+    ui.add(egui::Label::new(muted(text).small()).wrap());
 }
 
-fn row(ui: &mut egui::Ui, label: &str, help: &str, widget: impl egui::Widget) {
-    ui.label(label).on_hover_text(help);
-    ui.add(widget).on_hover_text(help);
-    ui.end_row();
+fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    egui::Frame::new()
+        .fill(theme::CARD)
+        .stroke(stroke(1.0, theme::LINE))
+        .corner_radius(14)
+        .inner_margin(16)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui)
+        })
+        .inner
+}
+
+fn card_title(ui: &mut egui::Ui, title: &str, subtitle: Option<&str>) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 1.0;
+        ui.label(bold(title, 16.0).color(theme::TEXT));
+        if let Some(s) = subtitle {
+            ui.label(muted(s).small());
+        }
+    });
+    ui.add_space(8.0);
+}
+
+fn page_title(ui: &mut egui::Ui, title: &str, subtitle: &str) {
+    ui.add_space(2.0);
+    ui.label(bold(title, 24.0).color(theme::TEXT));
+    ui.label(muted(subtitle));
+    ui.add_space(GAP);
+}
+
+/// A fixed-width vertical column inside a horizontal layout.
+fn column(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui)) {
+    ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
+        ui.set_width(width);
+        add(ui);
+    });
+}
+
+/// Settings pages: one centred column, so long lines stay readable on wide windows.
+fn settings_column(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    let width = ui.available_width().min(700.0);
+    let pad = ((ui.available_width() - width) / 2.0).max(0.0);
+    ui.horizontal_top(|ui| {
+        ui.add_space(pad);
+        column(ui, width, add);
+    });
+}
+
+/// A label with a muted explanation on the left and its control on the right.
+fn setting_row(ui: &mut egui::Ui, label: &str, help: &str, control: impl FnOnce(&mut egui::Ui)) {
+    let width = ui.available_width();
+    ui.horizontal(|ui| {
+        let text_w = (width * 0.58).max(160.0);
+        ui.allocate_ui_with_layout(vec2(text_w, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(text_w);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.add(egui::Label::new(RichText::new(label).color(theme::TEXT)).wrap());
+            hint(ui, help);
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), control);
+    });
+    ui.add_space(6.0);
+}
+
+fn tab_button(ui: &mut egui::Ui, current: &mut Tab, tab: Tab, label: &str) {
+    let selected = *current == tab;
+    let text = if selected {
+        bold(label, 14.5).color(theme::ON_GOLD)
+    } else {
+        RichText::new(label).size(14.5).color(theme::MUTED)
+    };
+    let button = egui::Button::new(text)
+        .fill(if selected {
+            theme::GOLD
+        } else {
+            Color32::TRANSPARENT
+        })
+        .stroke(Stroke::NONE)
+        .corner_radius(8)
+        .min_size(vec2(96.0, 30.0));
+    if ui.add(button).clicked() {
+        *current = tab;
+    }
+}
+
+fn gold_button(ui: &mut egui::Ui, label: &str, height: f32) -> egui::Response {
+    ui.add(
+        egui::Button::new(bold(label, 14.5).color(theme::ON_GOLD))
+            .fill(theme::GOLD)
+            .stroke(Stroke::NONE)
+            .corner_radius(8)
+            .min_size(vec2(0.0, height)),
+    )
+}
+
+/// A selectable card for a play mode. Returns true when clicked (and enabled).
+fn mode_option(
+    ui: &mut egui::Ui,
+    width: f32,
+    selected: bool,
+    enabled: bool,
+    title: &str,
+    text: &str,
+) -> bool {
+    let border = if selected {
+        stroke(1.5, theme::GOLD)
+    } else {
+        stroke(1.0, theme::LINE)
+    };
+    let resp = egui::Frame::new()
+        .fill(if selected { theme::TILE } else { theme::CARD })
+        .stroke(border)
+        .corner_radius(10)
+        .inner_margin(12)
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                // Inner margin (2 x 12) plus the selected border.
+                ui.set_width(width - 27.0);
+                ui.set_min_height(86.0);
+                if !enabled {
+                    ui.disable();
+                }
+                ui.horizontal(|ui| {
+                    let _ = ui.radio(selected, "");
+                    ui.label(bold(title, 15.0).color(theme::TEXT));
+                    if !enabled {
+                        ui.label(muted("Not available yet").small());
+                    }
+                });
+                ui.add(egui::Label::new(muted(text).small()).wrap());
+            });
+        })
+        .response;
+    let resp = ui.interact(resp.rect, resp.id.with("pick"), Sense::click());
+    enabled
+        && resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+}
+
+fn status_dot(ui: &mut egui::Ui, color: Color32, radius: f32) {
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(radius * 2.0 + 6.0, radius * 2.0 + 6.0), Sense::hover());
+    let p = ui.painter();
+    p.circle_filled(rect.center(), radius + 3.0, color.gamma_multiply(0.25));
+    p.circle_filled(rect.center(), radius, color);
+}
+
+fn chip(ui: &mut egui::Ui, text: &str) {
+    egui::Frame::new()
+        .fill(theme::TILE)
+        .corner_radius(20)
+        .inner_margin(egui::Margin::symmetric(9, 3))
+        .show(ui, |ui| ui.label(muted(text).small()));
+}
+
+fn key_cap(ui: &mut egui::Ui, keys: &str) {
+    egui::Frame::new()
+        .fill(theme::RAISED)
+        .stroke(stroke(1.0, theme::LINE))
+        .corner_radius(5)
+        .inner_margin(egui::Margin::symmetric(6, 1))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(keys)
+                    .font(FontId::monospace(11.5))
+                    .color(theme::TEXT),
+            )
+        });
+}
+
+/// Rows of equal-width stat tiles.
+fn tile_grid(ui: &mut egui::Ui, tiles: &[(&str, String)]) {
+    let gap = 8.0;
+    let cols = if ui.available_width() < 300.0 { 2 } else { 3 };
+    let w = (ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32;
+    for row in tiles.chunks(cols) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (label, value) in row {
+                egui::Frame::new()
+                    .fill(theme::TILE)
+                    .corner_radius(10)
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(w - 24.0);
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.add(egui::Label::new(muted(*label).small()).truncate());
+                            ui.label(bold(value, 22.0).color(theme::TEXT));
+                        });
+                    });
+            }
+        });
+        ui.add_space(gap - ui.spacing().item_spacing.y);
+    }
+}
+
+/// Energy as a thin meter: gold fill on a darker track, or a dash when it can't be read.
+fn energy_meter(ui: &mut egui::Ui, pct: Option<u8>) {
+    ui.horizontal(|ui| {
+        ui.label(muted("Energy").small());
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(bold(pct.map_or("—".into(), |p| format!("{p}%")), 14.0).color(theme::TEXT));
+        });
+    });
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 8.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 4, theme::TILE);
+    if let Some(pct) = pct {
+        let mut fill = rect;
+        fill.set_width(rect.width() * f32::from(pct.min(100)) / 100.0);
+        p.rect_filled(fill, 4, theme::GOLD);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Check {
+    Ok,
+    Bad,
+    Info,
+}
+
+fn check_row(ui: &mut egui::Ui, check: Check, title: &str, detail: &str) {
+    let (icon, color) = match check {
+        Check::Ok => ("✔", theme::GOOD),
+        Check::Bad => ("✖", theme::BAD),
+        Check::Info => ("ℹ", theme::INFO),
+    };
+    ui.horizontal_top(|ui| {
+        let (rect, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+        ui.painter()
+            .circle_filled(rect.center(), 11.0, color.gamma_multiply(0.18));
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            icon,
+            FontId::proportional(13.0),
+            color,
+        );
+        ui.add_space(0.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.label(bold(title, 14.5).color(theme::TEXT));
+            ui.add(egui::Label::new(muted(detail)).wrap());
+        });
+    });
+    ui.add_space(8.0);
+}
+
+fn box_color(label: &str) -> Color32 {
+    let h = label
+        .bytes()
+        .fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b)));
+    theme::BOXES[h as usize % theme::BOXES.len()]
+}
+
+/// The logo: a gold coin with a rim and a raised centre.
+fn paint_coin(p: &egui::Painter, c: egui::Pos2, r: f32) {
+    p.circle_filled(c, r, theme::GOLD);
+    p.circle_stroke(
+        c,
+        r * 0.72,
+        stroke(r * 0.12, Color32::from_rgb(0xc9, 0x8a, 0x1c)),
+    );
+    p.circle_filled(c, r * 0.3, Color32::from_rgb(0xff, 0xd8, 0x80));
+}
+
+/// The same coin as a 64x64 window icon.
+fn app_icon() -> egui::IconData {
+    const N: u32 = 64;
+    let mut rgba = Vec::with_capacity((N * N * 4) as usize);
+    let c = (N as f32 - 1.0) / 2.0;
+    for y in 0..N {
+        for x in 0..N {
+            let d = ((x as f32 - c).powi(2) + (y as f32 - c).powi(2)).sqrt() / c;
+            let ring = (d - 0.72).abs() < 0.07;
+            let [r, g, b] = if d < 0.3 {
+                [0xff, 0xd8, 0x80]
+            } else if ring {
+                [0xc9, 0x8a, 0x1c]
+            } else {
+                [0xf2, 0xb3, 0x3d]
+            };
+            // Soft edge.
+            let a = ((1.0 - d) * c).clamp(0.0, 1.0);
+            rgba.extend_from_slice(&[r, g, b, (a * 255.0) as u8]);
+        }
+    }
+    egui::IconData {
+        rgba,
+        width: N,
+        height: N,
+    }
+}
+
+// ---- small helpers ----
+
+/// 1,284 / 12.9K / 4.2M.
+fn compact(n: u64) -> String {
+    match n {
+        0..10_000 => {
+            let s = n.to_string();
+            if s.len() > 3 {
+                format!("{},{}", &s[..s.len() - 3], &s[s.len() - 3..])
+            } else {
+                s
+            }
+        }
+        10_000..1_000_000 => format!("{:.1}K", n as f64 / 1e3),
+        1_000_000..1_000_000_000 => format!("{:.1}M", n as f64 / 1e6),
+        _ => format!("{:.1}B", n as f64 / 1e9),
+    }
+}
+
+/// "45 s", "2 min", "1 min 30 s", "1 h 5 min".
+fn fmt_duration(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs} s"),
+        60..3_600 if secs.is_multiple_of(60) => format!("{} min", secs / 60),
+        60..3_600 => format!("{} min {} s", secs / 60, secs % 60),
+        _ => format!("{} h {} min", secs / 3_600, secs % 3_600 / 60),
+    }
+}
+
+/// "0:04:31".
+fn fmt_clock(secs: u64) -> String {
+    format!("{}:{:02}:{:02}", secs / 3_600, secs % 3_600 / 60, secs % 60)
+}
+
+fn game_exe_hint() -> &'static str {
+    if cfg!(windows) {
+        r"e.g. D:\Games\ShopTitans\ShopTitan.exe"
+    } else if cfg!(target_os = "macos") {
+        "e.g. /Applications/Shop Titans.app"
+    } else {
+        "Path to the ShopTitan executable"
+    }
+}
+
+/// Open a folder in the OS file browser.
+fn open_path(path: &std::path::Path) {
+    let opener = if cfg!(windows) {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let _ = std::process::Command::new(opener).arg(path).spawn();
+}
+
+/// macOS privacy permissions coinKeeper needs: Screen Recording (to see the game) and
+/// Accessibility (to click). Elsewhere everything reports allowed.
+#[cfg(target_os = "macos")]
+mod mac {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGPreflightScreenCaptureAccess() -> bool;
+        fn CGRequestScreenCaptureAccess() -> bool;
+    }
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        fn AXIsProcessTrusted() -> u8;
+    }
+
+    pub fn screen_recording_allowed() -> bool {
+        // SAFETY: no arguments; only reads this process's permission state.
+        unsafe { CGPreflightScreenCaptureAccess() }
+    }
+
+    pub fn accessibility_allowed() -> bool {
+        // SAFETY: as above.
+        unsafe { AXIsProcessTrusted() != 0 }
+    }
+
+    /// Show the system prompt (first time) and open the Screen Recording settings page.
+    pub fn request_screen_recording() {
+        // SAFETY: as above; may show a system dialog.
+        unsafe { CGRequestScreenCaptureAccess() };
+        open("Privacy_ScreenCapture");
+    }
+
+    pub fn open_accessibility_settings() {
+        open("Privacy_Accessibility");
+    }
+
+    fn open(pane: &str) {
+        let _ = std::process::Command::new("open")
+            .arg(format!(
+                "x-apple.systempreferences:com.apple.preference.security?{pane}"
+            ))
+            .spawn();
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod mac {
+    pub fn screen_recording_allowed() -> bool {
+        true
+    }
+    pub fn accessibility_allowed() -> bool {
+        true
+    }
+    pub fn request_screen_recording() {}
+    pub fn open_accessibility_settings() {}
 }
 
 fn main() -> eframe::Result {
