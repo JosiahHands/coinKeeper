@@ -1,0 +1,193 @@
+# Push a tag like v0.2.0 (matching Cargo.toml's version) to publish a GitHub release with:
+#   click-to-install  coinKeeper-windows-x86_64-setup.exe, coinKeeper-macos.dmg, coinKeeper-linux-x86_64.deb
+#   one-line installs install.sh (macOS/Linux), install.ps1 (Windows)
+#   in-app updater    coinkeeper-<target> bare binaries (names must match update::asset_name)
+# Packages are built with cargo-packager; asset names carry no version so
+# releases/latest/download/<name> links stay stable.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: windows-latest
+            package: nsis
+          - os: macos-latest
+            package: dmg
+          # Oldest supported Ubuntu runner: the binary then runs on any glibc >= 2.35.
+          - os: ubuntu-22.04
+            package: deb
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-packager
+
+      - name: Tag must match Cargo.toml version
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "coinkeeper") | .version')
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
+            exit 1
+          fi
+
+      - name: Build (Windows, Linux)
+        if: runner.os != 'macOS'
+        run: cargo build --release --locked
+
+      - name: Build universal binary (macOS)
+        if: runner.os == 'macOS'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          mkdir -p target/release
+          lipo -create -output target/release/coinkeeper \
+            target/aarch64-apple-darwin/release/coinkeeper \
+            target/x86_64-apple-darwin/release/coinkeeper
+
+      - name: Package
+        run: cargo packager --release --formats ${{ matrix.package }}
+
+      - name: Collect assets
+        run: |
+          mkdir dist
+          case "${{ runner.os }}" in
+            Windows)
+              cp target/release/*-setup.exe dist/coinKeeper-windows-x86_64-setup.exe
+              cp target/release/coinkeeper.exe dist/coinkeeper-x86_64-pc-windows-msvc.exe ;;
+            macOS)
+              cp target/release/*.dmg dist/coinKeeper-macos.dmg
+              cp target/release/coinkeeper dist/coinkeeper-universal-apple-darwin ;;
+            Linux)
+              cp target/release/*.deb dist/coinKeeper-linux-x86_64.deb
+              cp target/release/coinkeeper dist/coinkeeper-x86_64-unknown-linux-gnu ;;
+          esac
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: assets-${{ runner.os }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: assets-*
+          merge-multiple: true
+
+      - name: Write one-line installers
+        run: |
+          cat > dist/install.sh <<'EOF'
+          #!/bin/sh
+          # coinKeeper installer for macOS and Linux:
+          #   curl -fsSL https://github.com/JosiahHands/coinKeeper/releases/latest/download/install.sh | sh
+          set -eu
+          base="https://github.com/JosiahHands/coinKeeper/releases/latest/download"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT INT TERM
+          case "$(uname -s)" in
+            Darwin)
+              echo "Downloading coinKeeper for macOS..."
+              curl -fsSL "$base/coinKeeper-macos.dmg" -o "$tmp/coinKeeper.dmg"
+              mkdir "$tmp/mnt"
+              hdiutil attach -nobrowse -quiet -mountpoint "$tmp/mnt" "$tmp/coinKeeper.dmg"
+              apps=/Applications
+              [ -w "$apps" ] || { apps="$HOME/Applications"; mkdir -p "$apps"; }
+              rm -rf "$apps/coinKeeper.app"
+              cp -R "$tmp/mnt/coinKeeper.app" "$apps/" || { hdiutil detach -quiet "$tmp/mnt"; exit 1; }
+              hdiutil detach -quiet "$tmp/mnt"
+              echo "Installed $apps/coinKeeper.app - open it from Launchpad or Finder."
+              ;;
+            Linux)
+              case "$(uname -m)" in
+                x86_64 | amd64) arch=x86_64 ;;
+                *) echo "coinKeeper has no build for $(uname -m) Linux yet." >&2; exit 1 ;;
+              esac
+              bin="$HOME/.local/bin"
+              menu="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+              mkdir -p "$bin" "$menu"
+              echo "Downloading coinKeeper for Linux..."
+              curl -fsSL "$base/coinkeeper-$arch-unknown-linux-gnu" -o "$tmp/coinkeeper"
+              chmod 755 "$tmp/coinkeeper"
+              mv -f "$tmp/coinkeeper" "$bin/coinkeeper"
+              printf '[Desktop Entry]\nType=Application\nName=coinKeeper\nComment=Plays Shop Titans for you\nExec=%s\nTerminal=false\nCategories=Game;\n' \
+                "$bin/coinkeeper" > "$menu/coinkeeper.desktop"
+              echo "Installed $bin/coinkeeper - open coinKeeper from your app menu."
+              case ":$PATH:" in *":$bin:"*) ;; *) echo "(Add $bin to PATH to run 'coinkeeper' from a terminal.)" ;; esac
+              ;;
+            *)
+              echo "Unsupported system: $(uname -s). On Windows, use install.ps1." >&2
+              exit 1
+              ;;
+          esac
+          EOF
+
+          cat > dist/install.ps1 <<'EOF'
+          # coinKeeper installer for Windows:
+          #   irm https://github.com/JosiahHands/coinKeeper/releases/latest/download/install.ps1 | iex
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+          $setup = Join-Path $env:TEMP 'coinKeeper-setup.exe'
+          Write-Host 'Downloading coinKeeper...'
+          Invoke-WebRequest 'https://github.com/JosiahHands/coinKeeper/releases/latest/download/coinKeeper-windows-x86_64-setup.exe' -OutFile $setup -UseBasicParsing
+          Write-Host 'Installing...'
+          $proc = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
+          Remove-Item $setup -Force
+          if ($proc.ExitCode -ne 0) { throw "coinKeeper setup failed (exit code $($proc.ExitCode))." }
+          Write-Host 'coinKeeper is installed - open it from the Start menu.'
+          EOF
+
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > notes.md <<'EOF'
+          **Install:** download the file for your system and open it -
+          `coinKeeper-windows-x86_64-setup.exe` (Windows), `coinKeeper-macos.dmg` (macOS),
+          `coinKeeper-linux-x86_64.deb` (Debian/Ubuntu) - or run one line:
+
+          ```sh
+          curl -fsSL https://github.com/JosiahHands/coinKeeper/releases/latest/download/install.sh | sh
+          ```
+          ```powershell
+          irm https://github.com/JosiahHands/coinKeeper/releases/latest/download/install.ps1 | iex
+          ```
+
+          Already installed? coinKeeper updates itself from inside the app.
+          EOF
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "coinKeeper $GITHUB_REF_NAME" \
+            --notes-file notes.md \
+            --generate-notes

@@ -16,3 +16,5 @@ pub mod game;
 pub mod screen;
 #[path = "backEnd/update.rs"]
 pub mod update;
+#[path = "backEnd/vision.rs"]
+pub mod vision;

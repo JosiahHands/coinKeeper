@@ -6,15 +6,31 @@ coinKeeper plays Shop Titans for you. Open it, pick your settings, press **Start
 
 ## Install
 
-**Option 1: download and click.** Grab the file for your OS from the [latest release](https://github.com/JosiahHands/coinKeeper/releases/latest) and open it.
+**Option 1: download and click.** Grab the file for your OS from the [latest release](https://github.com/JosiahHands/coinKeeper/releases/latest) and open it:
 
-**Option 2: command line.**
+| OS | File |
+| --- | --- |
+| Windows | [`coinKeeper-windows-x86_64-setup.exe`](https://github.com/JosiahHands/coinKeeper/releases/latest/download/coinKeeper-windows-x86_64-setup.exe) |
+| macOS (Apple Silicon and Intel) | [`coinKeeper-macos.dmg`](https://github.com/JosiahHands/coinKeeper/releases/latest/download/coinKeeper-macos.dmg), then drag coinKeeper to Applications |
+| Linux (Debian/Ubuntu) | [`coinKeeper-linux-x86_64.deb`](https://github.com/JosiahHands/coinKeeper/releases/latest/download/coinKeeper-linux-x86_64.deb) |
+
+The builds aren't code-signed yet. On Windows, click **More info > Run anyway**. On macOS, if it won't open, go to **System Settings > Privacy & Security** and click **Open Anyway**.
+
+**Option 2: one line.**
+
+macOS or Linux (installs to `/Applications` or `~/.local/bin`):
 
 ```sh
-# coming with the first release
+curl -fsSL https://github.com/JosiahHands/coinKeeper/releases/latest/download/install.sh | sh
 ```
 
-**Updates** happen in the app. By default it tells you when one is out and you click to install; turn on auto-update in settings to skip that.
+Windows (PowerShell):
+
+```powershell
+irm https://github.com/JosiahHands/coinKeeper/releases/latest/download/install.ps1 | iex
+```
+
+**Updates** happen in the app. By default it tells you when one is out and you click to install; turn on **Install updates automatically** at the bottom of the window to skip that (it then restarts itself when the bot isn't playing). The `.deb` installs system-wide, so on Linux the in-app updater only works for the one-line install; with the `.deb`, install the new one from the release page.
 
 ## Developers
 
@@ -25,4 +41,8 @@ cargo run            # run the app
 cargo test           # run tests
 ```
 
-Pushing a `v*` tag builds Windows, macOS and Linux binaries and publishes a GitHub release.
+Pushing a `v*` tag builds Windows, macOS and Linux binaries and publishes a GitHub release (`.github/workflows/release.yml`). Bump `version` in `Cargo.toml` first: the tag must match it, and the in-app updater compares against it.
+
+```sh
+git tag v0.2.0 && git push origin v0.2.0
+```
