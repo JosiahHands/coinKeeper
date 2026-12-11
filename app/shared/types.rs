@@ -159,6 +159,16 @@ pub struct BotStats {
     pub crafts_collected: u32,
     pub crafts_started: u32,
     pub market_trips: u32,
+    /// Finished market trades collected, and new offers put up.
+    pub trades_collected: u32,
+    pub offers_listed: u32,
+    /// City buildings whose finished upgrade ("COMPLETE") was collected.
+    pub buildings_completed: u32,
+    /// Hero parties sent on quests, and finished quests collected.
+    pub quests_started: u32,
+    pub quests_collected: u32,
+    /// Free goal, achievement and title rewards claimed.
+    pub rewards_claimed: u32,
     pub clicks: u32,
     /// Last values read off the HUD, if visible.
     pub energy_pct: Option<u8>,

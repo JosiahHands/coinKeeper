@@ -4,7 +4,9 @@
 //! - **read**: [`vision`] turns the frame into a [`Reading`] (customers, buttons, energy...).
 //! - **decide**: [`Brain::decide`] picks one [`Action`] from the reading and the settings.
 //!   It is pure (no I/O), so it is unit-tested without the game.
-//! - **act**: the click is scaled back to window pixels and sent with [`Screen::click`].
+//! - **act**: the click is scaled back to window pixels and sent with
+//!   [`Screen::click_checked`], which re-checks the target on a fresh frame and gives up on
+//!   Stop right until the press.
 //!
 //! The loop never sleeps a fixed time after acting: once it clicks, it keeps capturing until
 //! the game visibly reacts (the area around the click or the whole picture changes), then
@@ -40,6 +42,12 @@ struct Shared {
     preview: Mutex<Option<Preview>>,
 }
 
+/// Lock `m` even if a panic on the bot thread poisoned it (the data is plain values, still
+/// fine to read and overwrite), so the GUI never panics on it.
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Log lines kept for the GUI.
 const LOG_LINES: usize = 300;
 /// Width of the GUI's live view (the work-space picture at half size).
@@ -50,7 +58,7 @@ impl Bot {
     pub fn start(settings: Settings) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(Shared::default());
-        *shared.status.lock().unwrap() = BotStatus::LaunchingGame;
+        *lock(&shared.status) = BotStatus::LaunchingGame;
         let ctl = Ctl {
             stop: stop.clone(),
             shared: shared.clone(),
@@ -60,8 +68,7 @@ impl Bot {
             .spawn(move || run(settings, ctl))
             .ok();
         if thread.is_none() {
-            *shared.status.lock().unwrap() =
-                BotStatus::Error("couldn't start the bot thread".into());
+            *lock(&shared.status) = BotStatus::Error("couldn't start the bot thread".into());
         }
         Self {
             stop,
@@ -72,24 +79,24 @@ impl Bot {
     }
 
     pub fn status(&self) -> BotStatus {
-        self.shared.status.lock().unwrap().clone()
+        lock(&self.shared.status).clone()
     }
 
     /// Session counters and HUD readings for the dashboard.
     pub fn stats(&self) -> BotStats {
-        let mut s = self.shared.stats.lock().unwrap().clone();
+        let mut s = lock(&self.shared.stats).clone();
         s.session_secs = self.started.elapsed().as_secs();
         s
     }
 
     /// The most recent log lines (oldest first, at most a few hundred), e.g. "Surcharged a customer".
     pub fn log(&self) -> Vec<String> {
-        self.shared.log.lock().unwrap().iter().cloned().collect()
+        lock(&self.shared.log).iter().cloned().collect()
     }
 
     /// The last frame the bot looked at, downscaled, with what it recognized.
     pub fn preview(&self) -> Option<Preview> {
-        self.shared.preview.lock().unwrap().clone()
+        lock(&self.shared.preview).clone()
     }
 
     pub fn stop(mut self) {
@@ -97,7 +104,7 @@ impl Bot {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
-        *self.shared.status.lock().unwrap() = BotStatus::Stopped;
+        *lock(&self.shared.status) = BotStatus::Stopped;
     }
 }
 
@@ -120,7 +127,7 @@ impl Ctl {
 
     /// Show `s`; entering a state other than plain playing is also logged.
     fn set(&self, s: BotStatus) {
-        let mut cur = self.shared.status.lock().unwrap();
+        let mut cur = lock(&self.shared.status);
         if *cur == s {
             return;
         }
@@ -135,7 +142,7 @@ impl Ctl {
     /// Add a line to the log; a repeat of the last line becomes "line (x2)".
     fn log(&self, line: impl Into<String>) {
         let line = line.into();
-        let mut log = self.shared.log.lock().unwrap();
+        let mut log = lock(&self.shared.log);
         if let Some(last) = log.back_mut() {
             let (base, n) = match last.rsplit_once(" (x") {
                 Some((b, n)) if n.ends_with(')') => (b, n[..n.len() - 1].parse().unwrap_or(1)),
@@ -153,7 +160,7 @@ impl Ctl {
     }
 
     fn stats(&self, f: impl FnOnce(&mut BotStats)) {
-        f(&mut self.shared.stats.lock().unwrap());
+        f(&mut lock(&self.shared.stats));
     }
 
     /// Sleep up to `d`, waking early when asked to stop. Returns false if stopping.
@@ -171,7 +178,18 @@ impl Ctl {
 }
 
 fn run(settings: Settings, ctl: Ctl) {
-    let outcome = play(&settings, &ctl);
+    // A bug must not leave the GUI showing "Playing" forever: a panic ends the session with
+    // an error instead.
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| play(&settings, &ctl)))
+        .unwrap_or_else(|p| {
+            let why = p
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| p.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown error".into());
+            ctl.log(format!("The bot crashed: {why}"));
+            Err(BotStatus::Error(format!("the bot crashed: {why}")))
+        });
     if ctl.stopped() {
         ctl.set(BotStatus::Stopped);
     } else if let Err(end) = outcome {
@@ -256,6 +274,10 @@ fn play(settings: &Settings, ctl: &Ctl) -> Result<(), BotStatus> {
         if settings.mode == PlayMode::Idle && screen.user_idle_for() < idle_after {
             ctl.set(BotStatus::PausedForUser);
             (pending, last) = (None, None);
+            // Time spent paused isn't time the game was stuck or unrecognized: start those
+            // clocks over, so resuming never restarts a healthy game.
+            stuck = Stuck::new(settings);
+            brain.paused();
             ctl.sleep(Duration::from_millis(250));
             continue;
         }
@@ -366,7 +388,16 @@ fn play(settings: &Settings, ctl: &Ctl) -> Result<(), BotStatus> {
                     break;
                 }
                 let (x, y) = to_window(at, reading.size, &frame, &mut rng);
-                match screen.click(x, y) {
+                let recheck = Recheck::new(&frame, reading.size, at);
+                match press(&mut screen, ctl, (x, y), &recheck) {
+                    Err(Press::Stopped) => break,
+                    Err(Press::Held(e)) => {
+                        // Something else is at the spot now: read the screen again, leave the
+                        // spot alone for a moment and drop any errand that led here.
+                        brain.held(at, Instant::now());
+                        ctl.log(format!("Held back a click ({why}): {e}"));
+                        last = None;
+                    }
                     Ok(()) => {
                         let now = Instant::now();
                         brain.clicked(at, now);
@@ -384,16 +415,16 @@ fn play(settings: &Settings, ctl: &Ctl) -> Result<(), BotStatus> {
                             sent: now,
                         });
                     }
-                    Err(e) if e == screen::USER_ACTIVE_ERR => {
+                    Err(Press::Failed(e)) if e == screen::USER_ACTIVE_ERR => {
                         brain.click_failed();
                         ctl.set(BotStatus::PausedForUser);
                     }
                     // Background mode: the user is moving the mouse; the next frame tries again.
-                    Err(e) if e == screen::USER_BUSY_ERR => {
+                    Err(Press::Failed(e)) if e == screen::USER_BUSY_ERR => {
                         brain.click_failed();
                         ctl.set(BotStatus::Running(e));
                     }
-                    Err(e) => {
+                    Err(Press::Failed(e)) => {
                         brain.click_failed();
                         // E.g. Windows is locked or showing a secure prompt (moving the cursor
                         // is then refused): keep watching, try again a little later.
@@ -411,6 +442,39 @@ fn play(settings: &Settings, ctl: &Ctl) -> Result<(), BotStatus> {
     Ok(())
 }
 
+/// Why [`press`] didn't click.
+enum Press {
+    /// Asked to stop: nothing was clicked.
+    Stopped,
+    /// The fresh frame failed the [`Recheck`]: nothing was clicked.
+    Held(String),
+    /// The click couldn't be sent (see [`Screen::click_checked`]).
+    Failed(String),
+}
+
+/// Send the click at window pixel `xy`, unless the bot is stopping or a fresh frame shows the
+/// target changed or something costly there. Every click goes through here.
+///
+/// [`Screen::click_checked`] watches the stop flag until the press (also while it waits for the
+/// user's mouse to be still) and runs `recheck` on a frame captured right before pressing.
+fn press(screen: &mut Screen, ctl: &Ctl, xy: (u32, u32), recheck: &Recheck) -> Result<(), Press> {
+    let mut held = None;
+    let res = screen.click_checked(xy.0, xy.1, &ctl.stop, |fresh| match recheck.check(fresh) {
+        Ok(()) => true,
+        Err(why) => {
+            held = Some(why);
+            false
+        }
+    });
+    match res {
+        Ok(()) => Ok(()),
+        Err(_) if ctl.stopped() => Err(Press::Stopped),
+        Err(e) if e == screen::CLICK_CANCELLED_ERR => Err(Press::Stopped),
+        Err(e) if e == screen::CLICK_STALE_ERR => Err(Press::Held(held.unwrap_or(e))),
+        Err(e) => Err(Press::Failed(e)),
+    }
+}
+
 /// Count and log a click the game reacted to.
 fn report(ctl: &Ctl, intent: Intent, why: &str) {
     ctl.stats(|s| match intent {
@@ -421,6 +485,12 @@ fn report(ctl: &Ctl, intent: Intent, why: &str) {
         Intent::CollectCraft => s.crafts_collected += 1,
         Intent::StartCraft => s.crafts_started += 1,
         Intent::Market => s.market_trips += 1,
+        Intent::Collect => s.trades_collected += 1,
+        Intent::ListOffer => s.offers_listed += 1,
+        Intent::Claim => s.rewards_claimed += 1,
+        Intent::Building => s.buildings_completed += 1,
+        Intent::QuestStart => s.quests_started += 1,
+        Intent::QuestCollect => s.quests_collected += 1,
         _ => {}
     });
     let line = match intent {
@@ -432,6 +502,12 @@ fn report(ctl: &Ctl, intent: Intent, why: &str) {
         Intent::CollectCraft => "Collected a finished craft".to_string(),
         Intent::StartCraft => "Started a craft".to_string(),
         Intent::Market => "Opened the market".to_string(),
+        Intent::Collect => "Collected a finished market trade".to_string(),
+        Intent::ListOffer => "Put an item up for sale on the market".to_string(),
+        Intent::Claim => "Claimed a free reward".to_string(),
+        Intent::Building => "Collected a finished building upgrade".to_string(),
+        Intent::QuestStart => "Sent heroes on a quest".to_string(),
+        Intent::QuestCollect => "Collected a quest's loot".to_string(),
         Intent::Customer | Intent::Navigate | Intent::Read | Intent::Refuse => return,
         _ => why.to_string(),
     };
@@ -460,7 +536,7 @@ fn publish_preview(ctl: &Ctl, frame_id: u64, canvas: &Canvas, r: &Reading) {
             )
         })
         .collect();
-    *ctl.shared.preview.lock().unwrap() = Some(Preview {
+    *lock(&ctl.shared.preview) = Some(Preview {
         frame_id,
         width: w,
         height: h,
@@ -507,6 +583,83 @@ pub fn to_window(at: (u32, u32), size: (u32, u32), frame: &Frame, rng: &mut Rng)
     let y = ((at.1 as i64 * 2 + 1) * frame.height as i64 / (2 * sh) + j(rng))
         .clamp(0, frame.height as i64 - 1);
     (x as u32, y as u32)
+}
+
+/// The work-space area `r` of a frame whose work space is `size`, cut from the frame at its
+/// own resolution and resized to `r`'s size (cheaper than resizing the whole frame).
+fn work_crop(frame: &Frame, size: (u32, u32), r: vision::Rect) -> vision::Image {
+    let r = r.clamp(size.0, size.1);
+    let (fx, fy) = (
+        frame.width as f32 / size.0.max(1) as f32,
+        frame.height as f32 / size.1.max(1) as f32,
+    );
+    let (x0, y0) = ((r.x as f32 * fx) as u32, (r.y as f32 * fy) as u32);
+    let w = ((r.w as f32 * fx).ceil() as u32).clamp(1, frame.width.saturating_sub(x0).max(1));
+    let h = ((r.h as f32 * fy).ceil() as u32).clamp(1, frame.height.saturating_sub(y0).max(1));
+    let px = (y0..y0 + h)
+        .flat_map(|y| (x0..x0 + w).map(move |x| (x, y)))
+        .map(|(x, y)| {
+            let p = frame.pixel(x, y).unwrap_or_default();
+            [p[0], p[1], p[2]]
+        })
+        .collect();
+    vision::Image { w, h, px }.resize(r.w.max(1), r.h.max(1))
+}
+
+/// Half the size of the area around a click that [`Recheck`] compares (work-space pixels).
+const RECHECK_HALF: (u32, u32) = (24, 16);
+/// Share of that area that may change between deciding on a click and sending it (a pulsing
+/// label, a customer stepping by) before the click is held back.
+const RECHECK_MAX_CHANGE: f32 = 0.4;
+
+/// A click target as it looked when the click was decided on. Right before the click is sent,
+/// [`Recheck::check`] looks at a fresh frame: if something else slid in at that spot (a popup,
+/// an offer) or something that spends gems is there ([`vision::costly_at`]), the click is held
+/// back and the bot reads the screen again.
+pub struct Recheck {
+    at: (u32, u32),
+    size: (u32, u32),
+    patch: vision::Image,
+}
+
+impl Recheck {
+    /// `at` in the work space (`size`) of `frame`, the frame the click was decided on.
+    pub fn new(frame: &Frame, size: (u32, u32), at: (u32, u32)) -> Self {
+        Self {
+            at,
+            size,
+            patch: work_crop(frame, size, Self::area(at, RECHECK_HALF)),
+        }
+    }
+
+    fn area(at: (u32, u32), half: (u32, u32)) -> vision::Rect {
+        let (x, y) = (at.0.saturating_sub(half.0), at.1.saturating_sub(half.1));
+        vision::Rect::new(x, y, at.0 - x + half.0, at.1 - y + half.1)
+    }
+
+    /// `Ok` if the target still looks the same in `frame` and nothing costly is there, else
+    /// why not.
+    pub fn check(&self, frame: &Frame) -> Result<(), String> {
+        let around = Self::area(self.at, vision::COSTLY_REACH);
+        let piece = work_crop(frame, self.size, around);
+        if vision::costly_at(&piece, (self.at.0 - around.x, self.at.1 - around.y)) {
+            return Err("something priced in gems is at the click spot".into());
+        }
+        let now = work_crop(frame, self.size, Self::area(self.at, RECHECK_HALF));
+        if (now.w, now.h) != (self.patch.w, self.patch.h) {
+            return Err("the window changed size".into());
+        }
+        let changed = now
+            .px
+            .iter()
+            .zip(&self.patch.px)
+            .filter(|(a, b)| (0..3).any(|c| a[c].abs_diff(b[c]) > 48))
+            .count();
+        if changed as f32 > RECHECK_MAX_CHANGE * now.px.len() as f32 {
+            return Err("the screen changed at the click spot".into());
+        }
+        Ok(())
+    }
 }
 
 /// A tiny picture of a frame (a grid of sampled pixels), for telling whether and where the
@@ -655,8 +808,18 @@ pub enum Intent {
     StartCraft,
     /// Enter the market.
     Market,
-    /// Collect something (market trades, rewards).
+    /// Collect finished market trades.
     Collect,
+    /// Put an item up for sale on the market (the new offer's Confirm).
+    ListOffer,
+    /// Claim a free goal, achievement or title reward.
+    Claim,
+    /// Collect a city building's finished upgrade.
+    Building,
+    /// Send a hero party on a quest.
+    QuestStart,
+    /// Collect a finished quest's loot.
+    QuestCollect,
     /// Close a menu or popup.
     Close,
     /// Move between screens (shop, city, menus).
@@ -689,6 +852,13 @@ const CRAFT_RETRY: Duration = Duration::from_secs(8);
 const NOTHING_TO_CRAFT_WAIT: Duration = Duration::from_secs(3 * 60);
 /// How often to visit the market.
 const MARKET_EVERY: Duration = Duration::from_secs(15 * 60);
+/// Go to the city (buildings, quests, market) at most this often while the shop is quiet.
+const CITY_EVERY: Duration = Duration::from_secs(5 * 60);
+/// After an attempt to start a quest that didn't get one going (no heroes free), wait this
+/// long before trying again.
+const QUEST_RETRY: Duration = Duration::from_secs(10 * 60);
+/// Look in Goals for finished tasks this often.
+const GOALS_EVERY: Duration = Duration::from_secs(10 * 60);
 /// On a screen nothing is recognized on: tap a harmless spot after this long, and restart the
 /// game after this long.
 const UNKNOWN_TAP_AFTER: Duration = Duration::from_secs(8);
@@ -756,8 +926,13 @@ const RESTART_CRAFT: &[Step] = &[
     optional(Button::Close, Intent::Close),
 ];
 
+/// Go to the city now and then: finished building upgrades and quests are collected there,
+/// new quests started and the market visited (see [`Brain::in_city`]).
+const GO_TO_CITY: &[Step] = &[step(Button::City, Intent::Navigate)];
+
+/// From the city: into the market, collecting every finished trade. The bot then puts an
+/// item up for sale if a trade slot is free ([`LIST_OFFER`]) and closes the market.
 const VISIT_MARKET: &[Step] = &[
-    step(Button::City, Intent::Navigate),
     step(Button::Market, Intent::Market),
     Step {
         button: Button::CollectMarket,
@@ -765,9 +940,56 @@ const VISIT_MARKET: &[Step] = &[
         optional: true,
         repeat: true,
     },
-    step(Button::Close, Intent::Close),
-    step(Button::Shop, Intent::Navigate),
 ];
+
+/// In the market's listings: offer one of the item the shop has most of, at the price the game
+/// suggests (its base value, in gold) for the default 12 hours. Nothing here costs anything;
+/// the game takes its tax from the sale.
+const LIST_OFFER: &[Step] = &[
+    step(Button::MarketSlot, Intent::Navigate),
+    step(Button::CreateOffer, Intent::Navigate),
+    optional(Button::OfferEquipment, Intent::Navigate),
+    step(Button::OfferItem, Intent::Navigate),
+    // Quantity, price, duration.
+    Step {
+        button: Button::Next,
+        intent: Intent::Navigate,
+        optional: false,
+        repeat: true,
+    },
+    step(Button::Confirm, Intent::ListOffer),
+];
+
+/// From the city: open the quest list, pick an ordinary area, send the party the game picks.
+/// (The list is then closed like any other menu.)
+const START_QUEST: &[Step] = &[
+    step(Button::Quest, Intent::Navigate),
+    step(Button::QuestArea, Intent::Navigate),
+    step(Button::Explore, Intent::QuestStart),
+];
+
+/// Open Goals, claim every finished task, close it.
+const CHECK_GOALS: &[Step] = &[
+    step(Button::Goals, Intent::Navigate),
+    Step {
+        button: Button::ClaimReward,
+        intent: Intent::Claim,
+        optional: true,
+        repeat: true,
+    },
+    step(Button::Close, Intent::Close),
+];
+
+/// The brain's "not before" timers (and when the market was last visited).
+#[derive(Clone, Copy, Debug)]
+enum Timer {
+    Craft,
+    Goals,
+    City,
+    Quest,
+    Offer,
+    Market,
+}
 
 /// The decision maker. Holds just enough memory to avoid hammering one spot and to
 /// walk multi-screen errands.
@@ -793,6 +1015,13 @@ pub struct Brain {
     /// Not before this, open the crafting menu again.
     craft_next: Option<Instant>,
     last_market: Option<Instant>,
+    /// Not before this: go to the city, start a quest, look in Goals, put up an offer.
+    city_next: Option<Instant>,
+    quest_next: Option<Instant>,
+    goals_next: Option<Instant>,
+    offer_next: Option<Instant>,
+    /// The timer the last decision moved on, and its value before (see [`Brain::held`]).
+    armed: Option<(Timer, Option<Instant>)>,
 }
 
 impl Brain {
@@ -813,6 +1042,11 @@ impl Brain {
             unknown_since: None,
             craft_next: None,
             last_market: None,
+            city_next: None,
+            quest_next: None,
+            goals_next: None,
+            offer_next: None,
+            armed: None,
         }
     }
 
@@ -823,6 +1057,24 @@ impl Brain {
             e.next = i;
         }
         self.tapped_bubble = None;
+    }
+
+    /// The click decided on for `at` was held back (the spot changed, or something costly is
+    /// there): don't click there again for a while, and give up the errand that wanted it
+    /// rather than walk on through screens that aren't what it expects. A timer that decision
+    /// moved on (city trip, Goals, ...) only waits for the spot to cool.
+    pub fn held(&mut self, at: (u32, u32), now: Instant) {
+        if let Some((t, before)) = self.armed.take() {
+            // Not done after all: try again soon (once the spot cooled), not in minutes.
+            *self.timer(t) = match t {
+                Timer::Market => before,
+                _ => Some(now + CLICK_COOLDOWN),
+            };
+        }
+        self.errand = None;
+        self.errand_undo = None;
+        self.tapped_bubble = None;
+        self.recent.push((at, now));
     }
 
     /// Record a click that was sent.
@@ -840,6 +1092,14 @@ impl Brain {
     pub fn wants_restart(&self, now: Instant) -> bool {
         self.unknown_since
             .is_some_and(|t| now.duration_since(t) >= UNKNOWN_RESTART_AFTER)
+    }
+
+    /// The bot is paused while the user uses the PC: whatever was on screen before isn't
+    /// evidence of a stuck game once it resumes.
+    pub fn paused(&mut self) {
+        self.unknown_since = None;
+        self.text_since = None;
+        self.no_sell_since = None;
     }
 
     /// The game was restarted: forget screen-specific memory.
@@ -872,6 +1132,23 @@ impl Brain {
         })
     }
 
+    fn timer(&mut self, t: Timer) -> &mut Option<Instant> {
+        match t {
+            Timer::Craft => &mut self.craft_next,
+            Timer::Goals => &mut self.goals_next,
+            Timer::City => &mut self.city_next,
+            Timer::Quest => &mut self.quest_next,
+            Timer::Offer => &mut self.offer_next,
+            Timer::Market => &mut self.last_market,
+        }
+    }
+
+    /// Set timer `t` to `to`, remembering its old value in case the click is held back.
+    fn arm(&mut self, t: Timer, to: Option<Instant>) {
+        let before = std::mem::replace(self.timer(t), to);
+        self.armed = Some((t, before));
+    }
+
     fn can(&self, steps: &[Step]) -> bool {
         steps.iter().all(|s| s.optional || (self.known)(s.button))
     }
@@ -893,6 +1170,7 @@ impl Brain {
 
     pub fn decide(&mut self, r: &Reading, now: Instant) -> Action {
         self.errand_undo = None;
+        self.armed = None;
         self.recent
             .retain(|&(_, t)| now.duration_since(t) < CLICK_COOLDOWN);
         let click = |at, why: &str, intent| Action::Click {
@@ -905,6 +1183,15 @@ impl Brain {
         if r.size.1 * 4 > r.size.0 * 5 {
             return Action::Wait(
                 "The game window is too tall and narrow; make it landscape (e.g. 1600x900)".into(),
+            );
+        }
+        // A restart can't fix a setting: say what to change instead of restarting.
+        if r.hud_too_big {
+            self.unknown_since = None;
+            return Action::Wait(
+                "The game's HUD is set bigger than usual; set Settings > HUD Size back to the \
+                 middle size so coinKeeper can see the shop"
+                    .into(),
             );
         }
         if r.recognized() {
@@ -953,6 +1240,35 @@ impl Brain {
             && !self.cooling(at, now)
         {
             return click(at, "Collecting a finished craft", Intent::CollectCraft);
+        }
+
+        // 2b. Free rewards and the screens that hand them out: a "CLAIM REWARD!" row (Goals,
+        //     or Achievements opened from the shopkeeper's medal), a quest's battle replay and
+        //     loot, "... Received!" / "LEVEL UP!" / "TITLE ACQUIRED!", a finished market trade.
+        for (b, why, intent) in [
+            (Button::ClaimReward, "Claiming a free reward", Intent::Claim),
+            (
+                Button::SkipBattle,
+                "Skipping a quest's battle",
+                Intent::Read,
+            ),
+            (
+                Button::CollectLoot,
+                "Collecting a quest's loot",
+                Intent::QuestCollect,
+            ),
+            (Button::Continue, "Collecting a reward", Intent::Close),
+            (
+                Button::CollectMarket,
+                "Collecting a finished market trade",
+                Intent::Collect,
+            ),
+        ] {
+            if let Some(at) = r.button(b)
+                && !self.cooling(at, now)
+            {
+                return click(at, why, intent);
+            }
         }
 
         // 3. Keep any errand in progress going.
@@ -1015,22 +1331,43 @@ impl Brain {
             //    card tap never meets a full queue (which offers to buy a slot with gems).
             let craft_due = r.craft_slot_free && self.craft_next.is_none_or(|t| now >= t);
             if craft_due && self.can(RESTART_CRAFT) {
-                self.craft_next = Some(now + CRAFT_RETRY);
+                self.arm(Timer::Craft, Some(now + CRAFT_RETRY));
                 self.start("Restarting crafting", RESTART_CRAFT, now);
                 if let Some(a) = self.errand_step(r, now) {
                     return a;
                 }
             }
-            let market_due = self
-                .last_market
-                .is_none_or(|t| now.duration_since(t) >= MARKET_EVERY);
-            if market_due && self.market_allowed(r) && self.can(VISIT_MARKET) {
-                self.last_market = Some(now);
-                self.start("Checking the market", VISIT_MARKET, now);
+            let goals_due = self.goals_next.is_none_or(|t| now >= t);
+            if goals_due && r.button(Button::Goals).is_some() && self.can(CHECK_GOALS) {
+                self.arm(Timer::Goals, Some(now + GOALS_EVERY));
+                self.start("Checking Goals for rewards", CHECK_GOALS, now);
                 if let Some(a) = self.errand_step(r, now) {
                     return a;
                 }
             }
+            // The city: buildings and quests can only be seen there, so look now and then.
+            let city_due = self.city_next.is_none_or(|t| now >= t);
+            if city_due && self.can(GO_TO_CITY) && (self.known)(Button::Shop) {
+                self.arm(Timer::City, Some(now + CITY_EVERY));
+                let why = if self.market_due(now) && self.market_allowed(r) {
+                    "Going to the city (buildings, quests, market)"
+                } else {
+                    "Going to the city (buildings, quests)"
+                };
+                self.start(why, GO_TO_CITY, now);
+                if let Some(a) = self.errand_step(r, now) {
+                    return a;
+                }
+            }
+        }
+
+        // 7b. The city view: finished upgrades and quests, new quests, the market.
+        if let Some(a) = self.in_city(r, now) {
+            return a;
+        }
+        // 7c. The market's listings with a free trade slot: put something up for sale.
+        if let Some(a) = self.in_market(r, now) {
+            return a;
         }
 
         // 8. A dialog we don't otherwise handle: close it.
@@ -1039,13 +1376,6 @@ impl Brain {
         {
             self.not_a_customer(now);
             return click(at, "Closing a dialog", Intent::Close);
-        }
-
-        // 8a. A reward screen ("... Received!"): take it and move on.
-        if let Some(at) = r.button(Button::Continue)
-            && !self.cooling(at, now)
-        {
-            return click(at, "Collecting a reward", Intent::Close);
         }
 
         // 8b. A piece of furniture got selected (its Back / Edit bar shows): back out.
@@ -1094,6 +1424,70 @@ impl Brain {
             );
         }
         Action::Wait("Waiting for a screen I recognize".into())
+    }
+
+    fn market_due(&self, now: Instant) -> bool {
+        self.last_market
+            .is_none_or(|t| now.duration_since(t) >= MARKET_EVERY)
+    }
+
+    /// What to do on the city view (its bottom bar showing, nothing over it), if anything.
+    fn in_city(&mut self, r: &Reading, now: Instant) -> Option<Action> {
+        if r.button(Button::Shop).is_none() || r.button(Button::Market).is_none() {
+            return None;
+        }
+        for (b, why, intent) in [
+            (
+                Button::Complete,
+                "Collecting a finished building upgrade",
+                Intent::Building,
+            ),
+            (
+                Button::CollectQuest,
+                "Collecting a finished quest",
+                Intent::Navigate,
+            ),
+        ] {
+            if let Some(at) = r.button(b)
+                && !self.cooling(at, now)
+            {
+                return Some(Action::Click {
+                    at,
+                    why: why.into(),
+                    intent,
+                });
+            }
+        }
+        // Quest is only seen while its badge counts free parties.
+        let quest_due = self.quest_next.is_none_or(|t| now >= t);
+        if r.button(Button::Quest).is_some() && quest_due && self.can(START_QUEST) {
+            self.arm(Timer::Quest, Some(now + QUEST_RETRY));
+            self.start("Sending heroes on a quest", START_QUEST, now);
+            if let Some(a) = self.errand_step(r, now) {
+                return Some(a);
+            }
+        }
+        if self.market_due(now) && self.market_allowed(r) && self.can(VISIT_MARKET) {
+            self.arm(Timer::Market, Some(now));
+            self.start("Checking the market", VISIT_MARKET, now);
+            if let Some(a) = self.errand_step(r, now) {
+                return Some(a);
+            }
+        }
+        None
+    }
+
+    /// In the market's listings with a trade slot free: put an item up for sale (at most once
+    /// per market visit).
+    fn in_market(&mut self, r: &Reading, now: Instant) -> Option<Action> {
+        r.button(Button::MarketSlot)?;
+        let due = self.offer_next.is_none_or(|t| now >= t);
+        if !due || !self.market_allowed(r) || !self.can(LIST_OFFER) {
+            return None;
+        }
+        self.arm(Timer::Offer, Some(now + MARKET_EVERY));
+        self.start("Putting an item up for sale", LIST_OFFER, now);
+        self.errand_step(r, now)
     }
 
     /// Choose how to sell to the customer in the open sell dialog.
@@ -1176,6 +1570,10 @@ impl Brain {
             }
             if let Some(at) = r.button(s.button) {
                 self.errand_undo = Some(e.next);
+                if s.intent == Intent::QuestStart {
+                    // A party is on its way: more may be free, no need to wait.
+                    self.quest_next = None;
+                }
                 if !s.repeat {
                     e.next += 1;
                 }
@@ -1798,6 +2196,16 @@ pub mod vision {
             Self::new(Image::from_rgba(frame.width, frame.height, &frame.rgba))
         }
 
+        /// A piece of a picture that is already in work space, searched as it is.
+        pub fn work_piece(img: Image) -> Self {
+            Self {
+                orig: img.clone(),
+                work: img,
+                color: Default::default(),
+                gray: Default::default(),
+            }
+        }
+
         /// The work-space image.
         pub fn image(&self) -> &Image {
             &self.work
@@ -2112,6 +2520,41 @@ pub mod vision {
         Market,
         /// Collect finished market trades.
         CollectMarket,
+        /// Open Goals (shop view's bottom bar).
+        Goals,
+        /// A free reward that is ready: a green "CLAIM REWARD!" row in Goals or Achievements.
+        ClaimReward,
+        /// A city building whose upgrade is done (green "COMPLETE" bar over it).
+        Complete,
+        /// Open the quest list (city view, bottom right). Only reported while its badge shows a
+        /// count of free hero parties (a green "+" there buys another party with gems).
+        Quest,
+        /// In the quest list: an ordinary area to explore (its card says "Explore Area"; not a
+        /// boss, event or locked area).
+        QuestArea,
+        /// Start the quest with the party the game picked (green "Explore Area").
+        Explore,
+        /// A party back from its quest: tap its round icon by Quest (it says "Ready") to see
+        /// how it went.
+        CollectQuest,
+        /// "Skip" on the replay of a quest's battle (bottom right).
+        SkipBattle,
+        /// The free purple "Collect" for a quest's loot. (The gold "Collect All" beside it is a
+        /// paid perk; never tapped.)
+        CollectLoot,
+        /// In the market's listings: an empty trade slot ("Ready"); tapping it creates a listing.
+        /// (The "+" beside it buys more slots; never tapped.)
+        MarketSlot,
+        /// "Create Offer" in the market's Create Listing menu.
+        CreateOffer,
+        /// The equipment tab of the item picker for a new offer.
+        OfferEquipment,
+        /// The first item in that picker (sorted by how many the shop has).
+        OfferItem,
+        /// Green "Next" on the new offer's quantity, price and duration steps.
+        Next,
+        /// Green "Confirm" on the new offer's summary (gold price, no fee).
+        Confirm,
     }
 
     /// Everything the bot can tell from one frame. Coordinates are work-space pixels.
@@ -2138,6 +2581,9 @@ pub mod vision {
         pub gems: Option<u64>,
         /// The shop shows a free crafting slot (the count badge on Craft).
         pub craft_slot_free: bool,
+        /// Nothing else is recognized, but the shop is there with its HUD drawn larger than
+        /// the size coinKeeper's pictures are of (the game's HUD size setting).
+        pub hud_too_big: bool,
         /// The crafting menu is open (its row of item cards is showing).
         pub craft_menu: bool,
         /// Everything recognized, labelled, for the GUI's live view.
@@ -2194,6 +2640,8 @@ pub mod vision {
         Middle,
         /// Everything above the bottom bar (dialog and menu close buttons).
         AboveBar,
+        /// The middle two thirds, top to bottom (dialogs and the buttons along their bottoms).
+        Center,
     }
 
     impl Zone {
@@ -2213,6 +2661,9 @@ pub mod vision {
                     280,
                 ),
                 Zone::AboveBar => Rect::new(0, 0, w, h.saturating_sub(60)),
+                Zone::Center => {
+                    Rect::new((w / 2).saturating_sub(340), 40, 680, h.saturating_sub(80))
+                }
             }
         }
     }
@@ -2265,6 +2716,25 @@ pub mod vision {
         ("tutorial_box", 0, 77, 38, 36),
         ("warn_title", 0, 242, 72, 24),
         ("warn_yes", 73, 242, 108, 32),
+        ("shop_goals", 0, 424, 40, 38),
+        ("city_quest", 41, 424, 46, 36),
+        ("goals_claim", 88, 424, 116, 20),
+        ("ach_claim", 205, 424, 66, 13),
+        ("continue_big", 272, 424, 135, 37),
+        ("quest_explore_card", 408, 424, 60, 16),
+        ("quest_explore", 0, 463, 86, 20),
+        ("continue_big2", 87, 463, 127, 38),
+        ("quest_skip", 215, 463, 86, 22),
+        ("quest_collect", 302, 463, 124, 32),
+        ("market_slot", 427, 463, 58, 62),
+        ("market_create_offer", 0, 526, 120, 48),
+        ("offer_tab", 121, 526, 42, 36),
+        ("offer_tab_on", 164, 526, 42, 36),
+        ("offer_next", 207, 526, 119, 34),
+        ("offer_confirm", 327, 526, 119, 34),
+        ("shop_city_big", 0, 575, 84, 64),
+        ("continue_small", 85, 575, 124, 38),
+        ("market_collect", 210, 575, 58, 18),
     ];
 
     /// A UI element: one or more looks (e.g. greyed out in the tutorial, coloured normally),
@@ -2400,10 +2870,16 @@ pub mod vision {
         energy_icon: Ui,
         gold_icon: Ui,
         gem_icon: Ui,
+        /// The gem icon at the sizes it is drawn on buttons and prices (see [`costly_at`]).
+        gem_icons: Vec<Template>,
         /// The crafting menu's title (anvil and "Craft") in the middle of the screen.
         craft_title: Ui,
         /// The "Warning!" title of the dialog that confirms turning a customer away.
         warn_title: Ui,
+        /// The item picker of a new market offer, showing equipment (its tab selected).
+        offer_tab_on: Ui,
+        /// The shop's City button with the game's HUD size set larger than usual.
+        big_hud: Ui,
         glyphs: Glyphs,
     }
 
@@ -2500,9 +2976,8 @@ pub mod vision {
                 bubbles,
                 arrows,
                 // Buttons vision can see. Not yet: CraftAgain (collecting a craft shows no such
-                // button; crafting again means tapping the item's card in the Craft menu) and
-                // the market's CollectMarket (needs a sold listing to capture). To teach it one
-                // more: crop the button from a work-space capture into
+                // button; crafting again means tapping the item's card in the Craft menu). To
+                // teach it one more: crop the button from a work-space capture into
                 // templates.png (transparent pixels are ignored), list it in SPRITES, add an entry here
                 // with the zone it appears in. `Library::knows` then reports it, and the bot's
                 // Brain starts the flows that need it (serving customers, restarting crafts,
@@ -2594,14 +3069,98 @@ pub mod vision {
                             0.85,
                         ),
                     ),
+                    // The big green Continue under "TITLE ACQUIRED!" and a building's "LEVEL UP!".
+                    (
+                        Button::Continue,
+                        Ui::new(&["continue_big", "continue_big2"], true, Zone::Center, 0.85)
+                            .hint(is_bar_green),
+                    ),
+                    // A worker's "LEVEL UP!": the same button with smaller text. (Its picture is
+                    // from a half-size frame, so it matches a little looser.)
+                    (
+                        Button::Continue,
+                        Ui::new(&["continue_small"], true, Zone::Center, 0.75).hint(is_bar_green),
+                    ),
+                    (
+                        Button::Goals,
+                        Ui::new(&["shop_goals"], true, Zone::Bottom, 0.85),
+                    ),
+                    // "CLAIM REWARD!" as Goals and Achievements print it. Tap the row's left part
+                    // (the tick), away from the reward shown at its right.
+                    (
+                        Button::ClaimReward,
+                        Ui::new(&["goals_claim"], true, Zone::Center, 0.85).aim(-30, -4),
+                    ),
+                    (
+                        Button::ClaimReward,
+                        Ui::new(&["ach_claim"], true, Zone::Center, 0.85).aim(10, -14),
+                    ),
+                    (
+                        Button::Quest,
+                        Ui::new(&["city_quest"], true, Zone::BottomRight, 0.85),
+                    ),
+                    // The card's middle, above its "Explore Area" label.
+                    (
+                        Button::QuestArea,
+                        Ui::new(&["quest_explore_card"], true, Zone::Bottom, 0.85).aim(0, -45),
+                    ),
+                    (
+                        Button::Explore,
+                        Ui::new(&["quest_explore"], true, Zone::Center, 0.85),
+                    ),
+                    (
+                        Button::SkipBattle,
+                        Ui::new(&["quest_skip"], true, Zone::BottomRight, 0.85),
+                    ),
+                    // In colour: the gold "Collect All" next to it says "Collect" too.
+                    (
+                        Button::CollectLoot,
+                        Ui::new(&["quest_collect"], false, Zone::Center, 0.9),
+                    ),
+                    // The market's own listings and the steps of a new offer. In colour where a
+                    // neighbour differs mostly in colour ("Create Request" has a blue arrow;
+                    // the other picker tabs are other icons in the same yellow).
+                    (
+                        Button::MarketSlot,
+                        Ui::new(&["market_slot"], true, Zone::Center, 0.85),
+                    ),
+                    // A finished trade: its card turns green and says "COLLECT!" (one tap takes
+                    // the gold or item; the card becomes a free slot). In grey: "CLAIM REWARD!"
+                    // is the same yellow on green. (No green hint: the card is far bigger.)
+                    (
+                        Button::CollectMarket,
+                        Ui::new(&["market_collect"], true, Zone::Center, 0.85),
+                    ),
+                    (
+                        Button::CreateOffer,
+                        Ui::new(&["market_create_offer"], false, Zone::Center, 0.9),
+                    ),
+                    (
+                        Button::OfferEquipment,
+                        Ui::new(&["offer_tab"], false, Zone::Bottom, 0.9),
+                    ),
+                    (
+                        Button::Next,
+                        Ui::new(&["offer_next"], true, Zone::Center, 0.9).hint(is_bar_green),
+                    ),
+                    (
+                        Button::Confirm,
+                        Ui::new(&["offer_confirm"], true, Zone::Center, 0.9).hint(is_bar_green),
+                    ),
                 ],
                 tutorial_box: Ui::new(&["tutorial_box"], true, Zone::TopMiddleRight, 0.85),
                 more: Ui::new(&["dialog_more"], false, Zone::Bottom, 0.9),
                 energy_icon: Ui::new(&["hud_energy_icon"], false, Zone::TopRight, 0.85),
                 gold_icon: Ui::new(&["hud_gold_icon"], false, Zone::TopRight, 0.85),
                 gem_icon: Ui::new(&["hud_gem_icon"], false, Zone::TopRight, 0.85),
+                gem_icons: scaled("hud_gem_icon", false, &GEM_ICON_SCALES)
+                    .into_iter()
+                    .map(|(_, t)| t)
+                    .collect(),
                 craft_title: Ui::new(&["craft_title"], true, Zone::Middle, 0.8),
                 warn_title: Ui::new(&["warn_title"], true, Zone::Middle, 0.85),
+                offer_tab_on: Ui::new(&["offer_tab_on"], false, Zone::Bottom, 0.9),
+                big_hud: Ui::new(&["shop_city_big"], true, Zone::Bottom, 0.85),
                 glyphs: Glyphs::build(&[
                     ("text_energy", "93/290"),
                     ("text_gold", "86"),
@@ -2618,8 +3177,16 @@ pub mod vision {
 
         /// Whether a template exists for button `b` (else it is never reported).
         pub fn knows(&self, b: Button) -> bool {
-            // Craftable cards are found by their layout (see `craft_cards`), not a template.
-            b == Button::CraftAgain || self.buttons.iter().any(|(k, _)| *k == b)
+            // Craftable cards and finished buildings are found by their layout (see
+            // `craft_cards`, `complete_bars`), not a template.
+            // A finished quest shows the same "Ready" label as a finished craft.
+            let b = if b == Button::CollectQuest {
+                Button::CollectCraft
+            } else {
+                b
+            };
+            matches!(b, Button::CraftAgain | Button::Complete | Button::OfferItem)
+                || self.buttons.iter().any(|(k, _)| *k == b)
         }
 
         /// Read everything the bot cares about from a canvas.
@@ -2635,7 +3202,7 @@ pub mod vision {
             let buttons: Vec<OnceLock<Option<Found>>> =
                 self.buttons.iter().map(|_| OnceLock::new()).collect();
             let (tbox, more, arrow) = (OnceLock::new(), OnceLock::new(), OnceLock::new());
-            let (title, warning) = (OnceLock::new(), OnceLock::new());
+            let (title, warning, picker) = (OnceLock::new(), OnceLock::new(), OnceLock::new());
             let (energy, level) = (OnceLock::new(), OnceLock::new());
             let (gold, gems) = (OnceLock::new(), OnceLock::new());
             let mut jobs: Vec<Box<dyn Fn() + Sync + '_>> = Vec::new();
@@ -2671,6 +3238,7 @@ pub mod vision {
                 let _ = tbox.set(self.tutorial_box.find(c).is_some());
                 let _ = title.set(self.craft_title.find(c).is_some());
                 let _ = warning.set(self.warn_title.find(c).is_some());
+                let _ = picker.set(self.offer_tab_on.find(c).is_some());
                 let _ = more.set(self.more.find(c).map(|m| m.rect.center()));
             }));
             run_parallel(&jobs);
@@ -2695,13 +3263,47 @@ pub mod vision {
                     if (*b == Button::ConfirmRefuse && !warning) || (warning && covered(*b)) {
                         continue;
                     }
+                    // Quest counts only while its badge shows free parties. (Its template is the
+                    // button's lower left; the badge sits up and right of it.)
+                    let quest_badge = Rect::new(rect.x + 42, rect.y.saturating_sub(32), 30, 30);
+                    if *b == Button::Quest && !badge_in(c, quest_badge, 13) {
+                        continue;
+                    }
                     r.buttons.push((*b, at));
                     r.seen.push((format!("{b:?}"), rect));
                 }
             }
+            // The city view itself (its bottom bar, nothing over it): finished upgrades.
+            let city = r.button(Button::Shop).is_some() && r.button(Button::Market).is_some();
+            if city {
+                // In the city a "Ready" label by Quest is a party back from its quest (crafts
+                // are only shown in the shop).
+                for (b, _) in &mut r.buttons {
+                    if *b == Button::CollectCraft {
+                        *b = Button::CollectQuest;
+                    }
+                }
+                for (label, _) in &mut r.seen {
+                    if label == "CollectCraft" {
+                        *label = "CollectQuest".into();
+                    }
+                }
+            }
+            if city && let Some(bar) = complete_bars(c.image()).first() {
+                r.buttons.push((Button::Complete, bar.center()));
+                r.seen.push(("Complete".into(), *bar));
+            }
             r.shop = r.button(Button::City).is_some() && r.button(Button::Craft).is_some();
             r.tutorial_text = tbox.into_inner().unwrap_or(false);
             r.craft_menu = title.into_inner().unwrap_or(false);
+            // The new offer's item picker, on equipment: its first card (the item the shop has
+            // most of) sits in the bottom-left corner.
+            if picker.into_inner().unwrap_or(false) {
+                let (_, h) = c.size();
+                let card = Rect::new(5, h.saturating_sub(168), 95, 118);
+                r.buttons.push((Button::OfferItem, card.center()));
+                r.seen.push(("OfferItem".into(), card));
+            }
             r.more = more.into_inner().flatten();
             if r.more.is_none() && r.buttons.is_empty() {
                 r.more = story_box(c.image());
@@ -2748,6 +3350,8 @@ pub mod vision {
                 };
                 r.seen.push((label.into(), k.rect));
             }
+            // Only when nothing else made sense: the shop with a bigger HUD than ours.
+            r.hud_too_big = r.buttons.is_empty() && !r.shop && self.big_hud.find(c).is_some();
             r
         }
 
@@ -3038,20 +3642,63 @@ pub mod vision {
     /// The yellow count badge at the top right of the shop's Craft button: a crafting slot is
     /// free.
     fn craft_badge(c: &Canvas, r: &Reading) -> bool {
-        let Some((_, craft)) = r.seen.iter().find(|(l, _)| l == "Craft") else {
-            return false;
-        };
+        r.seen
+            .iter()
+            .find(|(l, _)| l == "Craft")
+            .is_some_and(|(_, craft)| count_badge(c, *craft))
+    }
+
+    /// Bright green: the "COMPLETE" bar and its arrow over a finished building.
+    fn is_bar_green([r, g, b]: [u8; 3]) -> bool {
+        let (r, g, b) = (r as i32, g as i32, b as i32);
+        g > 170 && g > r + 80 && g > b + 80
+    }
+
+    /// The green "COMPLETE" bars over city buildings whose upgrade is done, top to bottom. Each
+    /// is a long bright-green bar with the up arrow just left of it, sticking out above (the
+    /// white "COMPLETE" over it lets different scenery show through, so a template matches
+    /// some bars badly; this shape doesn't vary). Only meaningful on the city view.
+    pub fn complete_bars(img: &Image) -> Vec<Rect> {
+        let area = Rect::new(0, 0, img.w, img.h.saturating_sub(70));
+        let found = blobs(img, area, 30, is_bar_green);
+        let mut bars: Vec<Rect> = found
+            .iter()
+            .filter(|b| (45..=85).contains(&b.w) && (9..=19).contains(&b.h))
+            .filter(|bar| {
+                found.iter().any(|a| {
+                    (11..=24).contains(&a.w)
+                        && (11..=24).contains(&a.h)
+                        && (a.x + a.w).abs_diff(bar.x) <= 6
+                        && a.y < bar.y
+                        && bar.y - a.y <= 12
+                })
+            })
+            .copied()
+            .collect();
+        bars.sort_by_key(|b| (b.y, b.x));
+        bars
+    }
+
+    /// A yellow count badge at the top right of a bottom-bar button matched at `button` (a
+    /// green "+" there instead offers to buy more with gems).
+    fn count_badge(c: &Canvas, button: Rect) -> bool {
         let area = Rect::new(
-            craft.x + craft.w * 3 / 5,
-            craft.y.saturating_sub(craft.h / 2),
-            craft.w * 3 / 5,
-            craft.h * 3 / 4,
-        )
-        .clamp(c.size().0, c.size().1);
+            button.x + button.w * 3 / 5,
+            button.y.saturating_sub(button.h / 2),
+            button.w * 3 / 5,
+            button.h * 3 / 4,
+        );
+        badge_in(c, area, 6)
+    }
+
+    /// A yellow count badge (a blob of badge yellow, badge-sized: thin yellow edges of the
+    /// button's own art, like the quest scroll's, are not) inside `area`.
+    fn badge_in(c: &Canvas, area: Rect, min_side: u32) -> bool {
+        let area = area.clamp(c.size().0, c.size().1);
         let yellow = |[r, g, b]: [u8; 3]| r > 220 && (150..215).contains(&g) && b < 90;
         blobs(c.image(), area, 25, yellow)
             .iter()
-            .any(|b| (6..=24).contains(&b.w) && (6..=24).contains(&b.h))
+            .any(|b| (min_side..=26).contains(&b.w) && (min_side..=26).contains(&b.h))
     }
 
     /// Bounding boxes of 4-connected regions of pixels passing `keep` inside `area`, at least
@@ -3339,6 +3986,54 @@ pub mod vision {
             })
             .count();
         gold * 8 >= (icon.w * icon.h) as usize
+    }
+
+    /// Area around a click that [`costly_at`] needs: this far each side of it (work-space
+    /// pixels).
+    pub const COSTLY_REACH: (u32, u32) = (90, 40);
+    /// Gem icons are drawn at about these sizes of the HUD's (on buttons and prices).
+    const GEM_ICON_SCALES: [f32; 4] = [1.0, 0.75, 0.55, 0.45];
+    /// A gem icon close to a click: this far each side (work-space pixels).
+    const GEM_ICON_NEAR: (u32, u32) = (60, 24);
+
+    /// Does tapping `at` (a point of `img`, a work-space picture) look like spending gems? A
+    /// gem-blue button under it ("Buy With Gems", "Invest 40", "Unlock 1,500": every button
+    /// that spends gems seen so far), or a gem icon right by it (a gem price on any other
+    /// button). Thin gem-blue trim (the quest button's ring, progress fills) doesn't count.
+    pub fn costly_at(img: &Image, at: (u32, u32)) -> bool {
+        let (rx, ry) = COSTLY_REACH;
+        let near = Rect::new(
+            at.0.saturating_sub(rx),
+            at.1.saturating_sub(ry),
+            2 * rx,
+            2 * ry,
+        );
+        let button = blobs(img, near, 200, is_gem_blue)
+            .iter()
+            .any(|b| b.w >= 50 && b.h >= 18 && b.pad(8).contains(at.0, at.1));
+        if button {
+            return true;
+        }
+        let (nx, ny) = GEM_ICON_NEAR;
+        let area = Rect::new(
+            at.0.saturating_sub(nx),
+            at.1.saturating_sub(ny),
+            2 * nx,
+            2 * ny,
+        )
+        .clamp(img.w, img.h);
+        let piece = Canvas::work_piece(img.crop(area));
+        Library::get()
+            .gem_icons
+            .iter()
+            .any(|t| piece.best_in(t, Rect::ALL).is_some_and(|m| m.score >= 0.8))
+    }
+
+    /// The light blue of gems: the gem icon, and buttons that spend gems ("Buy With Gems",
+    /// "Invest 40").
+    pub fn is_gem_blue([r, g, b]: [u8; 3]) -> bool {
+        let (r, g, b) = (r as i32, g as i32, b as i32);
+        b > 190 && g > 150 && b > r + 70 && r < 150
     }
 
     /// The red disc of a close button.

@@ -335,6 +335,34 @@ mod bot {
         ("tutorial_1280x720", 9403, 1280, 720),
     ];
 
+    /// Screenshots kept only in pieces (to keep `tests/screens.png` small): captured at 1600x900
+    /// and stored at 960x540, of which only the parts the test is about (a dialog, the bottom
+    /// bar) are stored. A fixture is its pieces pasted onto a black 960x540 frame. Name, y in
+    /// the sheet, where the piece goes (x, y), width, height.
+    const PIECES: &[(&str, u32, u32, u32, u32, u32)] = &[
+        ("achievements_960x540", 15163, 318, 140, 330, 285),
+        ("building_invest_960x540", 15448, 466, 140, 300, 285),
+        ("building_levelup_960x540", 15733, 440, 130, 300, 300),
+        ("city_quest_ready_960x540", 16033, 0, 470, 280, 70),
+        ("city_quest_ready_960x540", 16103, 690, 440, 270, 100),
+        ("goals_claim_960x540", 16203, 340, 140, 290, 290),
+        ("market_create_960x540", 16493, 330, 150, 300, 260),
+        ("offer_confirm_960x540", 16753, 330, 135, 300, 275),
+        ("offer_items_960x540", 17028, 0, 365, 960, 175),
+        ("offer_items_960x540", 17203, 900, 30, 60, 60),
+        ("offer_quantity_960x540", 17263, 330, 135, 300, 275),
+        ("quest_areas_960x540", 17538, 0, 360, 960, 140),
+        ("quest_areas_960x540", 17678, 900, 30, 60, 60),
+        ("quest_battle_960x540", 17738, 840, 495, 120, 45),
+        ("quest_loot_960x540", 17783, 330, 120, 300, 320),
+        ("quest_team_960x540", 18103, 515, 105, 270, 330),
+        ("title_acquired_960x540", 18433, 340, 120, 300, 315),
+        ("trade_slot_purchase_960x540", 18748, 338, 145, 290, 270),
+        ("big_hud_960x540", 19018, 0, 430, 220, 110),
+        ("worker_levelup_960x540", 19128, 240, 120, 440, 310),
+        ("market_trade_done_960x540", 19438, 340, 150, 285, 265),
+    ];
+
     fn fixture(name: &str) -> Image {
         static SHEET: OnceLock<Image> = OnceLock::new();
         let sheet = SHEET.get_or_init(|| {
@@ -342,11 +370,25 @@ mod bot {
                 .unwrap()
         });
         let stem = name.trim_end_matches(".png");
-        let &(_, y, w, h) = SCREENS
-            .iter()
-            .find(|s| s.0 == stem)
-            .unwrap_or_else(|| panic!("no screenshot named {stem}"));
-        sheet.crop(Rect { x: 0, y, w, h })
+        if let Some(&(_, y, w, h)) = SCREENS.iter().find(|s| s.0 == stem) {
+            return sheet.crop(Rect { x: 0, y, w, h });
+        }
+        let mut img = Image {
+            w: 960,
+            h: 540,
+            px: vec![[0; 3]; 960 * 540],
+        };
+        let pieces: Vec<_> = PIECES.iter().filter(|p| p.0 == stem).collect();
+        assert!(!pieces.is_empty(), "no screenshot named {stem}");
+        for &&(_, sy, x0, y0, w, h) in &pieces {
+            let piece = sheet.crop(Rect { x: 0, y: sy, w, h });
+            for y in 0..h {
+                for x in 0..w {
+                    img.px[((y0 + y) * 960 + x0 + x) as usize] = piece.get(x, y);
+                }
+            }
+        }
+        img
     }
 
     /// Reading a frame is slowish in debug builds, so each fixture is read once.
@@ -441,10 +483,13 @@ mod bot {
     fn city_screen_is_not_the_shop() {
         let r = read("city_958x1000.png");
         assert!(!r.shop);
-        // Only the city's own bottom bar: Shop and Market, mid-bar in this narrow window.
-        assert_eq!(r.buttons.len(), 2, "{:?}", r.buttons);
+        // The city's own bottom bar (Shop and Market, mid-bar in this narrow window), Quest
+        // (its badge counts 3 free parties) and the topmost finished upgrade ("COMPLETE").
+        assert_eq!(r.buttons.len(), 4, "{:?}", r.buttons);
         assert!(near(r.button(Button::Market).unwrap(), (453, 904), 8));
         assert!(near(r.button(Button::Shop).unwrap(), (332, 907), 8));
+        assert!(near(r.button(Button::Quest).unwrap(), (854, 828), 8));
+        assert!(near(r.button(Button::Complete).unwrap(), (385, 125), 8));
         // The city's top bar shows another resource where energy would be.
         assert_eq!(r.energy_pct, None);
         assert_eq!(r.shop_level, Some(30));
@@ -601,8 +646,8 @@ mod bot {
         }
         // Craftable cards in the crafting menu are found by the menu's layout.
         assert!(lib.knows(Button::CraftAgain));
-        // Not captured yet: market collecting needs a sold listing.
-        assert!(!lib.knows(Button::CollectMarket));
+        // A finished trade's green "COLLECT!" card.
+        assert!(lib.knows(Button::CollectMarket));
     }
 
     #[test]
@@ -715,7 +760,10 @@ mod bot {
 
     #[test]
     fn goes_back_to_the_shop_from_the_city() {
-        let r = read("city_958x1000.png");
+        // With nothing left to do there (no finished upgrades, no free hero parties).
+        let mut r = read("city_958x1000.png");
+        r.buttons
+            .retain(|(b, _)| matches!(b, Button::Shop | Button::Market));
         let mut brain = brain_with(Settings::default(), BASIC);
         let (at, why) = clicked(brain.decide(&r, Instant::now()));
         assert!(near(at, (332, 907), 8), "{at:?}");
@@ -838,20 +886,33 @@ mod bot {
         let (at, why) = clicked(b.decide(&shop, t0));
         assert_eq!(at, (29, 475), "{why}");
         assert!(why.contains("market"), "{why}");
-        // ...into the market...
-        let (at, _) = clicked(b.decide(
-            &read("city_market_1280x673.png"),
-            t0 + Duration::from_secs(3),
-        ));
+        // ...where finished upgrades come first...
+        let city = read("city_market_1280x673.png");
+        let (at, why) = clicked(b.decide(&city, t0 + Duration::from_secs(2)));
+        assert_eq!(at, city.button(Button::Complete).unwrap(), "{why}");
+        // ...then (no more upgrades, no free party) into the market...
+        let mut city = city.clone();
+        city.buttons
+            .retain(|(k, _)| matches!(k, Button::Shop | Button::Market));
+        let (at, _) = clicked(b.decide(&city, t0 + Duration::from_secs(3)));
         assert!(near(at, (142, 475), 6), "{at:?}");
-        // ...and, with nothing to collect, closed again.
-        let (at, _) = clicked(b.decide(&read("market_1280x673.png"), t0 + Duration::from_secs(6)));
+        // ...where nothing is waiting to be collected, but a trade slot is free: an offer.
+        let market = read("market_1280x673.png");
+        let (at, why) = clicked(b.decide(&market, t0 + Duration::from_secs(6)));
+        assert!(near(at, (383, 329), 6), "{at:?}");
+        assert!(why.contains("sale"), "{why}");
+        // With every slot taken it is closed again...
+        let mut b = real_brain(Settings::default());
+        let mut full = market.clone();
+        full.buttons.retain(|(k, _)| *k != Button::MarketSlot);
+        let (at, _) = clicked(b.decide(&full, t0));
         assert!(near(at, (614, 151), 6), "{at:?}");
-        // ...then back to the shop.
-        let (at, why) = clicked(b.decide(
-            &read("city_market_1280x673.png"),
-            t0 + Duration::from_secs(9),
-        ));
+        // ...and with nothing (else) to do in the city, back to the shop.
+        let mut b = real_brain(Settings {
+            use_market: false,
+            ..Settings::default()
+        });
+        let (at, why) = clicked(b.decide(&city, t0));
         assert!(near(at, (29, 475), 6), "{at:?} ({why})");
     }
 
@@ -1007,17 +1068,35 @@ mod bot {
         let (at, why) = clicked(b.decide(&shop(Some(30)), t0));
         assert_eq!(at, (29, 507), "goes to the city");
         assert!(why.contains("market"));
+        // Buildings and quests are in the city too, so it goes there either way...
+        let mut b = brain_with(s.clone(), market);
+        let (at, why) = clicked(b.decide(&shop(Some(9)), t0));
+        assert_eq!(at, (29, 507));
+        assert!(!why.contains("market"), "{why}");
 
+        // ...but only enters the market when it may.
+        let city = |level| Reading {
+            size: (960, 540),
+            shop_level: level,
+            buttons: vec![(Button::Shop, (29, 507)), (Button::Market, (141, 507))],
+            ..Reading::default()
+        };
         let mut b = brain_with(s.clone(), market);
-        assert!(matches!(b.decide(&shop(Some(9)), t0), Action::Wait(_)));
-        let mut b = brain_with(s.clone(), market);
-        assert!(matches!(b.decide(&shop(None), t0), Action::Wait(_)));
+        assert_eq!(clicked(b.decide(&city(Some(30)), t0)).0, (141, 507));
+        for level in [Some(9), None] {
+            let mut b = brain_with(s.clone(), market);
+            assert_eq!(
+                clicked(b.decide(&city(level), t0)).0,
+                (29, 507),
+                "{level:?}"
+            );
+        }
         let off = Settings {
             use_market: false,
             ..s
         };
         let mut b = brain_with(off, market);
-        assert!(matches!(b.decide(&shop(Some(30)), t0), Action::Wait(_)));
+        assert_eq!(clicked(b.decide(&city(Some(30)), t0)).0, (29, 507));
     }
 
     #[test]
@@ -1278,7 +1357,11 @@ mod bot {
             intent(b.decide(&read("shop_958x1000.png"), t0)),
             Intent::Customer
         );
-        let mut b = real_brain(Settings::default());
+        // The market with nothing to collect and offers off (the market setting): closed.
+        let mut b = real_brain(Settings {
+            use_market: false,
+            ..Settings::default()
+        });
         assert_eq!(
             intent(b.decide(&read("market_1280x673.png"), t0)),
             Intent::Close
@@ -1437,7 +1520,12 @@ mod bot {
             use_market: false,
             ..Settings::default()
         });
-        assert!(matches!(b.decide(&shop(false), t0), Action::Wait(_)));
+        // No free slot: the crafting menu stays shut (the bot may go about other errands).
+        let a = b.decide(&shop(false), t0);
+        assert!(
+            !matches!(&a, Action::Click { at, .. } if *at == (902, 508)),
+            "{a:?}"
+        );
         let (at, why) = clicked(b.decide(&shop(true), t0));
         assert_eq!(at, (902, 508), "{why}");
         // The real menu: the first card that can be made, then the menu is closed.
@@ -1495,6 +1583,336 @@ mod bot {
             !matches!(&a, Action::Click { at, .. } if *at == (902, 508)),
             "{a:?}"
         );
+    }
+
+    // ---- rewards, buildings, quests, market offers -----------------------------------------
+
+    fn click_of(a: Action) -> ((u32, u32), Intent) {
+        match a {
+            Action::Click { at, intent, .. } => (at, intent),
+            other => panic!("expected a click, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn claims_free_rewards() {
+        let t0 = Instant::now();
+        for (name, at) in [
+            ("goals_claim_960x540.png", (384, 238)),
+            ("achievements_960x540.png", (379, 255)),
+        ] {
+            let r = read(name);
+            let (got, intent) = click_of(real_brain(Settings::default()).decide(&r, t0));
+            assert!(near(got, at, 6), "{name}: {got:?}");
+            assert_eq!(intent, Intent::Claim, "{name}");
+        }
+        // "TITLE ACQUIRED!" after claiming a title: Continue (never Equip beside it).
+        let r = read("title_acquired_960x540.png");
+        let (got, _) = click_of(real_brain(Settings::default()).decide(&r, t0));
+        assert!(near(got, (550, 403), 6), "{got:?}");
+        // A worker's "LEVEL UP!" (its Continue has smaller text): Continue.
+        let r = read("worker_levelup_960x540.png");
+        let (got, _) = click_of(real_brain(Settings::default()).decide(&r, t0));
+        assert!(near(got, (595, 397), 6), "{got:?}");
+        // Goals with nothing finished: no claim.
+        assert_eq!(
+            read("quest_team_960x540.png").button(Button::ClaimReward),
+            None
+        );
+    }
+
+    #[test]
+    fn checks_goals_from_the_shop() {
+        let r = read("crafts_ready_960x540.png");
+        let goals = r
+            .button(Button::Goals)
+            .expect("Goals in the shop's bottom bar");
+        let mut shop = r.clone();
+        shop.buttons.retain(|(b, _)| *b != Button::CollectCraft);
+        shop.bubbles.clear();
+        shop.craft_slot_free = false;
+        let (at, _) = click_of(real_brain(Settings::default()).decide(&shop, Instant::now()));
+        assert_eq!(at, goals);
+    }
+
+    #[test]
+    fn collects_finished_buildings() {
+        let t0 = Instant::now();
+        // The city's COMPLETE bars, every one of the 8 found.
+        let c = Canvas::new(fixture("city_958x1000.png"));
+        assert_eq!(vision::complete_bars(c.image()).len(), 8);
+        let r = read("city_958x1000.png");
+        let (at, intent) = click_of(real_brain(Settings::default()).decide(&r, t0));
+        assert_eq!(at, r.button(Button::Complete).unwrap());
+        assert_eq!(intent, Intent::Building);
+        // Nothing like them behind a dialog or in the shop.
+        for name in [
+            "market_1280x673.png",
+            "shop_958x1000.png",
+            "quest_team_960x540.png",
+        ] {
+            assert_eq!(read(name).button(Button::Complete), None, "{name}");
+        }
+        // "LEVEL UP!", then the building's own dialog, which offers to invest gold or gems:
+        // closed.
+        let (at, _) = click_of(
+            real_brain(Settings::default()).decide(&read("building_levelup_960x540.png"), t0),
+        );
+        assert!(near(at, (594, 396), 6), "{at:?}");
+        let invest = read("building_invest_960x540.png");
+        let (at, intent) = click_of(real_brain(Settings::default()).decide(&invest, t0));
+        assert!(near(at, (751, 163), 6), "{at:?}");
+        assert_eq!(intent, Intent::Close);
+    }
+
+    #[test]
+    fn sends_heroes_on_quests() {
+        let t0 = Instant::now();
+        let mut b = real_brain(Settings {
+            use_market: false,
+            ..Settings::default()
+        });
+        // The city (from city_958x1000, upgrades already collected): Quest counts free parties.
+        let mut city = read("city_958x1000.png");
+        city.buttons.retain(|(k, _)| *k != Button::Complete);
+        let (at, why) = clicked(b.decide(&city, t0));
+        assert_eq!(at, city.button(Button::Quest).unwrap(), "{why}");
+        // An ordinary area ("Explore Area"; not the boss, the event tower or a locked area)...
+        let areas = read("quest_areas_960x540.png");
+        let (at, _) = clicked(b.decide(&areas, t0 + Duration::from_secs(2)));
+        assert!(near(at, (262, 433), 6), "{at:?}");
+        // ...with the party the game picked.
+        let team = read("quest_team_960x540.png");
+        let (at, intent) = click_of(b.decide(&team, t0 + Duration::from_secs(4)));
+        assert!(near(at, (649, 398), 6), "{at:?}");
+        assert_eq!(intent, Intent::QuestStart);
+        // A green "+" instead of a count on Quest buys a party with gems: not a free party.
+        let r = read("city_quest_ready_960x540.png");
+        assert_eq!(r.button(Button::Quest), None, "{:?}", r.buttons);
+    }
+
+    #[test]
+    fn collects_finished_quests() {
+        let t0 = Instant::now();
+        // A party is back ("Ready" by Quest, in the city).
+        let r = read("city_quest_ready_960x540.png");
+        assert_eq!(r.button(Button::CollectCraft), None);
+        let (at, _) = click_of(real_brain(Settings::default()).decide(&r, t0));
+        assert!(near(at, (840, 511), 6), "{at:?}");
+        // Its battle replay is skipped...
+        let (at, _) =
+            click_of(real_brain(Settings::default()).decide(&read("quest_battle_960x540.png"), t0));
+        assert!(near(at, (907, 519), 6), "{at:?}");
+        // ...and the loot taken with the free Collect, never the paid gold "Collect All".
+        let loot = read("quest_loot_960x540.png");
+        let (at, intent) = click_of(real_brain(Settings::default()).decide(&loot, t0));
+        assert!(near(at, (407, 404), 6), "{at:?}");
+        assert_eq!(intent, Intent::QuestCollect);
+    }
+
+    #[test]
+    fn puts_an_offer_on_the_market() {
+        let t0 = Instant::now();
+        let mut b = real_brain(Settings::default());
+        let step = |b: &mut Brain, name: &str, s: u64| {
+            click_of(b.decide(&read(name), t0 + Duration::from_secs(s)))
+        };
+        // A free trade slot ("Ready"; never the "+" that buys one)...
+        let (at, _) = step(&mut b, "market_1280x673.png", 0);
+        assert!(near(at, (383, 329), 6), "{at:?}");
+        // ...an offer (not a request)...
+        let (at, _) = step(&mut b, "market_create_960x540.png", 2);
+        assert!(near(at, (415, 227), 6), "{at:?}");
+        // ...of the equipment the shop has most of...
+        let (at, _) = step(&mut b, "offer_items_960x540.png", 4);
+        assert!(near(at, (52, 431), 6), "{at:?}");
+        // ...past quantity, price (the game's suggestion, in gold) and duration...
+        let (at, _) = step(&mut b, "offer_quantity_960x540.png", 6);
+        assert!(near(at, (543, 378), 6), "{at:?}");
+        let (at, _) = step(&mut b, "offer_quantity_960x540.png", 8);
+        assert!(near(at, (543, 378), 6), "{at:?}");
+        // ...confirmed.
+        let (at, intent) = step(&mut b, "offer_confirm_960x540.png", 10);
+        assert!(near(at, (543, 378), 6), "{at:?}");
+        assert_eq!(intent, Intent::ListOffer);
+        // Only one per visit, and none with the market off.
+        let a = b.decide(&read("market_1280x673.png"), t0 + Duration::from_secs(12));
+        assert!(
+            matches!(
+                a,
+                Action::Click {
+                    intent: Intent::Close,
+                    ..
+                }
+            ),
+            "{a:?}"
+        );
+        let mut off = real_brain(Settings {
+            use_market: false,
+            ..Settings::default()
+        });
+        let (_, intent) = click_of(off.decide(&read("market_1280x673.png"), t0));
+        assert_eq!(intent, Intent::Close);
+    }
+
+    #[test]
+    fn collects_finished_market_trades() {
+        let t0 = Instant::now();
+        // A filled request's card, green with "COLLECT!" (not the "+" that buys a slot, nor
+        // the listing still running).
+        let r = read("market_trade_done_960x540.png");
+        let (at, intent) = click_of(real_brain(Settings::default()).decide(&r, t0));
+        assert!(near(at, (455, 289), 8), "{at:?}");
+        assert_eq!(intent, Intent::Collect);
+        // Also with the market setting off: it's the shop's own trade.
+        let mut off = real_brain(Settings {
+            use_market: false,
+            ..Settings::default()
+        });
+        let (_, intent) = click_of(off.decide(&r, t0));
+        assert_eq!(intent, Intent::Collect);
+        // Nothing else reads as one.
+        let names = SCREENS
+            .iter()
+            .map(|s| s.0)
+            .chain(PIECES.iter().map(|p| p.0));
+        for name in names.filter(|n| *n != "market_trade_done_960x540") {
+            assert_eq!(read(name).button(Button::CollectMarket), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn never_taps_what_costs_gems() {
+        // Buying a trade slot (gold or gems): closed.
+        let r = read("trade_slot_purchase_960x540.png");
+        let (at, intent) = click_of(real_brain(Settings::default()).decide(&r, Instant::now()));
+        assert!(near(at, (609, 209), 6), "{at:?}");
+        assert_eq!(intent, Intent::Close);
+        // Gem buttons and gem icons are recognized as costly...
+        let img = fixture("trade_slot_purchase_960x540.png");
+        assert!(vision::costly_at(&img, (543, 343)), "Buy With Gems");
+        let invest = fixture("building_invest_960x540.png");
+        assert!(vision::costly_at(&invest, (678, 391)), "Invest 40 gems");
+        let shop = Canvas::new(fixture("shop_958x1000.png"));
+        let gem = shop.image().w - 75;
+        assert!(
+            vision::costly_at(shop.image(), (gem, 17)),
+            "the HUD's gem icon"
+        );
+        // ...and nothing the bot clicks on any screenshot is.
+        let names = SCREENS
+            .iter()
+            .map(|s| s.0)
+            .chain(PIECES.iter().map(|p| p.0));
+        for name in names {
+            let c = Canvas::new(fixture(name));
+            let r = Library::get().read(&c);
+            for (b, at) in &r.buttons {
+                assert!(
+                    !vision::costly_at(c.image(), *at),
+                    "{name}: {b:?} at {at:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rechecks_the_target_right_before_clicking() {
+        use coinkeeper::bot::Recheck;
+        let img = fixture("goals_claim_960x540.png");
+        let frame = |img: &Image| Frame {
+            width: img.w,
+            height: img.h,
+            rgba: img
+                .px
+                .iter()
+                .flat_map(|p| [p[0], p[1], p[2], 255])
+                .collect(),
+        };
+        let at = (384, 238);
+        let check = Recheck::new(&frame(&img), (960, 540), at);
+        assert_eq!(check.check(&frame(&img)), Ok(()));
+        // A popup slid over the spot.
+        let mut covered = img.clone();
+        for y in 200..280 {
+            for x in 330..460 {
+                covered.px[y * 960 + x] = [90, 40, 70];
+            }
+        }
+        assert!(check.check(&frame(&covered)).is_err());
+        // A gem button slid in there.
+        let mut gems = img.clone();
+        for y in 220..256 {
+            for x in 330..445 {
+                gems.px[y * 960 + x] = [80, 215, 235];
+            }
+        }
+        assert!(check.check(&frame(&gems)).is_err());
+    }
+
+    #[test]
+    fn a_bigger_hud_is_reported_not_restarted() {
+        let t0 = Instant::now();
+        // The shop with the game's HUD size turned up: nothing of ours matches...
+        let r = read("big_hud_960x540.png");
+        assert!(r.hud_too_big, "{:?}", r.buttons);
+        assert!(!r.shop);
+        // ...so say what to change, and never restart the game over it.
+        let mut b = real_brain(Settings::default());
+        for s in [0, 300, 900] {
+            match b.decide(&r, t0 + Duration::from_secs(s)) {
+                Action::Wait(why) => assert!(why.contains("HUD Size"), "{why}"),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(!b.wants_restart(t0 + Duration::from_secs(901)));
+        // The usual HUD is never taken for it.
+        let names = SCREENS
+            .iter()
+            .map(|s| s.0)
+            .chain(PIECES.iter().map(|p| p.0));
+        for name in names.filter(|n| *n != "big_hud_960x540") {
+            assert!(!read(name).hud_too_big, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_held_back_trip_is_tried_again_soon() {
+        let t0 = Instant::now();
+        let mut b = real_brain(Settings::default());
+        let shop = Reading {
+            size: (967, 508),
+            shop: true,
+            shop_level: Some(30),
+            buttons: vec![(Button::City, (29, 475))],
+            ..Reading::default()
+        };
+        let (at, _) = clicked(b.decide(&shop, t0));
+        assert_eq!(at, (29, 475));
+        // The spot changed before the press: not a trip made, so not 5 minutes off...
+        b.held(at, t0);
+        let a = b.decide(&shop, t0 + Duration::from_secs(1));
+        assert!(!matches!(a, Action::Click { at: (29, 475), .. }), "{a:?}");
+        // ...just until the spot has cooled.
+        let (at, why) = clicked(b.decide(&shop, t0 + Duration::from_secs(7)));
+        assert_eq!(at, (29, 475), "{why}");
+        assert!(why.contains("market"), "{why}");
+    }
+
+    #[test]
+    fn a_pause_is_not_a_stuck_game() {
+        let t0 = Instant::now();
+        let mut b = real_brain(Settings::default());
+        let unknown = Reading {
+            size: (960, 540),
+            ..Reading::default()
+        };
+        b.decide(&unknown, t0);
+        assert!(b.wants_restart(t0 + Duration::from_secs(600)));
+        // The user took over in Idle mode meanwhile: once back, the clock starts again.
+        b.paused();
+        b.decide(&unknown, t0 + Duration::from_secs(600));
+        assert!(!b.wants_restart(t0 + Duration::from_secs(601)));
     }
 
     /// Reads the running game (never clicks) and checks capture -> decision stays fast:
@@ -2079,5 +2497,539 @@ mod screen {
                 }
             );
         }
+    }
+
+    /// `Screen::click_checked` gives up without pressing anything: at once once its stop flag
+    /// is set, and with `CLICK_STALE_ERR` when its check rejects the fresh frame it is shown
+    /// right before the press. Nothing is clicked; leave the mouse alone for a moment.
+    #[test]
+    #[ignore = "needs Shop Titans running; waits for a pause in your mouse use, presses nothing"]
+    fn click_checked_cancels_and_rechecks() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mut s = attach(PlayMode::Background);
+        let (w, h) = s.client_size().unwrap();
+        let state = desktop::state();
+        let stop = AtomicBool::new(true);
+        let mut calls = 0;
+        let cancelled = s.click_checked(w / 2, h / 2, &stop, |_| {
+            calls += 1;
+            true
+        });
+        assert_eq!(cancelled, Err(screen::CLICK_CANCELLED_ERR.to_string()));
+        assert_eq!(calls, 0, "a cancelled click must not even look");
+        stop.store(false, Ordering::Relaxed);
+        let deadline = Instant::now() + Duration::from_secs(600);
+        let (stale, seen) = loop {
+            let mut seen = None;
+            let r = s.click_checked(w / 2, h / 2, &stop, |f| {
+                seen = Some((f.width, f.height));
+                false
+            });
+            if r.as_ref().err().map(String::as_str) != Some(screen::USER_BUSY_ERR) {
+                break (r, seen);
+            }
+            assert!(Instant::now() < deadline, "you never paused the mouse");
+            std::thread::sleep(Duration::from_secs(1));
+        };
+        println!("rejected check: {stale:?}, frame {seen:?}");
+        assert_eq!(stale, Err(screen::CLICK_STALE_ERR.to_string()));
+        assert_eq!(seen, Some((w, h)), "the check gets a whole fresh frame");
+        desktop::assert_untouched(state, desktop::state());
+        desktop::assert_pointer_home(state);
+    }
+
+    /// Windows: everything the user does while a Background click borrows the cursor is held
+    /// back and replayed afterwards, in order, each mouse event where their pointer was at the
+    /// time, keys included, and nothing of it reaches the game. Mid-click this injects, like a
+    /// user would do: an absolute move (as remote desktop, tablets, VMs and Deskflow report),
+    /// a click, a relative move, a second click, then F24 down and up. The clicks land on a
+    /// small window of the test's own, away from the game; F24 does nothing anywhere.
+    ///
+    /// Set `COINKEEPER_TEST_CLICK` (and `COINKEEPER_TEST_REGION`) to a harmless game button that
+    /// visibly reacts, keep the game unfocused, and leave the mouse alone: the test waits until
+    /// you've been idle 30 s, then moves your cursor onto its window and back at the end.
+    ///
+    /// Result on Windows 11 / Shop Titans (Steam, December 2026), game unfocused on another
+    /// monitor, target the shop's Inventory button (`325,840`, region the whole window):
+    /// PASSES. Click took 87 ms and the game reacted (86.5% changed, control 0.6%); the first
+    /// click reached our window at its absolute position, the second 86 px to the right after
+    /// the relative move; F24 was held and replayed (marked); the cursor ended where the
+    /// user's pointer was. (The injected absolute move came in at (120, 114) while the cursor
+    /// was lent at (2246, 871): read as relative, the old code added that 2100 px gap.) Sent
+    /// as one `SendInput` batch, Windows handled the batch's moves before its buttons, so the
+    /// test sends each event on its own, a couple of ms apart.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs Shop Titans running and a harmless target; clicks in the game and moves your cursor once you've been idle 30 s"]
+    fn background_click_holds_and_replays_input() {
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicBool;
+        use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+        use windows::Win32::Graphics::Gdi::{
+            ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+            MONITORINFO, MonitorFromPoint, MonitorFromWindow,
+        };
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::System::SystemInformation::GetTickCount;
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        use windows::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+        };
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS,
+            KEYBDINPUT, KEYEVENTF_KEYUP, LASTINPUTINFO, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE,
+            MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK,
+            MOUSEINPUT, SendInput, VK_F24,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+            FindWindowW, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
+            GetWindowRect, HC_ACTION, KBDLLHOOKSTRUCT, MA_NOACTIVATE, MSG, PostThreadMessageW,
+            RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+            SM_YVIRTUALSCREEN, SetCursorPos, SetWindowsHookExW, TranslateMessage,
+            UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+            WM_QUIT, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+            WS_VISIBLE,
+        };
+        use windows::core::w;
+
+        /// `dwExtraInfo` the click's own hooks mark replayed input with (game.rs `OURS`).
+        const REPLAYED: usize = 0x636b_6870;
+        const SIZE: i32 = 240;
+        /// Button messages our window got: (message, client x, client y).
+        static CLICKS: Mutex<Vec<(u32, i32, i32)>> = Mutex::new(Vec::new());
+        /// F24 as a low-level keyboard hook installed before the click saw it: (flags,
+        /// dwExtraInfo, cursor at the time).
+        static KEYS: Mutex<Vec<(u32, usize, POINT)>> = Mutex::new(Vec::new());
+
+        unsafe extern "system" fn window(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            match msg {
+                WM_LBUTTONDOWN | WM_LBUTTONUP => {
+                    let (x, y) = (lp.0 as i16 as i32, (lp.0 >> 16) as i16 as i32);
+                    CLICKS.lock().unwrap().push((msg, x, y));
+                    LRESULT(0)
+                }
+                WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+                // SAFETY: default handling of our own window's message.
+                _ => unsafe { DefWindowProcW(h, msg, wp, lp) },
+            }
+        }
+        unsafe extern "system" fn keys(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            if code == HC_ACTION as i32 {
+                // SAFETY: a WH_KEYBOARD_LL hook's lParam is a KBDLLHOOKSTRUCT.
+                let k = unsafe { &*(lp.0 as *const KBDLLHOOKSTRUCT) };
+                if k.vkCode == u32::from(VK_F24.0) {
+                    let mut p = POINT::default();
+                    // SAFETY: valid out-pointer.
+                    let _ = unsafe { GetCursorPos(&mut p) };
+                    KEYS.lock().unwrap().push((k.flags.0, k.dwExtraInfo, p));
+                }
+            }
+            // SAFETY: passes the event on.
+            unsafe { CallNextHookEx(None, code, wp, lp) }
+        }
+        let pmv2 = || {
+            // SAFETY: changes only this thread's DPI context.
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        };
+        let cursor = || {
+            let mut p = POINT::default();
+            // SAFETY: valid out-pointer.
+            unsafe { GetCursorPos(&mut p) }.unwrap();
+            p
+        };
+        pmv2();
+        // SAFETY: plain window lookup.
+        let game = unsafe { FindWindowW(w!("UnityWndClass"), w!("Shop Titans")) }.unwrap();
+        let mut s = attach(PlayMode::Background);
+        let (w, h) = s.client_size().unwrap();
+        let ((x, y), region) = click_target(w, h);
+        let mut target = POINT {
+            x: x as i32,
+            y: y as i32,
+        };
+        let mut game_rect = RECT::default();
+        // SAFETY: valid window and out-pointers.
+        unsafe {
+            ClientToScreen(game, &mut target).unwrap();
+            GetWindowRect(game, &mut game_rect).unwrap();
+        }
+        // Our window: a monitor corner well clear of the game.
+        let spot = [
+            // SAFETY: plain monitor lookups.
+            unsafe { MonitorFromWindow(game, MONITOR_DEFAULTTONEAREST) },
+            unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) },
+        ]
+        .into_iter()
+        .flat_map(|m| {
+            let mut mi = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: valid monitor and correctly sized out-struct.
+            let _ = unsafe { GetMonitorInfoW(m, &mut mi) };
+            let r = mi.rcWork;
+            [
+                (r.left + 40, r.top + 40),
+                (r.right - 40 - SIZE, r.top + 40),
+                (r.left + 40, r.bottom - 40 - SIZE),
+                (r.right - 40 - SIZE, r.bottom - 40 - SIZE),
+            ]
+        })
+        .map(|(l, t)| RECT {
+            left: l,
+            top: t,
+            right: l + SIZE,
+            bottom: t + SIZE,
+        })
+        .find(|r| {
+            let g = game_rect;
+            r.right < g.left - 50
+                || r.left > g.right + 50
+                || r.bottom < g.top - 50
+                || r.top > g.bottom + 50
+        })
+        .expect("no room for the test window away from the game");
+        // Only while you're away, with the game in the background.
+        let idle_ms = || {
+            let mut info = LASTINPUTINFO {
+                cbSize: size_of::<LASTINPUTINFO>() as u32,
+                dwTime: 0,
+            };
+            // SAFETY: correctly sized out-struct.
+            unsafe {
+                let _ = GetLastInputInfo(&mut info);
+                GetTickCount().wrapping_sub(info.dwTime)
+            }
+        };
+        let deadline = Instant::now() + Duration::from_secs(1800);
+        // SAFETY: trivial call.
+        while idle_ms() < 30_000 || unsafe { GetForegroundWindow() } == game {
+            assert!(
+                Instant::now() < deadline,
+                "never idle with the game unfocused"
+            );
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let (control, _, _) = change_over(&mut s, region, Duration::from_millis(1500), |_| {});
+
+        // The test window, and a keyboard hook installed before the click's own.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ui = std::thread::spawn(move || {
+            pmv2();
+            // SAFETY: our own window class, window and hook, all removed before the thread
+            // ends; the loop services them.
+            unsafe {
+                let inst = GetModuleHandleW(None).unwrap().into();
+                let class = w!("coinKeeperTestTarget");
+                RegisterClassW(&WNDCLASSW {
+                    lpfnWndProc: Some(window),
+                    hInstance: inst,
+                    lpszClassName: class,
+                    ..Default::default()
+                });
+                let hwnd = CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    class,
+                    w!("coinKeeper test"),
+                    WS_POPUP | WS_VISIBLE,
+                    spot.left,
+                    spot.top,
+                    SIZE,
+                    SIZE,
+                    None,
+                    None,
+                    Some(inst),
+                    None,
+                )
+                .unwrap();
+                let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keys), Some(inst), 0).unwrap();
+                tx.send(GetCurrentThreadId()).unwrap();
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                let _ = UnhookWindowsHookEx(hook);
+                let _ = DestroyWindow(hwnd);
+            }
+        });
+        let ui_thread = rx.recv().unwrap();
+
+        let user = cursor();
+        struct PutBack(POINT);
+        impl Drop for PutBack {
+            fn drop(&mut self) {
+                // SAFETY: plain call.
+                let _ = unsafe { SetCursorPos(self.0.x, self.0.y) };
+            }
+        }
+        let _put_back = PutBack(user);
+        let home = POINT {
+            x: spot.left + 60,
+            y: spot.top + 60,
+        };
+        let a = POINT {
+            x: home.x + 20,
+            y: home.y + 15,
+        };
+        // SAFETY: plain call.
+        unsafe { SetCursorPos(home.x, home.y) }.unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+
+        // Mid-click, as soon as the cursor is on loan: the user's input.
+        let injector = std::thread::spawn(move || {
+            pmv2();
+            let until = Instant::now() + Duration::from_secs(10);
+            while cursor() != target {
+                if Instant::now() > until {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_micros(300));
+            }
+            std::thread::sleep(Duration::from_millis(8));
+            // SAFETY: plain metric queries.
+            let (vx, vy, vw, vh) = unsafe {
+                (
+                    GetSystemMetrics(SM_XVIRTUALSCREEN),
+                    GetSystemMetrics(SM_YVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                )
+            };
+            let norm = |v: i32, o: i32, n: i32| {
+                ((i64::from(v - o) * 65536 + i64::from(n) / 2) / i64::from(n)) as i32
+            };
+            let mouse = |flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32| INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx,
+                        dy,
+                        dwFlags: flags,
+                        ..Default::default()
+                    },
+                },
+            };
+            let key = |flags: KEYBD_EVENT_FLAGS| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_F24,
+                        dwFlags: flags,
+                        ..Default::default()
+                    },
+                },
+            };
+            let abs = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+            let inputs = [
+                mouse(abs, norm(a.x, vx, vw), norm(a.y, vy, vh)),
+                mouse(MOUSEEVENTF_LEFTDOWN, 0, 0),
+                mouse(MOUSEEVENTF_LEFTUP, 0, 0),
+                mouse(MOUSEEVENTF_MOVE, 40, 0),
+                mouse(MOUSEEVENTF_LEFTDOWN, 0, 0),
+                mouse(MOUSEEVENTF_LEFTUP, 0, 0),
+                key(KEYBD_EVENT_FLAGS(0)),
+                key(KEYEVENTF_KEYUP),
+            ];
+            // One at a time, a couple of ms apart like a person's input (in one batch Windows
+            // handles all its moves before its buttons).
+            inputs.iter().all(|input| {
+                // SAFETY: a fully initialised INPUT with its correct size.
+                let sent = unsafe { SendInput(&[*input], size_of::<INPUT>() as i32) };
+                std::thread::sleep(Duration::from_millis(2));
+                sent == 1
+            })
+        });
+
+        let before = s.capture().unwrap();
+        let stop = AtomicBool::new(false);
+        let mut checked = None;
+        let t = Instant::now();
+        let clicked = s.click_checked(x, y, &stop, |f| {
+            checked = Some((f.width, f.height));
+            true
+        });
+        let took = t.elapsed();
+        let injected = injector.join().unwrap();
+        let end = cursor();
+        std::thread::sleep(Duration::from_millis(1500));
+        let after = s.capture().unwrap();
+        let reacted = changed_fraction(&before, &after, region);
+        // SAFETY: posting WM_QUIT to the test's own UI thread.
+        unsafe { PostThreadMessageW(ui_thread, WM_QUIT, WPARAM(0), LPARAM(0)) }.unwrap();
+        ui.join().unwrap();
+        save_png(&after, "holds_and_replays_after.png");
+
+        let clicks = CLICKS.lock().unwrap().clone();
+        let keys = KEYS.lock().unwrap().clone();
+        let (ax, ay) = (a.x - spot.left, a.y - spot.top);
+        println!(
+            "click {clicked:?} in {took:?} (check saw {checked:?}); injected mid-click: \
+             {injected}; game region changed {:.1}% (control {:.1}%)",
+            reacted * 100.0,
+            control * 100.0
+        );
+        println!("our window got {clicks:?} (expected two clicks, the first near ({ax}, {ay}))");
+        println!("F24 seen by an earlier hook: {keys:?}; cursor ended at {end:?}");
+        assert_eq!(clicked, Ok(()));
+        assert_eq!(checked, Some((w, h)), "the check saw a fresh frame");
+        assert!(injected, "the cursor was never lent, or injecting failed");
+        assert!(
+            reacted > control + 0.03,
+            "the game didn't react to the click"
+        );
+        // Both clicks, in order, each where the pointer was when it was made.
+        let [(d1, x1, y1), (u1, x2, y2), (d2, x3, y3), (u2, x4, y4)] = clicks[..] else {
+            panic!("expected exactly two clicks on our window, got {clicks:?}");
+        };
+        assert_eq!(
+            (d1, u1, d2, u2),
+            (WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDOWN, WM_LBUTTONUP)
+        );
+        assert!(
+            (x1 - ax).abs() <= 2 && (y1 - ay).abs() <= 2 && (x1, y1) == (x2, y2),
+            "first click at its absolute position"
+        );
+        assert!(
+            x3 > x1 + 10 && (y3 - y1).abs() <= 2 && (x3, y3) == (x4, y4),
+            "second click after the relative move"
+        );
+        assert_eq!(
+            (end.x, end.y),
+            (spot.left + x3, spot.top + y3),
+            "the cursor ends where the user's pointer is"
+        );
+        // F24 was held by the click's hook and replayed (marked), never passed on raw.
+        assert_eq!(keys.len(), 2, "F24 down and up");
+        assert!(
+            keys.iter()
+                .all(|&(_, extra, at)| extra == REPLAYED && at != target),
+            "keys were held during the click and replayed after it"
+        );
+    }
+
+    /// Windows: if the game stalls mid-click, the cursor stays on the target until the game has
+    /// handled the release (within a short grace), so a late release is never read where the
+    /// user's pointer is. The stall is made by suspending the game's window thread for 250 ms
+    /// the moment the cursor is lent (nothing else in the game is touched). Same setup as
+    /// `background_click_holds_and_replays_input`.
+    ///
+    /// Result on Windows 11 / Shop Titans (December 2026), Inventory button: PASSES, the click
+    /// reports it was skipped and the cursor went back 12-14 ms after the game resumed. With the
+    /// v0.2.0 code it FAILS: the cursor went back at 164 ms, the game resumed at 291 ms.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs Shop Titans running and a harmless target; pauses the game for 250 ms, clicks it and moves your cursor once you've been idle 30 s"]
+    fn background_click_waits_out_a_stall() {
+        use windows::Win32::Foundation::{CloseHandle, POINT};
+        use windows::Win32::Graphics::Gdi::ClientToScreen;
+        use windows::Win32::System::SystemInformation::GetTickCount;
+        use windows::Win32::System::Threading::{
+            OpenThread, ResumeThread, SuspendThread, THREAD_SUSPEND_RESUME,
+        };
+        use windows::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+        };
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            FindWindowW, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId,
+        };
+        use windows::core::w;
+
+        const STALL: Duration = Duration::from_millis(250);
+        let pmv2 = || {
+            // SAFETY: changes only this thread's DPI context.
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        };
+        let cursor = || {
+            let mut p = POINT::default();
+            // SAFETY: valid out-pointer.
+            unsafe { GetCursorPos(&mut p) }.unwrap();
+            p
+        };
+        pmv2();
+        // SAFETY: plain window lookup.
+        let game = unsafe { FindWindowW(w!("UnityWndClass"), w!("Shop Titans")) }.unwrap();
+        // SAFETY: valid window.
+        let game_thread = unsafe { GetWindowThreadProcessId(game, None) };
+        let mut s = attach(PlayMode::Background);
+        let (w, h) = s.client_size().unwrap();
+        let ((x, y), _) = click_target(w, h);
+        let mut target = POINT {
+            x: x as i32,
+            y: y as i32,
+        };
+        // SAFETY: valid window and point.
+        unsafe { ClientToScreen(game, &mut target) }.unwrap();
+        let idle_ms = || {
+            let mut info = LASTINPUTINFO {
+                cbSize: size_of::<LASTINPUTINFO>() as u32,
+                dwTime: 0,
+            };
+            // SAFETY: correctly sized out-struct.
+            unsafe {
+                let _ = GetLastInputInfo(&mut info);
+                GetTickCount().wrapping_sub(info.dwTime)
+            }
+        };
+        let deadline = Instant::now() + Duration::from_secs(1800);
+        // SAFETY: trivial call.
+        while idle_ms() < 30_000 || unsafe { GetForegroundWindow() } == game {
+            assert!(
+                Instant::now() < deadline,
+                "never idle with the game unfocused"
+            );
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let state = desktop::state();
+        let t0 = Instant::now();
+        // As soon as the cursor is lent: freeze the game, note when it runs again, and when
+        // the cursor leaves the target.
+        let watcher = std::thread::spawn(move || {
+            pmv2();
+            let until = Instant::now() + Duration::from_secs(10);
+            while cursor() != target {
+                if Instant::now() > until {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            let lent = t0.elapsed();
+            let mut back = None;
+            // Until `done`, or once the cursor is back if `early`.
+            let mut watch = |done: Instant, early: bool| {
+                while Instant::now() < done && !(early && back.is_some()) {
+                    if back.is_none() && cursor() != target {
+                        back = Some(t0.elapsed());
+                    }
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+            };
+            // SAFETY: suspends the game's window thread for STALL, then resumes it.
+            let resumed = unsafe {
+                let thread = OpenThread(THREAD_SUSPEND_RESUME, false, game_thread).ok()?;
+                SuspendThread(thread);
+                watch(Instant::now() + STALL, false);
+                ResumeThread(thread);
+                let _ = CloseHandle(thread);
+                t0.elapsed()
+            };
+            watch(Instant::now() + Duration::from_secs(2), true);
+            Some((lent, resumed, back?))
+        });
+        let clicked = s.click(x, y);
+        let took = t0.elapsed();
+        let (lent, resumed, back) = watcher.join().unwrap().expect("the cursor was never lent");
+        println!(
+            "click {clicked:?} after {took:?}: cursor lent at {lent:?}, game resumed at \
+             {resumed:?}, cursor back at {back:?} ({:?} after the game resumed)",
+            back.saturating_sub(resumed)
+        );
+        desktop::assert_pointer_home(state);
+        assert!(
+            back >= resumed,
+            "the cursor went back to the user while the game was still frozen"
+        );
     }
 }

@@ -258,7 +258,10 @@ impl App {
         if background.is_err() && settings.mode == PlayMode::Background {
             settings.mode = PlayMode::Idle;
         }
-        if !STOP_HOTKEYS.contains(&settings.stop_hotkey.as_str()) {
+        // "" is "Off", a choice of its own; anything else must be a key we offer.
+        if !settings.stop_hotkey.is_empty()
+            && !STOP_HOTKEYS.contains(&settings.stop_hotkey.as_str())
+        {
             settings.stop_hotkey = Settings::default().stop_hotkey;
         }
         let app = Self {
@@ -327,9 +330,16 @@ impl App {
         self.started_with = None;
     }
 
+    /// Stop the session clock (on Stop, or once the bot stopped by itself, e.g. on an error).
+    /// Freezes it at what it showed: the bot's own count if it reported one.
     fn end_session(&mut self) {
+        let bots = self.stats.session_secs;
         if let Some((start, end @ None)) = &mut self.session {
-            *end = Some(start.elapsed());
+            *end = Some(if bots > 0 {
+                Duration::from_secs(bots)
+            } else {
+                start.elapsed()
+            });
         }
     }
 
@@ -375,15 +385,12 @@ impl App {
     }
 
     fn session_secs(&self) -> u64 {
-        let own = match self.session {
+        match self.session {
+            // Ended: frozen. (A bot that stopped on an error still reports a growing count.)
             Some((_, Some(d))) => d.as_secs(),
+            Some(_) if self.stats.session_secs > 0 => self.stats.session_secs,
             Some((start, None)) => start.elapsed().as_secs(),
             None => 0,
-        };
-        if self.stats.session_secs > 0 {
-            self.stats.session_secs
-        } else {
-            own
         }
     }
 
@@ -823,6 +830,13 @@ impl App {
                 ("Discounted", compact(s.discounted.into())),
                 ("Turned away", compact(s.refused.into())),
                 ("Crafts collected", compact(s.crafts_collected.into())),
+                ("Crafts started", compact(s.crafts_started.into())),
+                ("Trades collected", compact(s.trades_collected.into())),
+                ("Offers listed", compact(s.offers_listed.into())),
+                ("Buildings done", compact(s.buildings_completed.into())),
+                ("Quests started", compact(s.quests_started.into())),
+                ("Quests collected", compact(s.quests_collected.into())),
+                ("Rewards claimed", compact(s.rewards_claimed.into())),
                 ("Market trips", compact(s.market_trips.into())),
             ];
             tile_grid(ui, &tiles);
