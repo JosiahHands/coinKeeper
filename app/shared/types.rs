@@ -13,6 +13,16 @@ pub enum PlayMode {
     Idle,
 }
 
+impl PlayMode {
+    /// "Background" or "Idle", as the GUI names the mode.
+    pub fn name(self) -> &'static str {
+        match self {
+            PlayMode::Background => "Background",
+            PlayMode::Idle => "Idle",
+        }
+    }
+}
+
 /// Everything the user can change in the GUI. Saved as TOML in the OS config dir.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

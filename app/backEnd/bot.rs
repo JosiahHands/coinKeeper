@@ -6,7 +6,7 @@
 //!   It is pure (no I/O), so it is unit-tested without the game.
 //! - **act**: the click is scaled back to window pixels and sent with
 //!   [`Screen::click_checked`], which re-checks the target on a fresh frame and gives up on
-//!   Stop right until the press.
+//!   Stop (or a play-mode switch) right until the press.
 //!
 //! The loop never sleeps a fixed time after acting: once it clicks, it keeps capturing until
 //! the game visibly reacts (the area around the click or the whole picture changes), then
@@ -15,12 +15,17 @@
 //!
 //! The thread checks the stop flag between every step and sleeps in short slices, so
 //! [`Bot::stop`] returns within about one frame.
+//!
+//! Settings are live: [`Bot::update_settings`] hands the thread new ones at any time, and it
+//! plays by them from its next step on (thresholds, market, timings, idle wait, frozen-screen
+//! check, game path for the next launch). A new play mode re-attaches to the game window
+//! without restarting anything; a click still waiting for its press is called off first.
 
 use crate::game;
 use crate::game::screen::{self, Frame, Screen};
 use crate::types::{BotStats, BotStatus, PlayMode, Preview, Settings};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -33,13 +38,20 @@ pub struct Bot {
     thread: Option<JoinHandle<()>>,
 }
 
-/// What the bot thread reports to the GUI.
+/// What the bot thread reports to the GUI, and the settings the GUI gives it.
 #[derive(Default)]
 struct Shared {
     status: Mutex<BotStatus>,
     stats: Mutex<BotStats>,
     log: Mutex<VecDeque<String>>,
-    preview: Mutex<Option<Preview>>,
+    /// The last picture the bot acted on; shared with the GUI, not copied.
+    preview: Mutex<Option<Arc<Preview>>>,
+    /// Called after each new picture (the GUI asks for a repaint).
+    preview_wake: Mutex<Option<Box<dyn Fn() + Send>>>,
+    /// The settings to play by; [`Bot::update_settings`] replaces them at any time.
+    settings: Mutex<Settings>,
+    /// Bumped (with `settings` locked) on every change, so the thread notices cheaply.
+    settings_rev: AtomicU64,
 }
 
 /// Lock `m` even if a panic on the bot thread poisoned it (the data is plain values, still
@@ -56,8 +68,16 @@ const PREVIEW_W: u32 = 480;
 impl Bot {
     /// Launch the game if needed and start playing with `settings`.
     pub fn start(settings: Settings) -> Self {
+        Self::start_with(settings, ShopTitans)
+    }
+
+    /// [`Bot::start`] on another [`Game`] (tests play a stand-in).
+    pub fn start_with(settings: Settings, game: impl Game) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared {
+            settings: Mutex::new(settings),
+            ..Shared::default()
+        });
         *lock(&shared.status) = BotStatus::LaunchingGame;
         let ctl = Ctl {
             stop: stop.clone(),
@@ -65,7 +85,7 @@ impl Bot {
         };
         let thread = std::thread::Builder::new()
             .name("coinkeeper-bot".into())
-            .spawn(move || run(settings, ctl))
+            .spawn(move || run(game, ctl))
             .ok();
         if thread.is_none() {
             *lock(&shared.status) = BotStatus::Error("couldn't start the bot thread".into());
@@ -75,6 +95,17 @@ impl Bot {
             shared,
             started: Instant::now(),
             thread,
+        }
+    }
+
+    /// Play by `settings` from now on. The running bot picks them up at its next step (within
+    /// about one frame); nothing restarts. Cheap when nothing changed, so the GUI calls it
+    /// every frame. A new play mode also calls off a click still waiting for its press.
+    pub fn update_settings(&self, settings: &Settings) {
+        let mut cur = lock(&self.shared.settings);
+        if *cur != *settings {
+            *cur = settings.clone();
+            self.shared.settings_rev.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -94,9 +125,16 @@ impl Bot {
         lock(&self.shared.log).iter().cloned().collect()
     }
 
-    /// The last frame the bot looked at, downscaled, with what it recognized.
-    pub fn preview(&self) -> Option<Preview> {
+    /// The last frame the bot acted on, downscaled, with what it recognized in that same frame.
+    /// Shared, not copied: cheap to call every repaint (compare `frame_id` to spot a new one).
+    pub fn preview(&self) -> Option<Arc<Preview>> {
         lock(&self.shared.preview).clone()
+    }
+
+    /// Call `wake` (on the bot thread) each time a new picture is ready, e.g. to repaint the GUI.
+    /// Replaces any earlier one.
+    pub fn on_preview(&self, wake: impl Fn() + Send + 'static) {
+        *lock(&self.shared.preview_wake) = Some(Box::new(wake));
     }
 
     pub fn stop(mut self) {
@@ -163,6 +201,42 @@ impl Ctl {
         f(&mut lock(&self.shared.stats));
     }
 
+    /// The settings to play by now, and their revision.
+    fn settings(&self) -> (u64, Settings) {
+        let s = lock(&self.shared.settings);
+        (self.settings_rev(), s.clone())
+    }
+
+    fn settings_rev(&self) -> u64 {
+        self.shared.settings_rev.load(Ordering::Relaxed)
+    }
+
+    /// The user picked a play mode other than `mode` since settings revision `rev`.
+    fn mode_changed(&self, rev: u64, mode: PlayMode) -> bool {
+        self.settings_rev() != rev && lock(&self.shared.settings).mode != mode
+    }
+
+    /// Wait out the click delay since `last_click` plus `jitter` (per mille of the random
+    /// extra wait). Re-reads both settings while waiting, so a new value applies at once.
+    /// Returns false if stopping.
+    fn click_gap(&self, last_click: Option<Instant>, jitter: u64) -> bool {
+        let start = Instant::now();
+        while !self.stopped() {
+            let (delay, extra) = {
+                let s = lock(&self.shared.settings);
+                (s.click_delay_ms, s.click_jitter_ms * jitter / 1000)
+            };
+            let after = last_click.map_or(start, |t| (t + Duration::from_millis(delay)).max(start));
+            let due = after + Duration::from_millis(extra);
+            let now = Instant::now();
+            if now >= due {
+                return true;
+            }
+            std::thread::sleep((due - now).min(Duration::from_millis(20)));
+        }
+        false
+    }
+
     /// Sleep up to `d`, waking early when asked to stop. Returns false if stopping.
     fn sleep(&self, d: Duration) -> bool {
         let end = Instant::now() + d;
@@ -177,10 +251,97 @@ impl Ctl {
     }
 }
 
-fn run(settings: Settings, ctl: Ctl) {
+/// The game as the bot loop uses it: [`ShopTitans`], or a stand-in in tests.
+pub trait Game: Send + 'static {
+    type Window: GameWindow;
+    /// `Ok` if the game is installed (in Steam, or at `settings.game_path`); `Err` tells the
+    /// user what to do.
+    fn find(&mut self, settings: &Settings) -> Result<(), String>;
+    /// Attach to the open game window, to play in `mode`. `Err` if it isn't open.
+    fn attach(&mut self, mode: PlayMode) -> Result<Self::Window, String>;
+    /// Start the game as `settings` say; then [`Game::attach`] until its window shows.
+    fn launch(&mut self, settings: &Settings) -> Result<(), String>;
+    /// Close the game, so it can be started afresh.
+    fn close(&mut self) -> Result<(), String>;
+}
+
+/// An attached game window (see [`Screen`]; coordinates are in its client area).
+pub trait GameWindow {
+    /// The play mode it was attached for.
+    fn mode(&self) -> PlayMode;
+    fn capture(&mut self) -> Result<Frame, String>;
+    fn is_open(&self) -> bool;
+    /// How long since the user last touched mouse or keyboard.
+    fn user_idle_for(&self) -> Duration;
+    /// [`Screen::click_checked`].
+    fn click_checked(
+        &mut self,
+        x: u32,
+        y: u32,
+        cancel: &dyn Fn() -> bool,
+        still_valid: &mut dyn FnMut(&Frame) -> bool,
+    ) -> Result<(), String>;
+}
+
+/// The real game.
+pub struct ShopTitans;
+
+impl Game for ShopTitans {
+    type Window = Screen;
+
+    fn find(&mut self, settings: &Settings) -> Result<(), String> {
+        game::find(settings).map(|_| ())
+    }
+
+    fn attach(&mut self, mode: PlayMode) -> Result<Screen, String> {
+        Screen::attach(mode)
+    }
+
+    fn launch(&mut self, settings: &Settings) -> Result<(), String> {
+        // Don't start a game the bot couldn't play in this mode anyway.
+        if settings.mode == PlayMode::Background {
+            screen::background_supported()?;
+        }
+        game::launch(&game::find(settings)?)
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        game::close()
+    }
+}
+
+impl GameWindow for Screen {
+    fn mode(&self) -> PlayMode {
+        self.mode
+    }
+
+    fn capture(&mut self) -> Result<Frame, String> {
+        Screen::capture(self)
+    }
+
+    fn is_open(&self) -> bool {
+        Screen::is_open(self)
+    }
+
+    fn user_idle_for(&self) -> Duration {
+        Screen::user_idle_for(self)
+    }
+
+    fn click_checked(
+        &mut self,
+        x: u32,
+        y: u32,
+        cancel: &dyn Fn() -> bool,
+        still_valid: &mut dyn FnMut(&Frame) -> bool,
+    ) -> Result<(), String> {
+        Screen::click_checked(self, x, y, cancel, still_valid)
+    }
+}
+
+fn run(mut game: impl Game, ctl: Ctl) {
     // A bug must not leave the GUI showing "Playing" forever: a panic ends the session with
     // an error instead.
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| play(&settings, &ctl)))
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| play(&mut game, &ctl)))
         .unwrap_or_else(|p| {
             let why = p
                 .downcast_ref::<&str>()
@@ -197,22 +358,28 @@ fn run(settings: Settings, ctl: Ctl) {
     }
 }
 
-/// Find the game, start it if needed and attach to its window.
-fn connect(settings: &Settings, ctl: &Ctl) -> Result<Screen, BotStatus> {
+/// Find the game, start it if needed and attach to its window, all by the latest settings
+/// (game path, play mode, and how long the game may take to open, even while it loads).
+fn connect<G: Game>(game: &mut G, ctl: &Ctl) -> Result<G::Window, BotStatus> {
     ctl.set(BotStatus::LaunchingGame);
-    let install = game::find(settings).map_err(BotStatus::GameNotFound)?;
-    if let Ok(s) = Screen::attach(settings.mode) {
+    let (_, settings) = ctl.settings();
+    game.find(&settings).map_err(BotStatus::GameNotFound)?;
+    if let Ok(s) = game.attach(settings.mode) {
         return Ok(s);
     }
-    if settings.mode == PlayMode::Background {
-        screen::background_supported().map_err(BotStatus::Error)?;
-    }
-    game::launch(&install).map_err(BotStatus::Error)?;
+    game.launch(&settings).map_err(BotStatus::Error)?;
     ctl.log("Started Shop Titans");
-    let deadline = Instant::now() + Duration::from_secs(settings.launch_timeout_secs.max(5));
+    let launched = Instant::now();
     let mut last = String::new();
-    while Instant::now() < deadline {
-        match Screen::attach(settings.mode) {
+    loop {
+        let (_, settings) = ctl.settings();
+        if launched.elapsed() >= Duration::from_secs(settings.launch_timeout_secs.max(5)) {
+            return Err(BotStatus::Error(format!(
+                "Shop Titans didn't open within {} s. {last}",
+                settings.launch_timeout_secs
+            )));
+        }
+        match game.attach(settings.mode) {
             Ok(s) => return Ok(s),
             Err(e) => last = e,
         }
@@ -220,10 +387,40 @@ fn connect(settings: &Settings, ctl: &Ctl) -> Result<Screen, BotStatus> {
             return Err(BotStatus::Stopped);
         }
     }
-    Err(BotStatus::Error(format!(
-        "Shop Titans didn't open within {} s. {last}",
-        settings.launch_timeout_secs
-    )))
+}
+
+/// Play on in `mode` (the user switched mid-session): attach to the game window afresh for
+/// it, without restarting anything. If that fails while the window is still open, keep
+/// playing as before and say why; if the window is gone, find (or start) the game again.
+fn switch_mode<G: Game>(
+    game: &mut G,
+    ctl: &Ctl,
+    screen: G::Window,
+    mode: PlayMode,
+) -> Result<G::Window, BotStatus> {
+    match game.attach(mode) {
+        Ok(s) => {
+            ctl.log(format!("Now playing in {} mode", mode.name()));
+            Ok(s)
+        }
+        Err(e) if screen.is_open() => {
+            ctl.log(format!(
+                "Couldn't switch to {} mode ({e}); still playing in {} mode",
+                mode.name(),
+                screen.mode().name()
+            ));
+            Ok(screen)
+        }
+        Err(_) => {
+            drop(screen);
+            connect(game, ctl)
+        }
+    }
+}
+
+/// How long to wait between looks while nothing happens.
+fn poll_every(settings: &Settings) -> Duration {
+    Duration::from_millis(settings.tick_ms.max(10)).min(MAX_POLL)
 }
 
 /// Longest pause between two looks at the screen while nothing is happening (the
@@ -248,8 +445,10 @@ struct Pending {
 }
 
 /// The main loop. Returns `Err(status)` to end with that status.
-fn play(settings: &Settings, ctl: &Ctl) -> Result<(), BotStatus> {
-    let mut screen = connect(settings, ctl)?;
+fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
+    // Taken before connecting, so whatever changes meanwhile is applied on the first step.
+    let (mut rev, mut settings) = ctl.settings();
+    let mut screen = connect(game, ctl)?;
     ctl.log("Watching Shop Titans");
     let lib = vision::Library::get();
     let mut brain = Brain::new(settings.clone(), |b| lib.knows(b));
@@ -258,25 +457,37 @@ fn play(settings: &Settings, ctl: &Ctl) -> Result<(), BotStatus> {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0x9e37_79b9, |d| d.as_nanos() as u64),
     );
-    let mut stuck = Stuck::new(settings);
+    let mut stuck = Stuck::new(&settings);
     let mut capture_errors = 0;
-    let poll = Duration::from_millis(settings.tick_ms.max(10)).min(MAX_POLL);
-    let click_gap = Duration::from_millis(settings.click_delay_ms);
-    let idle_after = Duration::from_secs(settings.idle_after_secs);
     let mut last: Option<(Thumb, Reading)> = None;
     let mut unstable = 0;
     let mut pending: Option<Pending> = None;
     let mut last_click: Option<Instant> = None;
     let mut rate = Rate::default();
     let mut frame_id = 0u64;
+    // The last frame read, waiting to be shown once the bot acts on it (see `publish_preview`).
+    let mut staged: Option<Preview> = None;
 
     while !ctl.stopped() {
-        if settings.mode == PlayMode::Idle && screen.user_idle_for() < idle_after {
+        // Settings changed in the GUI take effect now, mid-session.
+        if ctl.settings_rev() != rev {
+            (rev, settings) = ctl.settings();
+            brain.set_settings(settings.clone());
+            stuck.configure(&settings);
+            if screen.mode() != settings.mode {
+                screen = switch_mode(game, ctl, screen, settings.mode)?;
+                capture_errors = 0;
+            }
+        }
+
+        if screen.mode() == PlayMode::Idle
+            && screen.user_idle_for() < Duration::from_secs(settings.idle_after_secs)
+        {
             ctl.set(BotStatus::PausedForUser);
             (pending, last) = (None, None);
             // Time spent paused isn't time the game was stuck or unrecognized: start those
             // clocks over, so resuming never restarts a healthy game.
-            stuck = Stuck::new(settings);
+            stuck = Stuck::new(&settings);
             brain.paused();
             ctl.sleep(Duration::from_millis(250));
             continue;
@@ -299,10 +510,10 @@ fn play(settings: &Settings, ctl: &Ctl) -> Result<(), BotStatus> {
                     if !ctl.sleep(Duration::from_secs(2)) {
                         break;
                     }
-                    screen = connect(settings, ctl)?;
+                    screen = connect(game, ctl)?;
                     (capture_errors, pending, last) = (0, None, None);
                 } else {
-                    ctl.sleep(poll);
+                    ctl.sleep(poll_every(&settings));
                 }
                 continue;
             }
@@ -314,9 +525,9 @@ fn play(settings: &Settings, ctl: &Ctl) -> Result<(), BotStatus> {
             // start it again (connect() relaunches it once it's gone).
             ctl.set(BotStatus::Running("Restarting the game".into()));
             ctl.log("The game looks stuck; restarting it");
-            game::close().map_err(BotStatus::Error)?;
-            screen = connect(settings, ctl)?;
-            stuck = Stuck::new(settings);
+            game.close().map_err(BotStatus::Error)?;
+            screen = connect(game, ctl)?;
+            stuck = Stuck::new(&settings);
             brain.restarted(Instant::now());
             (pending, last) = (None, None);
             continue;
@@ -348,7 +559,7 @@ fn play(settings: &Settings, ctl: &Ctl) -> Result<(), BotStatus> {
             let canvas = Canvas::from_frame(&frame);
             let reading = lib.read(&canvas);
             frame_id += 1;
-            publish_preview(ctl, frame_id, &canvas, &reading);
+            staged = Some(preview_of(frame_id, &canvas, &reading));
             let stable = last.as_ref().is_some_and(|(_, r)| r.same_ui(&reading));
             unstable = if stable { 0 } else { unstable + 1 };
             reading
@@ -361,6 +572,9 @@ fn play(settings: &Settings, ctl: &Ctl) -> Result<(), BotStatus> {
         if unstable > 0 && unstable < MAX_UNSTABLE_FRAMES {
             // Buttons still moving (a dialog sliding in): look again before acting.
             continue;
+        }
+        if let Some(p) = staged.take() {
+            publish_preview(ctl, p);
         }
 
         // decide
@@ -381,16 +595,19 @@ fn play(settings: &Settings, ctl: &Ctl) -> Result<(), BotStatus> {
             Action::Click { at, why, intent } => {
                 ctl.set(BotStatus::Running(why.clone()));
                 // Click no faster than a person would, with a little randomness.
-                let jitter = Duration::from_millis(rng.below(settings.click_jitter_ms + 1));
-                let gap =
-                    last_click.map_or(Duration::ZERO, |t| click_gap.saturating_sub(t.elapsed()));
-                if !ctl.sleep(gap + jitter) {
+                if !ctl.click_gap(last_click, rng.below(1001)) {
                     break;
                 }
                 let (x, y) = to_window(at, reading.size, &frame, &mut rng);
                 let recheck = Recheck::new(&frame, reading.size, at);
-                match press(&mut screen, ctl, (x, y), &recheck) {
+                match press(&mut screen, ctl, rev, (x, y), &recheck) {
                     Err(Press::Stopped) => break,
+                    Err(Press::ModeChanged) => {
+                        // Nothing was pressed; the next step re-attaches in the new mode and
+                        // looks again.
+                        brain.click_failed();
+                        last = None;
+                    }
                     Err(Press::Held(e)) => {
                         // Something else is at the spot now: read the screen again, leave the
                         // spot alone for a moment and drop any errand that led here.
@@ -435,7 +652,7 @@ fn play(settings: &Settings, ctl: &Ctl) -> Result<(), BotStatus> {
             }
             Action::Wait(why) => {
                 ctl.set(BotStatus::Running(why));
-                ctl.sleep(poll);
+                ctl.sleep(poll_every(&settings));
             }
         }
     }
@@ -446,30 +663,43 @@ fn play(settings: &Settings, ctl: &Ctl) -> Result<(), BotStatus> {
 enum Press {
     /// Asked to stop: nothing was clicked.
     Stopped,
+    /// The user switched play mode: nothing was clicked (the window is re-attached first).
+    ModeChanged,
     /// The fresh frame failed the [`Recheck`]: nothing was clicked.
     Held(String),
     /// The click couldn't be sent (see [`Screen::click_checked`]).
     Failed(String),
 }
 
-/// Send the click at window pixel `xy`, unless the bot is stopping or a fresh frame shows the
-/// target changed or something costly there. Every click goes through here.
+/// Send the click at window pixel `xy`, unless the bot is stopping, the user picked another
+/// play mode since settings revision `rev`, or a fresh frame shows the target changed or
+/// something costly there. Every click goes through here.
 ///
-/// [`Screen::click_checked`] watches the stop flag until the press (also while it waits for the
-/// user's mouse to be still) and runs `recheck` on a frame captured right before pressing.
-fn press(screen: &mut Screen, ctl: &Ctl, xy: (u32, u32), recheck: &Recheck) -> Result<(), Press> {
+/// [`Screen::click_checked`] asks whether to call the click off until the press (also while it
+/// waits for the user's mouse to be still) and runs `recheck` on a frame captured right before
+/// pressing.
+fn press<W: GameWindow>(
+    screen: &mut W,
+    ctl: &Ctl,
+    rev: u64,
+    xy: (u32, u32),
+    recheck: &Recheck,
+) -> Result<(), Press> {
+    let mode = screen.mode();
+    let cancel = || ctl.stopped() || ctl.mode_changed(rev, mode);
     let mut held = None;
-    let res = screen.click_checked(xy.0, xy.1, &ctl.stop, |fresh| match recheck.check(fresh) {
+    let mut check = |fresh: &Frame| match recheck.check(fresh) {
         Ok(()) => true,
         Err(why) => {
             held = Some(why);
             false
         }
-    });
+    };
+    let res = screen.click_checked(xy.0, xy.1, &cancel, &mut check);
     match res {
         Ok(()) => Ok(()),
         Err(_) if ctl.stopped() => Err(Press::Stopped),
-        Err(e) if e == screen::CLICK_CANCELLED_ERR => Err(Press::Stopped),
+        Err(e) if e == screen::CLICK_CANCELLED_ERR => Err(Press::ModeChanged),
         Err(e) if e == screen::CLICK_STALE_ERR => Err(Press::Held(held.unwrap_or(e))),
         Err(e) => Err(Press::Failed(e)),
     }
@@ -514,10 +744,12 @@ fn report(ctl: &Ctl, intent: Intent, why: &str) {
     ctl.log(line);
 }
 
-/// Put the frame the bot just read, with what it recognized, where the GUI can show it.
-fn publish_preview(ctl: &Ctl, frame_id: u64, canvas: &Canvas, r: &Reading) {
+/// The live-view picture of a frame the bot read: the work-space image at [`PREVIEW_W`] wide,
+/// and what it recognized in that same frame, boxed in the picture's pixels (edges scaled, then
+/// kept inside the picture).
+pub fn preview_of(frame_id: u64, canvas: &Canvas, r: &Reading) -> Preview {
     let work = canvas.image();
-    let k = work.w as f32 / PREVIEW_W as f32;
+    let k = work.w.max(1) as f32 / PREVIEW_W as f32;
     let (w, h) = (PREVIEW_W, ((work.h as f32 / k).round() as u32).max(1));
     let small = work.resize(w, h);
     let rgba = small
@@ -525,24 +757,42 @@ fn publish_preview(ctl: &Ctl, frame_id: u64, canvas: &Canvas, r: &Reading) {
         .iter()
         .flat_map(|p| [p[0], p[1], p[2], 255])
         .collect();
+    let s = |v: u32, max: u32| ((v as f32 / k).round() as u32).min(max);
     let boxes = r
         .seen
         .iter()
         .map(|(label, b)| {
-            let s = |v: u32| (v as f32 / k).round() as u32;
+            let (x, y) = (s(b.x, w - 1), s(b.y, h - 1));
+            let (x1, y1) = (s(b.x + b.w, w), s(b.y + b.h, h));
             (
                 label.clone(),
-                [s(b.x), s(b.y), s(b.w).max(1), s(b.h).max(1)],
+                [
+                    x,
+                    y,
+                    x1.saturating_sub(x).max(1),
+                    y1.saturating_sub(y).max(1),
+                ],
             )
         })
         .collect();
-    *lock(&ctl.shared.preview) = Some(Preview {
+    Preview {
         frame_id,
         width: w,
         height: h,
         rgba,
         boxes,
-    });
+    }
+}
+
+/// Hand `p` to the GUI and wake it. Only frames the bot acts on are published: a frame read
+/// while the UI is still moving (a dialog fading or sliding in) waits in `play` until the bot
+/// settles on it, and is dropped if a newer one replaces it first. So the live view steps from
+/// one settled picture to the next, with the boxes that were found in that very picture.
+fn publish_preview(ctl: &Ctl, p: Preview) {
+    *lock(&ctl.shared.preview) = Some(Arc::new(p));
+    if let Some(wake) = &*lock(&ctl.shared.preview_wake) {
+        wake();
+    }
 }
 
 /// Frames handled per second, over the last couple of seconds.
@@ -731,13 +981,22 @@ struct Stuck {
 
 impl Stuck {
     fn new(settings: &Settings) -> Self {
-        Self {
-            after: (settings.stuck_restart_secs > 0)
-                .then(|| Duration::from_secs(settings.stuck_restart_secs)),
-            tolerance: settings.pixel_tolerance,
+        let mut s = Self {
+            after: None,
+            tolerance: 0,
             last: None,
             since: Instant::now(),
-        }
+        };
+        s.configure(settings);
+        s
+    }
+
+    /// Use the time limit and tolerance in `settings` from now on; how long the picture has
+    /// already been still keeps counting.
+    fn configure(&mut self, settings: &Settings) {
+        self.after = (settings.stuck_restart_secs > 0)
+            .then(|| Duration::from_secs(settings.stuck_restart_secs));
+        self.tolerance = settings.pixel_tolerance;
     }
 
     fn frozen(&mut self, thumb: &Thumb, now: Instant) -> bool {
@@ -1048,6 +1307,12 @@ impl Brain {
             offer_next: None,
             armed: None,
         }
+    }
+
+    /// Decide by `settings` from now on (the user changed them mid-session). Everything else
+    /// carries on: an errand already under way finishes, timers keep running.
+    pub fn set_settings(&mut self, settings: Settings) {
+        self.settings = settings;
     }
 
     /// The click just decided on couldn't be sent (the user was busy with the mouse): an

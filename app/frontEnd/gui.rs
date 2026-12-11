@@ -78,10 +78,33 @@ fn run(settings: Settings) -> eframe::Result {
         options,
         Box::new(move |cc| {
             apply_theme(&cc.egui_ctx);
+            ignore_raw_mouse();
             Ok(Box::new(App::new(&cc.egui_ctx, settings)))
         }),
     )
 }
+
+/// Turn off raw mouse input for this app. winit asks Windows for it while the window has focus,
+/// and eframe repaints for every raw mouse move wherever the cursor is, so moving the mouse
+/// anywhere (as Background mode invites) repainted the whole dashboard at full rate, and the
+/// live view raced and stalled with it. Nothing here uses raw motion; the window's own mouse
+/// messages (hover, clicks, scrolling) are unaffected. winit registers raw input only when its
+/// event loop starts, so this sticks.
+#[cfg(windows)]
+fn ignore_raw_mouse() {
+    use windows::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_REMOVE, RegisterRawInputDevices};
+    let mouse = RAWINPUTDEVICE {
+        usUsagePage: 0x01, // generic desktop
+        usUsage: 0x02,     // mouse
+        dwFlags: RIDEV_REMOVE,
+        hwndTarget: Default::default(),
+    };
+    // SAFETY: one valid entry of the stated size; removing needs no window.
+    let _ = unsafe { RegisterRawInputDevices(&[mouse], size_of::<RAWINPUTDEVICE>() as u32) };
+}
+
+#[cfg(not(windows))]
+fn ignore_raw_mouse() {}
 
 /// Whether the bot is (still) working, i.e. the main button should read "Stop".
 fn is_active(status: &BotStatus) -> bool {
@@ -113,9 +136,24 @@ enum UpdateState {
 /// The last frame the bot showed us, uploaded to the GPU.
 struct LiveView {
     frame_id: u64,
+    /// When this picture went up, to pace the next one (see [`LIVE_FRAME_GAP`]).
+    shown: Instant,
     texture: egui::TextureHandle,
     size: [u32; 2],
     boxes: Vec<(String, [u32; 4])>,
+}
+
+/// The live view puts up a new picture at most this often (10 a second), in a repaint the bot
+/// asks for when it has one: a steady pace that doesn't depend on mouse movement or the status
+/// tick, and no repaint at all while the picture doesn't change.
+const LIVE_FRAME_GAP: Duration = Duration::from_millis(100);
+
+/// For [`Bot::on_preview`]: repaint for a new picture. Called on the bot thread for each one;
+/// egui merges the requests into one repaint within [`LIVE_FRAME_GAP`], which then shows the
+/// newest picture.
+fn live_view_waker(ctx: &egui::Context) -> impl Fn() + Send + 'static {
+    let ctx = ctx.clone();
+    move || ctx.request_repaint_after(LIVE_FRAME_GAP)
 }
 
 /// First-run checks, redone every [`RECHECK_EVERY`].
@@ -227,9 +265,8 @@ struct App {
     background: Result<(), String>,
     /// How Background mode clicks here (seamless or a brief focus hop), asked at startup.
     background_style: screen::BackgroundStyle,
+    /// The running bot; it plays by `settings` as they are edited (see `update`).
     bot: Option<Bot>,
-    /// Settings the running bot was started with, to tell the user when edits are pending.
-    started_with: Option<Settings>,
     /// A bot being stopped on a helper thread (stopping joins its thread, which may take a moment).
     stopping: Option<JoinHandle<()>>,
     /// The latest session's numbers, log and picture; kept after Stop so the summary stays up.
@@ -281,7 +318,6 @@ impl App {
             background,
             background_style,
             bot: None,
-            started_with: None,
             stopping: None,
             stats: BotStats::default(),
             log: Vec::new(),
@@ -311,8 +347,9 @@ impl App {
         self.live = None;
         self.notice = None;
         self.session = Some((Instant::now(), None));
-        self.started_with = Some(self.settings.clone());
-        self.bot = Some(Bot::start(self.settings.clone()));
+        let bot = Bot::start(self.settings.clone());
+        bot.on_preview(live_view_waker(ctx));
+        self.bot = Some(bot);
     }
 
     fn stop_bot(&mut self, ctx: &egui::Context) {
@@ -327,7 +364,6 @@ impl App {
                 ctx.request_repaint();
             }));
         }
-        self.started_with = None;
     }
 
     /// Stop the session clock (on Stop, or once the bot stopped by itself, e.g. on an error).
@@ -352,14 +388,23 @@ impl App {
         if !is_active(&bot.status()) {
             self.end_session();
         }
-        if let Some(p) = preview
-            && self.live.as_ref().map(|l| l.frame_id) != Some(p.frame_id)
-        {
-            self.show_preview(ctx, p);
+        let Some(p) = preview else { return };
+        let since = match &self.live {
+            Some(live) if live.frame_id == p.frame_id => return,
+            Some(live) => live.shown.elapsed(),
+            None => LIVE_FRAME_GAP,
+        };
+        if since < LIVE_FRAME_GAP {
+            // Something else repainted early (input, the status tick): keep the steady pace and
+            // put this picture up when its turn comes.
+            ctx.request_repaint_after(LIVE_FRAME_GAP - since);
+        } else {
+            self.show_preview(ctx, &p);
         }
     }
 
-    fn show_preview(&mut self, ctx: &egui::Context, p: Preview) {
+    /// Upload `p` (one picture and the boxes found in it) as the live view.
+    fn show_preview(&mut self, ctx: &egui::Context, p: &Preview) {
         let (w, h) = (p.width as usize, p.height as usize);
         if w == 0 || h == 0 || p.rgba.len() != w * h * 4 {
             return;
@@ -370,15 +415,17 @@ impl App {
             Some(live) => {
                 live.texture.set(image, options);
                 live.frame_id = p.frame_id;
+                live.shown = Instant::now();
                 live.size = [p.width, p.height];
-                live.boxes = p.boxes;
+                live.boxes.clone_from(&p.boxes);
             }
             None => {
                 self.live = Some(LiveView {
                     frame_id: p.frame_id,
+                    shown: Instant::now(),
                     texture: ctx.load_texture("live-view", image, options),
                     size: [p.width, p.height],
-                    boxes: p.boxes,
+                    boxes: p.boxes.clone(),
                 })
             }
         }
@@ -422,19 +469,6 @@ impl App {
         } else {
             ctx.request_repaint_after(SAVE_DELAY);
         }
-    }
-
-    /// Settings edited since Start that the running bot doesn't know about yet.
-    fn edits_pending(&self) -> bool {
-        self.started_with.as_ref().is_some_and(|s| {
-            let strip = |s: &Settings| Settings {
-                auto_update: false,
-                setup_done: false,
-                stop_hotkey: String::new(),
-                ..s.clone()
-            };
-            strip(s) != strip(&self.settings)
-        })
     }
 
     // ---- updates ----
@@ -774,9 +808,6 @@ impl App {
                     ui.label(muted("Stop from anywhere with").small());
                     key_cap(ui, &self.settings.stop_hotkey);
                 });
-            }
-            if self.edits_pending() {
-                hint(ui, "Setting changes apply the next time you press Start.");
             }
             if let Some(n) = &self.notice {
                 hint(ui, n);
@@ -1483,9 +1514,10 @@ impl eframe::App for App {
             self.checks = Checks::run(&self.settings);
         }
 
-        // Keep the dashboard live while the bot runs; otherwise a slow tick for the checks.
+        // Keep the clock and counters ticking while the bot runs (the live view repaints on its
+        // own when a picture arrives); otherwise a slow tick for the checks.
         ctx.request_repaint_after(if self.bot.is_some() || self.stopping.is_some() {
-            Duration::from_millis(200)
+            Duration::from_millis(500)
         } else {
             RECHECK_EVERY
         });
@@ -1526,6 +1558,11 @@ impl eframe::App for App {
                     });
             });
 
+        // Every setting is live: the running bot plays by the edits from its next step on (the
+        // stop hotkey is synced above, the update choice is the GUI's own).
+        if let Some(bot) = &self.bot {
+            bot.update_settings(&self.settings);
+        }
         self.save_if_changed(ctx);
         self.drive_updates(ctx);
         if ctx.input(|i| i.viewport().close_requested()) {

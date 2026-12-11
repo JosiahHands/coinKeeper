@@ -534,8 +534,8 @@ pub mod screen {
     //!     Events as fallbacks), `CGEvent`s click. Linux: XInput2 device grabs hold input,
     //!     `_NET_ACTIVE_WINDOW` activates, XTEST clicks.
     //!
-    //! [`Screen::click_checked`] is [`Screen::click`] that can be called off (a stop flag) and
-    //! re-validated against a fresh frame right before the press.
+    //! [`Screen::click_checked`] is [`Screen::click`] that can be called off (on Stop, or when
+    //! the play mode changes) and re-validated against a fresh frame right before the press.
     //! - **Idle** uses the real mouse (brings the game to the front, moves the cursor, clicks) on
     //!   every OS, and reports [`Screen::user_active`] so the bot can pause while the user is
     //!   at the PC.
@@ -544,7 +544,6 @@ pub mod screen {
     //! borders), the same space as [`Frame`].
 
     use crate::types::PlayMode;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     /// One captured frame of the game window's client area, RGBA8.
@@ -637,30 +636,31 @@ pub mod screen {
     /// of using the mouse (moving it, holding a button, playing something fullscreen).
     pub const USER_BUSY_ERR: &str = "Waiting for a pause in your mouse use.";
 
-    /// Error text [`Screen::click_checked`] returns when its stop flag was set before the press.
-    pub const CLICK_CANCELLED_ERR: &str = "Click cancelled: stopping.";
+    /// Error text [`Screen::click_checked`] returns when it was called off before the press.
+    pub const CLICK_CANCELLED_ERR: &str = "Click called off before it was pressed.";
 
     /// Error text [`Screen::click_checked`] returns when its check rejected the fresh frame
     /// taken right before the press (the game changed while the click waited).
     pub const CLICK_STALE_ERR: &str = "Click skipped: the game changed before it was pressed.";
 
-    /// What a click checks on its way to the press: a stop flag, and a check of a fresh frame.
+    /// What a click checks on its way to the press: whether it was called off, and a check of
+    /// a fresh frame.
     #[derive(Default)]
     struct Guard<'a> {
-        stop: Option<&'a AtomicBool>,
+        cancel: Option<&'a dyn Fn() -> bool>,
         check: Option<&'a mut dyn FnMut(&Frame) -> bool>,
     }
 
     impl Guard<'_> {
-        /// `Err(CLICK_CANCELLED_ERR)` once the stop flag is set.
+        /// `Err(CLICK_CANCELLED_ERR)` once the click is called off.
         fn cancelled(&self) -> Result<(), String> {
-            match self.stop {
-                Some(stop) if stop.load(Ordering::Relaxed) => Err(CLICK_CANCELLED_ERR.into()),
+            match self.cancel {
+                Some(cancel) if cancel() => Err(CLICK_CANCELLED_ERR.into()),
                 _ => Ok(()),
             }
         }
 
-        /// Right before the press: not stopped, and the caller's check passes on a frame
+        /// Right before the press: not called off, and the caller's check passes on a frame
         /// captured now.
         fn confirm(
             &mut self,
@@ -714,9 +714,9 @@ pub mod screen {
 
         /// [`Self::click`] that can still be called off, and re-validated, until the press:
         ///
-        /// - `stop`: once it reads true (e.g. the bot's stop flag) the click gives up with
-        ///   [`CLICK_CANCELLED_ERR`] instead of pressing, also while it waits for the user to
-        ///   pause their mouse.
+        /// - `cancel`: asked until the press (also while waiting for the user to pause their
+        ///   mouse); once it returns true (e.g. the bot is stopping) the click gives up with
+        ///   [`CLICK_CANCELLED_ERR`] instead of pressing.
         /// - `still_valid`: right before the press (after any waiting) a fresh frame of the
         ///   game, as [`Self::capture`] returns it, is passed to it; if it returns false the
         ///   click gives up with [`CLICK_STALE_ERR`] and nothing is pressed.
@@ -726,11 +726,11 @@ pub mod screen {
             &mut self,
             x: u32,
             y: u32,
-            stop: &AtomicBool,
+            cancel: impl Fn() -> bool,
             mut still_valid: impl FnMut(&Frame) -> bool,
         ) -> Result<(), String> {
             let guard = Guard {
-                stop: Some(stop),
+                cancel: Some(&cancel),
                 check: Some(&mut still_valid),
             };
             self.click_with(x, y, guard)
