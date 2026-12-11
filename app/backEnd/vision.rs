@@ -626,6 +626,8 @@ pub enum Button {
     CraftAgain,
     /// Go to the city (bottom bar, shop view).
     City,
+    /// Go back to the shop (bottom bar, city view).
+    Shop,
     /// Open the crafting menu (bottom right, shop view).
     Craft,
     /// The market building / menu entry.
@@ -660,9 +662,10 @@ impl Reading {
         self.buttons.iter().find(|(k, _)| *k == b).map(|&(_, p)| p)
     }
 
-    /// A sell dialog is open (a customer is being served).
+    /// A customer's dialog is open (Sell, or Refuse when the item they want is out of stock
+    /// and the dialog offers Restock instead).
     pub fn selling(&self) -> bool {
-        self.button(Button::Sell).is_some()
+        self.button(Button::Sell).is_some() || self.button(Button::Refuse).is_some()
     }
 }
 
@@ -677,6 +680,10 @@ enum Zone {
     TopLeft,
     /// Just right of the top middle (the tutorial text box's right corner).
     TopMiddleRight,
+    /// Around the middle of the window (the sell dialog's buttons).
+    Middle,
+    /// Everything above the bottom bar (dialog and menu close buttons).
+    AboveBar,
 }
 
 impl Zone {
@@ -687,6 +694,13 @@ impl Zone {
             Zone::TopRight => Rect::new(w.saturating_sub(360), 0, 360, 45),
             Zone::TopLeft => Rect::new(0, 0, 70, 55),
             Zone::TopMiddleRight => Rect::new((w / 2).saturating_sub(10), 0, 300, 80),
+            Zone::Middle => Rect::new(
+                (w / 2).saturating_sub(300),
+                (h / 2).saturating_sub(140),
+                600,
+                280,
+            ),
+            Zone::AboveBar => Rect::new(0, 0, w, h.saturating_sub(60)),
         }
     }
 }
@@ -707,6 +721,11 @@ struct Ui {
     looks: Vec<Template>,
     zone: Zone,
     threshold: f32,
+    /// Only counts when the coin icon at its left end is in colour; the game greys a
+    /// button out (same shape, no colour) when it can't be used.
+    lit: bool,
+    /// Where to click, relative to the match's centre.
+    aim: (i32, i32),
 }
 
 /// UI sizes to try: the game's UI scale formula is measured, not exact, off 16:9.
@@ -723,7 +742,34 @@ impl Ui {
             looks,
             zone,
             threshold,
+            lit: false,
+            aim: (0, 0),
         }
+    }
+
+    fn lit(self) -> Self {
+        Self { lit: true, ..self }
+    }
+
+    fn aim(self, dx: i32, dy: i32) -> Self {
+        Self {
+            aim: (dx, dy),
+            ..self
+        }
+    }
+
+    /// Where to click it, if it is showing (and usable).
+    fn click(&self, c: &Canvas) -> Option<(u32, u32)> {
+        let m = self.find(c)?;
+        if self.lit && !coin_in_colour(c.image(), m.rect) {
+            return None;
+        }
+        let (x, y) = m.rect.center();
+        let (w, h) = c.size();
+        Some((
+            (x as i32 + self.aim.0).clamp(0, w as i32 - 1) as u32,
+            (y as i32 + self.aim.1).clamp(0, h as i32 - 1) as u32,
+        ))
     }
 
     fn find(&self, c: &Canvas) -> Option<Match> {
@@ -843,9 +889,10 @@ impl Library {
         Self {
             bubbles,
             arrows,
-            // Buttons vision can see. To teach it one more (e.g. the sell dialog's Sell /
-            // Surcharge / Discount, crafting's CollectCraft / CraftAgain, the market's Market /
-            // CollectMarket / Close): crop the button from a work-space capture into
+            // Buttons vision can see. Not yet: CraftAgain (collecting a craft shows no such
+            // button; crafting again means tapping the item's card in the Craft menu) and
+            // the market's CollectMarket (needs a sold listing to capture). To teach it one
+            // more: crop the button from a work-space capture into
             // templates/<name>.png (transparent pixels are ignored) and add an entry here
             // with the zone it appears in. `Library::knows` then reports it, and the bot's
             // Brain starts the flows that need it (serving customers, restarting crafts,
@@ -854,11 +901,65 @@ impl Library {
                 (
                     Button::City,
                     Ui::new(
-                        &[png!("shop_city"), png!("shop_city2")],
+                        &[png!("shop_city"), png!("shop_city2"), png!("shop_city3")],
                         true,
                         Zone::Bottom,
                         0.85,
                     ),
+                ),
+                // The sell dialog. Discount and Surcharge stay on screen greyed out once
+                // used (or when energy is short), so they only count in colour.
+                (
+                    Button::Sell,
+                    Ui::new(&[png!("sell_sell")], false, Zone::Middle, 0.85),
+                ),
+                (
+                    Button::Discount,
+                    Ui::new(&[png!("sell_discount")], true, Zone::Middle, 0.85).lit(),
+                ),
+                (
+                    Button::Surcharge,
+                    Ui::new(&[png!("sell_surcharge")], true, Zone::Middle, 0.85).lit(),
+                ),
+                (
+                    Button::Refuse,
+                    Ui::new(&[png!("sell_refuse")], false, Zone::Middle, 0.85),
+                ),
+                // The red X on dialogs and menus (crafting menu, achievements, market...).
+                (
+                    Button::Close,
+                    Ui::new(
+                        &[
+                            png!("dialog_close"),
+                            png!("dialog_close2"),
+                            png!("dialog_close3"),
+                        ],
+                        false,
+                        Zone::AboveBar,
+                        0.85,
+                    ),
+                ),
+                // A finished craft: the "Ready" label under its slot next to Craft. Click
+                // the slot's middle, above the label.
+                (
+                    Button::CollectCraft,
+                    Ui::new(
+                        &[png!("craft_ready"), png!("craft_ready2")],
+                        false,
+                        Zone::BottomRight,
+                        0.85,
+                    )
+                    .aim(0, -16),
+                ),
+                // City view's bottom bar. (Shop sits where City does in the shop view; the
+                // two never match each other. Lower threshold: nothing else resembles it.)
+                (
+                    Button::Market,
+                    Ui::new(&[png!("city_market")], true, Zone::Bottom, 0.85),
+                ),
+                (
+                    Button::Shop,
+                    Ui::new(&[png!("city_shop")], true, Zone::Bottom, 0.8),
                 ),
                 (
                     Button::Craft,
@@ -879,6 +980,9 @@ impl Library {
                 (png!("text_gems"), "347"),
                 (png!("text_city"), "5,697"),
                 (png!("text_level"), "30"),
+                (png!("text_energy2"), "113/290"),
+                (png!("text_energy3"), "118/290"),
+                (png!("text_blue"), "345"),
             ]),
         }
     }
@@ -895,8 +999,8 @@ impl Library {
             ..Reading::default()
         };
         for (b, ui) in &self.buttons {
-            if let Some(m) = ui.find(c) {
-                r.buttons.push((*b, m.rect.center()));
+            if let Some(at) = ui.click(c) {
+                r.buttons.push((*b, at));
             }
         }
         r.shop = r.button(Button::City).is_some() && r.button(Button::Craft).is_some();
@@ -1237,6 +1341,20 @@ impl Glyphs {
 /// Read a captured frame.
 pub fn read(frame: &Frame) -> Reading {
     Library::get().read(&Canvas::from_frame(frame))
+}
+
+/// Is the coin icon at the left end of button match `r` in colour (gold-orange), rather
+/// than the beige the game uses for a greyed-out button?
+fn coin_in_colour(img: &Image, r: Rect) -> bool {
+    let icon = Rect::new(r.x, r.y, r.h.min(r.w), r.h).clamp(img.w, img.h);
+    let gold = (icon.y..icon.y + icon.h)
+        .flat_map(|y| (icon.x..icon.x + icon.w).map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            let [r, g, b] = img.get(x, y).map(|v| v as i32);
+            r > 190 && g > 80 && r - b > 120
+        })
+        .count();
+    gold * 8 >= (icon.w * icon.h) as usize
 }
 
 /// Speech-bubble / dialog "paper": warm cream or bubble yellow.

@@ -45,6 +45,26 @@ fn release_without_our_asset_has_no_download() {
 }
 
 #[test]
+fn checksums_are_read_from_sha256sum_output() {
+    let hash = update::sha256_hex(b"abc");
+    assert_eq!(
+        hash,
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    let sums = format!(
+        "{hash}  install.sh\n{}  {}\n",
+        "AB".repeat(32),
+        asset_name()
+    );
+    assert_eq!(
+        update::expected_sha256(&sums, asset_name()),
+        Some("ab".repeat(32))
+    );
+    assert_eq!(update::expected_sha256(&sums, "install.sh"), Some(hash));
+    assert_eq!(update::expected_sha256(&sums, "missing"), None);
+}
+
+#[test]
 fn game_not_found_message_is_shown_verbatim() {
     let msg = "Shop Titans isn't installed. Install it from Steam.";
     assert_eq!(describe_status(&BotStatus::GameNotFound(msg.into())), msg);

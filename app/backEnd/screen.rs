@@ -223,8 +223,8 @@ mod imp {
         hwnd: isize,
         capture: Option<Capture>,
         last_frame: Option<Frame>,
-        /// `GetLastInputInfo` tick right after our own last real click (Idle mode).
-        bot_input_tick: Option<u32>,
+        /// Tick right after our own last real click (Idle mode), and where we left the cursor.
+        bot_input_tick: Option<(u32, (i32, i32))>,
         /// Last tick we saw that was the user's, not ours.
         user_input_tick: Cell<u32>,
     }
@@ -421,13 +421,26 @@ mod imp {
                 std::thread::sleep(Duration::from_millis(60));
                 send_mouse(MOUSEEVENTF_LEFTUP.0);
             }
-            self.bot_input_tick = Some(last_input_tick());
+            // SAFETY: trivial call.
+            self.bot_input_tick = Some((unsafe { GetTickCount() }, (pt.x, pt.y)));
             Ok(())
         }
 
         pub fn user_idle_for(&self) -> Duration {
             let last = last_input_tick();
-            if Some(last) != self.bot_input_tick {
+            // Input stamped up to shortly after our click is ours (Windows may stamp injected
+            // input a little after SendInput returns), unless the cursor has since moved away
+            // from where we left it: then the user is back.
+            let _dpi = DpiScope::new(); // same physical-pixel space as `real_click`
+            let mut cursor = POINT::default();
+            // SAFETY: plain query with a valid out-pointer.
+            let cursor = unsafe { GetCursorPos(&mut cursor) }
+                .is_ok()
+                .then_some((cursor.x, cursor.y));
+            let ours = self.bot_input_tick.is_some_and(|(tick, at)| {
+                last.wrapping_sub(tick.wrapping_sub(250)) <= 500 && cursor.is_none_or(|c| c == at)
+            });
+            if !ours {
                 self.user_input_tick.set(last);
             }
             // SAFETY: trivial call.
@@ -839,7 +852,8 @@ mod imp {
         root: u32,
         win: u32,
         composited: bool,
-        bot_input_at: Option<Instant>,
+        /// When the bot last clicked, and where it left the pointer (root coordinates).
+        bot_input_at: Option<(Instant, (i16, i16))>,
         user_input_at: Cell<Option<Instant>>,
     }
 
@@ -1038,6 +1052,19 @@ mod imp {
             )?;
             self.conn.flush()?;
             std::thread::sleep(Duration::from_millis(150));
+            // XTEST clicks land on whatever is on top, so only click once the game really is
+            // the active window.
+            let now_active = self
+                .conn
+                .get_property(false, self.root, active, AtomEnum::WINDOW, 0, 1)?
+                .reply()?
+                .value32()
+                .and_then(|mut v| v.next());
+            if now_active != Some(self.win) {
+                return Err(
+                    "Shop Titans didn't come to the front, so the click was skipped".into(),
+                );
+            }
             let (rx, ry) = self.to_root(x, y)?;
             self.conn.xtest_fake_input(
                 MOTION_NOTIFY_EVENT,
@@ -1064,7 +1091,7 @@ mod imp {
                 0,
             )?;
             self.conn.sync()?;
-            self.bot_input_at = Some(Instant::now());
+            self.bot_input_at = Some((Instant::now(), (rx, ry)));
             Ok(())
         }
 
@@ -1080,10 +1107,17 @@ mod imp {
             };
             let now = Instant::now();
             let last_input = now.checked_sub(idle).unwrap_or(now);
-            // Input up to shortly after our own click is ours.
-            let ours = self
-                .bot_input_at
-                .is_some_and(|t| last_input <= t + Duration::from_millis(250));
+            // Input up to shortly after our own click is ours, unless the pointer has since
+            // moved away from where the bot left it (the user is back).
+            let pointer = self
+                .conn
+                .query_pointer(self.root)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|p| (p.root_x, p.root_y));
+            let ours = self.bot_input_at.is_some_and(|(t, at)| {
+                last_input <= t + Duration::from_millis(250) && pointer.is_none_or(|p| p == at)
+            });
             if !ours {
                 self.user_input_at.set(Some(last_input));
             }
@@ -1215,7 +1249,8 @@ mod imp {
 
     pub struct Window {
         id: u32,
-        bot_input_at: Option<Instant>,
+        /// When the bot last clicked, and where it left the pointer.
+        bot_input_at: Option<(Instant, CGPoint)>,
         user_input_at: Cell<Option<Instant>>,
     }
 
@@ -1310,13 +1345,25 @@ mod imp {
                 .any(|w| w.layer == 0 && w.bounds.contains(&pt));
             if covered {
                 let pid = self.info()?.pid;
-                let _ = std::process::Command::new("osascript")
+                // Don't block on it: the first run shows an Automation permission prompt, and
+                // waiting on that would also hang Stop / closing the app.
+                if let Ok(mut child) = std::process::Command::new("osascript")
                     .arg("-e")
                     .arg(format!(
                         "tell application \"System Events\" to set frontmost of (first process \
                          whose unix id is {pid}) to true"
                     ))
-                    .status();
+                    .spawn()
+                {
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    if !matches!(child.try_wait(), Ok(Some(_))) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                }
                 std::thread::sleep(Duration::from_millis(300));
                 if windows(kCGWindowListOptionOnScreenAboveWindow, self.id)
                     .iter()
@@ -1341,7 +1388,7 @@ mod imp {
             post(CGEventType::LeftMouseDown)?;
             std::thread::sleep(Duration::from_millis(60));
             post(CGEventType::LeftMouseUp)?;
-            self.bot_input_at = Some(Instant::now());
+            self.bot_input_at = Some((Instant::now(), pt));
             Ok(())
         }
 
@@ -1355,9 +1402,16 @@ mod imp {
             let last_input = now
                 .checked_sub(Duration::from_secs_f64(secs))
                 .unwrap_or(now);
-            let ours = self
-                .bot_input_at
-                .is_some_and(|t| last_input <= t + Duration::from_millis(250));
+            // Input up to shortly after our own click is ours, unless the pointer has since
+            // moved away from where the bot left it (the user is back).
+            let pointer = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+                .ok()
+                .and_then(|src| CGEvent::new(src).ok())
+                .map(|e| e.location());
+            let ours = self.bot_input_at.is_some_and(|(t, at)| {
+                last_input <= t + Duration::from_millis(250)
+                    && pointer.is_none_or(|p| (p.x - at.x).abs() < 2.0 && (p.y - at.y).abs() < 2.0)
+            });
             if !ours {
                 self.user_input_at.set(Some(last_input));
             }

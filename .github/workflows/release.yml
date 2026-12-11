@@ -119,9 +119,12 @@ jobs:
               hdiutil attach -nobrowse -quiet -mountpoint "$tmp/mnt" "$tmp/coinKeeper.dmg"
               apps=/Applications
               [ -w "$apps" ] || { apps="$HOME/Applications"; mkdir -p "$apps"; }
-              rm -rf "$apps/coinKeeper.app"
-              cp -R "$tmp/mnt/coinKeeper.app" "$apps/" || { hdiutil detach -quiet "$tmp/mnt"; exit 1; }
+              # Copy beside the old app first so a failed copy never leaves you with no app.
+              rm -rf "$apps/.coinKeeper.app.new"
+              cp -R "$tmp/mnt/coinKeeper.app" "$apps/.coinKeeper.app.new" || { rm -rf "$apps/.coinKeeper.app.new"; hdiutil detach -quiet "$tmp/mnt"; exit 1; }
               hdiutil detach -quiet "$tmp/mnt"
+              rm -rf "$apps/coinKeeper.app"
+              mv "$apps/.coinKeeper.app.new" "$apps/coinKeeper.app"
               echo "Installed $apps/coinKeeper.app - open it from Launchpad or Finder."
               ;;
             Linux)
@@ -136,7 +139,7 @@ jobs:
               curl -fsSL "$base/coinkeeper-$arch-unknown-linux-gnu" -o "$tmp/coinkeeper"
               chmod 755 "$tmp/coinkeeper"
               mv -f "$tmp/coinkeeper" "$bin/coinkeeper"
-              printf '[Desktop Entry]\nType=Application\nName=coinKeeper\nComment=Plays Shop Titans for you\nExec=%s\nTerminal=false\nCategories=Game;\n' \
+              printf '[Desktop Entry]\nType=Application\nName=coinKeeper\nComment=Plays Shop Titans for you\nExec="%s"\nTerminal=false\nCategories=Game;\n' \
                 "$bin/coinkeeper" > "$menu/coinkeeper.desktop"
               echo "Installed $bin/coinkeeper - open coinKeeper from your app menu."
               case ":$PATH:" in *":$bin:"*) ;; *) echo "(Add $bin to PATH to run 'coinkeeper' from a terminal.)" ;; esac

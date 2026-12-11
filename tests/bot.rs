@@ -6,6 +6,20 @@
 //! - shop_958x1000: a level-30 shop, camera zoomed out, energy 93/290.
 //! - city_958x1000: the city view (no shop, no energy counter).
 //! - dialog_1280x673: an NPC event dialog waiting for a tap, scaled down from 1920x1009.
+//!
+//! Also scaled down from 1920x1009 (level-30 shop, at night):
+//! - sell_1280x673: a customer's sell dialog, every button usable, energy 93/290.
+//! - sell_discounted_1280x673: the same after Discount; Discount and Surcharge are greyed
+//!   out, energy 113/290.
+//! - sell_out_of_stock_1280x673: a customer wanting something out of stock (Restock where
+//!   Sell would be), energy 118/290.
+//! - craft_ready_1280x673: the shop with a finished craft ("Ready") next to Craft.
+//! - craft_ready_pulse_1280x673: the same with the pulsing "Ready" label at its largest.
+//! - craft_running_1280x673: the shop with a craft still running (44 s left under the slot).
+//! - craft_menu_1280x673: the crafting menu (red X top right; resource counter "345").
+//! - pass_popup_1280x673: an event pass offer (red X, and a gem "Unlock" never to click).
+//! - city_market_1280x673: the city view with Market in its bottom bar.
+//! - market_1280x673: the market's listings (red X).
 
 use coinkeeper::bot::{Action, Brain, DISCOUNT_BELOW_PCT, Rng, to_window};
 use coinkeeper::screen::Frame;
@@ -117,7 +131,10 @@ fn shop_screen_reads_hud_and_customers() {
 fn city_screen_is_not_the_shop() {
     let r = read("city_958x1000.png");
     assert!(!r.shop);
-    assert!(r.buttons.is_empty(), "{:?}", r.buttons);
+    // Only the city's own bottom bar: Shop and Market, mid-bar in this narrow window.
+    assert_eq!(r.buttons.len(), 2, "{:?}", r.buttons);
+    assert!(near(r.button(Button::Market).unwrap(), (453, 904), 8));
+    assert!(near(r.button(Button::Shop).unwrap(), (332, 907), 8));
     // The city's top bar shows another resource where energy would be.
     assert_eq!(r.energy_pct, None);
     assert_eq!(r.shop_level, Some(30));
@@ -147,6 +164,138 @@ fn ocr_reads_hud_counters() {
 }
 
 #[test]
+fn ocr_reads_ones_and_fives() {
+    let lib = Library::get();
+    for (name, energy) in [
+        ("sell_discounted_1280x673.png", "113/290"),
+        ("sell_out_of_stock_1280x673.png", "118/290"),
+    ] {
+        let c = Canvas::new(fixture(name));
+        let (w, _) = c.size();
+        assert_eq!(lib.text(&c, vision::Rect::new(w - 253, 8, 44, 18)), energy);
+    }
+    let c = Canvas::new(fixture("craft_menu_1280x673.png"));
+    let (w, _) = c.size();
+    assert_eq!(lib.text(&c, vision::Rect::new(w - 247, 8, 30, 18)), "345");
+}
+
+#[test]
+fn sell_dialog_buttons() {
+    let r = read("sell_1280x673.png");
+    assert!(r.selling() && !r.shop);
+    for (b, at) in [
+        (Button::Sell, (605, 319)),
+        (Button::Discount, (610, 209)),
+        (Button::Surcharge, (639, 263)),
+        (Button::Refuse, (318, 319)),
+    ] {
+        let got = r
+            .button(b)
+            .unwrap_or_else(|| panic!("{b:?} in {:?}", r.buttons));
+        assert!(near(got, at, 6), "{b:?} at {got:?}");
+    }
+    assert_eq!(r.energy_pct, Some(32), "93/290");
+}
+
+#[test]
+fn greyed_out_sell_options_are_not_offered() {
+    // After a discount the game greys Discount and Surcharge out (same text, no colour).
+    let r = read("sell_discounted_1280x673.png");
+    assert!(r.button(Button::Sell).is_some());
+    assert!(r.button(Button::Refuse).is_some());
+    assert_eq!(r.button(Button::Discount), None, "{:?}", r.buttons);
+    assert_eq!(r.button(Button::Surcharge), None, "{:?}", r.buttons);
+    assert_eq!(r.energy_pct, Some(38), "113/290");
+}
+
+#[test]
+fn out_of_stock_customer_dialog() {
+    let r = read("sell_out_of_stock_1280x673.png");
+    assert!(r.selling(), "a customer dialog is open");
+    assert_eq!(r.button(Button::Sell), None, "Restock isn't Sell");
+    assert!(near(r.button(Button::Refuse).unwrap(), (318, 319), 6));
+    assert_eq!(r.energy_pct, Some(40), "118/290");
+}
+
+#[test]
+fn finished_craft_is_found() {
+    let r = read("craft_ready_1280x673.png");
+    assert!(r.shop);
+    let at = r.button(Button::CollectCraft).expect("the Ready slot");
+    assert!(near(at, (846, 477), 6), "{at:?}");
+    assert_eq!(r.energy_pct, Some(40));
+    assert_eq!(r.shop_level, Some(30));
+    // The "Ready" label pulses; it is found at its large size too.
+    let pulse = read("craft_ready_pulse_1280x673.png");
+    let at = pulse
+        .button(Button::CollectCraft)
+        .expect("the Ready slot, label enlarged");
+    assert!(near(at, (846, 477), 6), "{at:?}");
+    // Nothing ready while the craft is still running (a timer under the slot), or in the
+    // ordinary shop screenshots.
+    for name in ["craft_running_1280x673.png", "shop_958x1000.png"] {
+        let r = read(name);
+        assert!(r.shop, "{name}");
+        assert_eq!(r.button(Button::CollectCraft), None, "{name}");
+    }
+}
+
+#[test]
+fn close_buttons_on_menus_and_dialogs() {
+    for (name, at) in [
+        ("craft_menu_1280x673.png", (941, 61)),
+        ("market_1280x673.png", (614, 151)),
+        ("pass_popup_1280x673.png", (670, 145)),
+    ] {
+        let r = read(name);
+        let got = r.button(Button::Close).unwrap_or_else(|| panic!("{name}"));
+        assert!(near(got, at, 6), "{name}: {got:?}");
+        assert!(!r.selling() && !r.shop, "{name}: {:?}", r.buttons);
+    }
+    // No X on the sell dialog (its Refuse X isn't a close button) or the shop.
+    for name in [
+        "sell_1280x673.png",
+        "craft_ready_1280x673.png",
+        "tutorial_1280x720.png",
+    ] {
+        assert_eq!(read(name).button(Button::Close), None, "{name}");
+    }
+}
+
+#[test]
+fn market_button_in_the_city() {
+    let r = read("city_market_1280x673.png");
+    assert!(!r.shop);
+    assert!(near(r.button(Button::Market).unwrap(), (142, 475), 6));
+    for name in ["shop_958x1000.png", "market_1280x673.png"] {
+        assert_eq!(read(name).button(Button::Market), None, "{name}");
+    }
+}
+
+#[test]
+fn library_knows_the_new_buttons() {
+    let lib = Library::get();
+    for b in [
+        Button::Sell,
+        Button::Surcharge,
+        Button::Discount,
+        Button::Refuse,
+        Button::Close,
+        Button::CollectCraft,
+        Button::City,
+        Button::Craft,
+        Button::Market,
+        Button::Shop,
+    ] {
+        assert!(lib.knows(b), "{b:?}");
+    }
+    // Not captured yet: the game shows no "craft again" button, and market collecting
+    // needs a sold listing. Restarting crafts stays off until CraftAgain is known.
+    assert!(!lib.knows(Button::CraftAgain));
+    assert!(!lib.knows(Button::CollectMarket));
+}
+
+#[test]
 fn read_accepts_a_raw_frame() {
     let img = fixture("tutorial_1280x720.png");
     let rgba: Vec<u8> = img
@@ -169,8 +318,8 @@ fn brain_with(settings: Settings, known: &'static [Button]) -> Brain {
     Brain::new(settings, move |b| known.contains(&b))
 }
 
-/// What vision can recognize today.
-const TODAY: &[Button] = &[Button::City, Button::Craft];
+/// Vision with only the shop's bottom bar (no sell-dialog, crafting or market templates).
+const BASIC: &[Button] = &[Button::City, Button::Craft];
 /// Everything (sell dialog, crafting and market templates added).
 const ALL: &[Button] = &[
     Button::Sell,
@@ -183,6 +332,7 @@ const ALL: &[Button] = &[
     Button::City,
     Button::Craft,
     Button::Market,
+    Button::Shop,
     Button::CollectMarket,
 ];
 
@@ -196,7 +346,7 @@ fn clicked(a: Action) -> ((u32, u32), String) {
 #[test]
 fn follows_the_tutorial_arrow_to_the_kings_bubble() {
     let r = read("tutorial_1280x720.png");
-    let mut brain = brain_with(Settings::default(), TODAY);
+    let mut brain = brain_with(Settings::default(), BASIC);
     let (at, why) = clicked(brain.decide(&r, Instant::now()));
     assert!(
         near(at, (482, 310), 6),
@@ -208,7 +358,7 @@ fn follows_the_tutorial_arrow_to_the_kings_bubble() {
 #[test]
 fn taps_through_npc_dialogs() {
     let r = read("dialog_1280x673.png");
-    let mut brain = brain_with(Settings::default(), TODAY);
+    let mut brain = brain_with(Settings::default(), BASIC);
     let now = Instant::now();
     let (at, _) = clicked(brain.decide(&r, now));
     assert!(near(at, (926, 481), 8));
@@ -228,7 +378,7 @@ fn taps_through_npc_dialogs() {
 fn does_not_open_customers_it_cannot_serve() {
     // Without sell-dialog templates, clicking a customer would strand the bot in a dialog.
     let r = read("shop_958x1000.png");
-    let mut brain = brain_with(Settings::default(), TODAY);
+    let mut brain = brain_with(Settings::default(), BASIC);
     match brain.decide(&r, Instant::now()) {
         Action::Wait(why) => assert!(why.contains("customer"), "{why}"),
         other => panic!("{other:?}"),
@@ -250,10 +400,115 @@ fn serves_customers_once_it_can() {
 }
 
 #[test]
-fn waits_on_the_city_screen() {
+fn goes_back_to_the_shop_from_the_city() {
     let r = read("city_958x1000.png");
-    let mut brain = brain_with(Settings::default(), TODAY);
-    assert!(matches!(brain.decide(&r, Instant::now()), Action::Wait(_)));
+    let mut brain = brain_with(Settings::default(), BASIC);
+    let (at, why) = clicked(brain.decide(&r, Instant::now()));
+    assert!(near(at, (332, 907), 8), "{at:?}");
+    assert!(why.contains("shop"), "{why}");
+}
+
+/// A brain that knows exactly what the shipped templates can see.
+fn real_brain(settings: Settings) -> Brain {
+    Brain::new(settings, |b| Library::get().knows(b))
+}
+
+#[test]
+fn serves_customers_with_the_shipped_templates() {
+    // The shop screenshot full of customers: they are served, not waited on.
+    let r = read("shop_958x1000.png");
+    let (at, why) = clicked(real_brain(Settings::default()).decide(&r, Instant::now()));
+    assert!(why.contains("customer"), "{why}");
+    assert!(r.bubbles.iter().any(|b| b.center == at));
+}
+
+#[test]
+fn sells_in_a_real_sell_dialog() {
+    // Energy 32%: neither surcharge (80%) nor discount (<25%), so a plain sale.
+    let mut b = real_brain(Settings::default());
+    let (at, why) = clicked(b.decide(&read("sell_1280x673.png"), Instant::now()));
+    assert!(near(at, (605, 319), 6), "{at:?}");
+    assert!(why.contains("Selling"), "{why}");
+    // Energy is low enough to discount when the threshold is above it.
+    let r = Reading {
+        energy_pct: Some(DISCOUNT_BELOW_PCT - 1),
+        ..read("sell_1280x673.png")
+    };
+    let (at, _) = clicked(real_brain(Settings::default()).decide(&r, Instant::now()));
+    assert!(near(at, (610, 209), 6), "discount at {at:?}");
+    // Once discounted (Discount greyed out), it finishes the sale instead of re-clicking it.
+    let r = Reading {
+        energy_pct: Some(DISCOUNT_BELOW_PCT - 1),
+        ..read("sell_discounted_1280x673.png")
+    };
+    let (at, _) = clicked(real_brain(Settings::default()).decide(&r, Instant::now()));
+    assert!(near(at, (605, 319), 6), "sell at {at:?}");
+}
+
+#[test]
+fn turns_away_customers_wanting_out_of_stock_items() {
+    let r = read("sell_out_of_stock_1280x673.png");
+    let mut b = real_brain(Settings::default());
+    let t0 = Instant::now();
+    // Not while the dialog may still be sliding in...
+    assert!(matches!(b.decide(&r, t0), Action::Wait(_)));
+    // ...then Refuse (never Restock, which crafts and can cost gems).
+    let (at, why) = clicked(b.decide(&r, t0 + Duration::from_secs(3)));
+    assert!(near(at, (318, 319), 6), "{at:?}");
+    assert!(why.contains("out of stock"), "{why}");
+}
+
+#[test]
+fn collects_a_real_finished_craft() {
+    let r = read("craft_ready_1280x673.png");
+    let (at, why) = clicked(real_brain(Settings::default()).decide(&r, Instant::now()));
+    assert!(near(at, (846, 477), 6), "{at:?}");
+    assert!(why.contains("craft"), "{why}");
+}
+
+#[test]
+fn closes_menus_and_offers_it_does_not_handle() {
+    for (name, at) in [
+        ("craft_menu_1280x673.png", (941, 61)),
+        // An event pass offer: the X, never the gem "Unlock" button.
+        ("pass_popup_1280x673.png", (670, 145)),
+    ] {
+        let (got, why) =
+            clicked(real_brain(Settings::default()).decide(&read(name), Instant::now()));
+        assert!(near(got, at, 6), "{name}: {got:?} ({why})");
+    }
+}
+
+#[test]
+fn visits_the_market_through_real_screens() {
+    let t0 = Instant::now();
+    let mut b = real_brain(Settings::default());
+    // Shop with nobody waiting, level 30: off to the city...
+    let shop = Reading {
+        size: (967, 508),
+        shop: true,
+        shop_level: Some(30),
+        buttons: vec![(Button::City, (29, 475)), (Button::Craft, (909, 476))],
+        ..Reading::default()
+    };
+    let (at, why) = clicked(b.decide(&shop, t0));
+    assert_eq!(at, (29, 475), "{why}");
+    assert!(why.contains("market"), "{why}");
+    // ...into the market...
+    let (at, _) = clicked(b.decide(
+        &read("city_market_1280x673.png"),
+        t0 + Duration::from_secs(3),
+    ));
+    assert!(near(at, (142, 475), 6), "{at:?}");
+    // ...and, with nothing to collect, closed again.
+    let (at, _) = clicked(b.decide(&read("market_1280x673.png"), t0 + Duration::from_secs(6)));
+    assert!(near(at, (614, 151), 6), "{at:?}");
+    // ...then back to the shop.
+    let (at, why) = clicked(b.decide(
+        &read("city_market_1280x673.png"),
+        t0 + Duration::from_secs(9),
+    ));
+    assert!(near(at, (29, 475), 6), "{at:?} ({why})");
 }
 
 // ---- decisions on synthetic readings ---------------------------------------------------
@@ -349,7 +604,7 @@ fn collects_finished_crafts_then_restarts_crafting() {
 
 #[test]
 fn crafting_errand_needs_templates_for_every_screen() {
-    let mut b = brain_with(Settings::default(), TODAY);
+    let mut b = brain_with(Settings::default(), BASIC);
     let shop = Reading {
         size: (960, 540),
         shop: true,
@@ -395,7 +650,7 @@ fn market_only_at_the_configured_level() {
         buttons: vec![(Button::City, (29, 507)), (Button::Craft, (902, 508))],
         ..Reading::default()
     };
-    let market = &[Button::City, Button::Market, Button::Close];
+    let market = &[Button::City, Button::Market, Button::Close, Button::Shop];
     let s = Settings {
         market_level: 10,
         ..Settings::default()

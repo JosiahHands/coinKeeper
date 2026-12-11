@@ -67,6 +67,28 @@ pub fn launch(install: &GameInstall) -> Result<(), String> {
     }
 }
 
+/// Force-close a frozen game so [`launch`] can start it fresh. Waits up to 10 s for it to exit.
+pub fn close() -> Result<(), String> {
+    if !is_running() {
+        return Ok(());
+    }
+    let status = if cfg!(windows) {
+        Command::new("taskkill")
+            .args(["/F", "/IM", "ShopTitan.exe"])
+            .status()
+    } else {
+        Command::new("pkill").args(["-f", "ShopTitan"]).status()
+    };
+    status.map_err(|e| format!("Couldn't close the frozen game ({e})."))?;
+    for _ in 0..20 {
+        if !is_running() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    Err("The frozen game didn't close; close Shop Titans yourself and press Start.".into())
+}
+
 /// True if a Shop Titans process is running (including one Steam is still starting).
 pub fn is_running() -> bool {
     imp::is_running()

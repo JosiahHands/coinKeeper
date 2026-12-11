@@ -447,9 +447,10 @@ impl App {
             .show(ui, |ui| {
                 row(
                     ui,
-                    "Colour tolerance",
-                    "How different (0-255 per colour channel) a pixel may be and still match. \
-                     Raise it if the bot misses buttons, lower it if it clicks wrong things.",
+                    "Frozen-screen tolerance",
+                    "How much (0-255 per colour channel) a pixel may flicker while the game still \
+                     counts as frozen, for \"Restart the game if stuck\". Raise it if animations \
+                     stop the game from ever counting as stuck.",
                     egui::DragValue::new(&mut s.pixel_tolerance).range(0..=128),
                 );
             });

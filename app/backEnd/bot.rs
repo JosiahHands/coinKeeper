@@ -183,12 +183,13 @@ fn play(settings: &Settings, ctl: &Ctl) -> Result<(), BotStatus> {
         };
         let now = Instant::now();
         if stuck.frozen(&frame, now) {
-            // Nothing on screen has moved for a long time: re-attach, relaunching if the
-            // game is gone.
+            // Nothing on screen has moved for a long time: close the game and start it again
+            // (connect() relaunches it once it's gone).
             ctl.set(BotStatus::Running(
-                "The game looks frozen; reconnecting".into(),
+                "The game looks frozen; restarting it".into(),
             ));
             drop(screen);
+            game::close().map_err(BotStatus::Error)?;
             screen = connect(settings, ctl)?;
             stuck = Stuck::new(settings);
             continue;
@@ -313,6 +314,9 @@ pub const DISCOUNT_BELOW_PCT: u8 = 25;
 const CLICK_COOLDOWN: Duration = Duration::from_secs(6);
 /// Advance a tutorial text box that has no arrow after it has sat this long.
 const TEXT_ADVANCE_AFTER: Duration = Duration::from_secs(6);
+/// A customer dialog without Sell (the item is out of stock; it offers Restock instead) is
+/// refused once it has shown this long, so a dialog still sliding in isn't refused.
+const REFUSE_AFTER: Duration = Duration::from_secs(2);
 /// Give up on a multi-screen errand when its next screen doesn't show up in this long.
 const ERRAND_STEP_TIMEOUT: Duration = Duration::from_secs(12);
 /// How often to check the crafting menu and the market.
@@ -324,7 +328,7 @@ fn text_box(size: (u32, u32)) -> (u32, u32) {
     ((size.0 / 2).saturating_sub(1), 73)
 }
 
-/// A trip through several screens, e.g. City -> Market -> Collect -> Close.
+/// A trip through several screens, e.g. City -> Market -> Collect -> Close -> Shop.
 #[derive(Clone, Debug, PartialEq)]
 struct Errand {
     name: &'static str,
@@ -370,6 +374,7 @@ const VISIT_MARKET: &[Step] = &[
         repeat: true,
     },
     step(Button::Close),
+    step(Button::Shop),
 ];
 
 /// The decision maker. Holds just enough memory to avoid hammering one spot and to
@@ -380,6 +385,8 @@ pub struct Brain {
     recent: Vec<((u32, u32), Instant)>,
     errand: Option<Errand>,
     text_since: Option<Instant>,
+    /// Since when a customer dialog without Sell has been showing.
+    no_sell_since: Option<Instant>,
     last_craft: Option<Instant>,
     last_market: Option<Instant>,
     craft_wanted: bool,
@@ -395,6 +402,7 @@ impl Brain {
             recent: Vec::new(),
             errand: None,
             text_since: None,
+            no_sell_since: None,
             last_craft: None,
             last_market: None,
             craft_wanted: false,
@@ -439,11 +447,13 @@ impl Brain {
             );
         }
 
-        // 1. A customer is at the counter: sell, surcharge or discount.
+        // 1. A customer is at the counter: sell, surcharge or discount (or turn them away
+        //    when what they want is out of stock).
         if r.selling() {
             self.errand = None;
-            return self.serve(r);
+            return self.serve(r, now);
         }
+        self.no_sell_since = None;
 
         // 2. Finished crafts: collect, then craft again.
         if let Some(at) = r.button(Button::CollectCraft) {
@@ -540,6 +550,13 @@ impl Brain {
             return click(at, "Closing a dialog");
         }
 
+        // 8b. In the city with nothing to do there: back to the shop, where the work is.
+        if let Some(at) = r.button(Button::Shop)
+            && !self.cooling(at, now)
+        {
+            return click(at, "Going back to the shop");
+        }
+
         // 9. Tutorial text with nothing to point at: tap it to read on.
         if r.tutorial_text {
             let since = *self.text_since.get_or_insert(now);
@@ -560,7 +577,22 @@ impl Brain {
     }
 
     /// Choose how to sell to the customer in the open sell dialog.
-    fn serve(&self, r: &Reading) -> Action {
+    fn serve(&mut self, r: &Reading, now: Instant) -> Action {
+        if r.button(Button::Sell).is_none() {
+            // Out of stock: the dialog offers Restock (which crafts, possibly for gems)
+            // instead of Sell. Never restock; turn the customer away.
+            let since = *self.no_sell_since.get_or_insert(now);
+            return match r.button(Button::Refuse) {
+                Some(at) if now.duration_since(since) >= REFUSE_AFTER && !self.cooling(at, now) => {
+                    Action::Click {
+                        at,
+                        why: "Turning away a customer whose item is out of stock".into(),
+                    }
+                }
+                _ => Action::Wait("A customer wants something out of stock".into()),
+            };
+        }
+        self.no_sell_since = None;
         let threshold = self.settings.surcharge_at_energy_pct;
         let energy = r.energy_pct;
         let (button, why) = match energy {

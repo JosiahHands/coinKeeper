@@ -1,6 +1,6 @@
 # coinKeeper
 
-coinKeeper plays Shop Titans for you. Open it, pick your settings, press **Start**. It launches the game (Steam or a local copy), watches the screen and clicks for you: selling, surcharging, crafting and, once you unlock it, the market. **Background** mode lets you keep using your PC while it plays; **Idle** mode plays only while you're away. Settings have a **Basic** tab and an **Advanced** tab.
+coinKeeper plays Shop Titans for you. Open it, pick your settings, press **Start**. It launches the game (Steam or a local copy), watches the screen and clicks for you: serving customers (sell, surcharge, discount), collecting finished crafts and, once you unlock it, visiting the market. Starting new crafts isn't automated yet. It plays in **Idle** mode: only while you're away from the mouse and keyboard, pausing the moment you come back. (**Background** mode, which plays while you keep using your PC, is greyed out for now: Shop Titans ignores clicks sent to it in the background.) Settings have a **Basic** tab and an **Advanced** tab.
 
 > Botting is against Shop Titans' terms of service and can get your account banned. Use at your own risk.
 
@@ -30,7 +30,7 @@ Windows (PowerShell):
 irm https://github.com/JosiahHands/coinKeeper/releases/latest/download/install.ps1 | iex
 ```
 
-**Updates** happen in the app. By default it tells you when one is out and you click to install; turn on **Install updates automatically** at the bottom of the window to skip that (it then restarts itself when the bot isn't playing). The `.deb` installs system-wide, so on Linux the in-app updater only works for the one-line install; with the `.deb`, install the new one from the release page.
+**Updates** happen in the app. By default it tells you when one is out and you click to install; turn on **Install updates automatically** at the bottom of the window to skip that (it then restarts itself when the bot isn't playing). The `.deb` installs system-wide, so on Linux the in-app updater only works for the one-line install; with the `.deb`, install the new one from the release page. Because builds aren't signed yet, macOS may ask you to allow Screen Recording and Accessibility again after an update.
 
 ## Developers
 

@@ -26,6 +26,8 @@ pub struct Release {
     pub page_url: String,
     /// Download URL of this platform's binary; `None` if the release has none for us.
     pub download_url: Option<String>,
+    /// Download URL of the release's `SHA256SUMS.txt`, which every download is checked against.
+    pub sums_url: Option<String>,
 }
 
 /// Name of the bare-binary release asset for the platform this build targets.
@@ -85,6 +87,22 @@ pub fn install(release: &Release) -> Result<(), String> {
     if !looks_like_executable(&bytes) {
         return Err("The download wasn't a valid program; try again later.".into());
     }
+    let sums_url = release
+        .sums_url
+        .as_deref()
+        .ok_or("This release has no checksums, so it wasn't installed.")?;
+    let sums = agent()
+        .get(sums_url)
+        .call()
+        .map_err(|e| format!("Download failed: {e}"))?
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("Download failed: {e}"))?;
+    if expected_sha256(&sums, asset_name()) != Some(sha256_hex(&bytes)) {
+        return Err(
+            "The download didn't match the release's checksum, so it wasn't installed.".into(),
+        );
+    }
 
     let tmp = std::env::temp_dir().join(format!(
         "coinkeeper-update-{}-{}",
@@ -97,7 +115,7 @@ pub fn install(release: &Release) -> Result<(), String> {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
     }
-    let result = self_replace::self_replace(&tmp).map_err(|e| {
+    let result = replace_exe(&tmp).map_err(|e| {
         format!(
             "Couldn't replace {}: {e}. If coinKeeper was installed system-wide, \
              install v{} from {}",
@@ -110,6 +128,45 @@ pub fn install(release: &Release) -> Result<(), String> {
     });
     let _ = std::fs::remove_file(&tmp);
     result
+}
+
+/// Swap `new` in for the running executable without ever leaving the install without one.
+/// Windows: copy next to the exe first (fails cleanly on a full disk), then rename the running
+/// exe aside and the new one into place, rolling back if the second rename fails. The old
+/// copy is deleted by [`cleanup_old`] on the next start.
+#[cfg(windows)]
+fn replace_exe(new: &std::path::Path) -> std::io::Result<()> {
+    let exe = exe_path().map_err(std::io::Error::other)?;
+    let staged = exe.with_extension("new.exe");
+    let old = exe.with_extension("old.exe");
+    std::fs::copy(new, &staged)?;
+    let _ = std::fs::remove_file(&old);
+    if let Err(e) = std::fs::rename(&exe, &old) {
+        let _ = std::fs::remove_file(&staged);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&staged, &exe) {
+        let _ = std::fs::rename(&old, &exe);
+        let _ = std::fs::remove_file(&staged);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Unix: `self_replace` copies next to the exe and renames over it atomically.
+#[cfg(not(windows))]
+fn replace_exe(new: &std::path::Path) -> std::io::Result<()> {
+    self_replace::self_replace(new)
+}
+
+/// Remove the previous version left behind by a Windows update. Safe to call at every start;
+/// it quietly does nothing if there's nothing to remove or the old copy is still running.
+pub fn cleanup_old() {
+    if cfg!(windows)
+        && let Ok(exe) = exe_path()
+    {
+        let _ = std::fs::remove_file(exe.with_extension("old.exe"));
+    }
 }
 
 /// Start a fresh copy of the (just updated) app. The caller should then exit.
@@ -138,16 +195,35 @@ pub fn parse_release(json: &str) -> Result<Release, String> {
     }
     let r: GhRelease =
         serde_json::from_str(json).map_err(|e| format!("Unexpected release info: {e}"))?;
+    let url_of = |name: &str| {
+        r.assets
+            .iter()
+            .find(|a| a.name == name)
+            .map(|a| a.browser_download_url.clone())
+    };
     Ok(Release {
         version: r.tag_name.trim_start_matches('v').to_string(),
+        download_url: url_of(asset_name()),
+        sums_url: url_of("SHA256SUMS.txt"),
         notes: r.body.unwrap_or_default(),
         page_url: r.html_url,
-        download_url: r
-            .assets
-            .into_iter()
-            .find(|a| a.name == asset_name())
-            .map(|a| a.browser_download_url),
     })
+}
+
+/// The lowercase hex SHA-256 listed for `file` in `sha256sum` output (`<hash>  <name>`).
+pub fn expected_sha256(sums: &str, file: &str) -> Option<String> {
+    sums.lines().find_map(|line| {
+        let (hash, name) = line.trim().split_once(char::is_whitespace)?;
+        (name.trim().trim_start_matches('*') == file).then(|| hash.to_ascii_lowercase())
+    })
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// True if `candidate` (e.g. `v1.2.0`) is a higher `major.minor.patch` than `current`.
