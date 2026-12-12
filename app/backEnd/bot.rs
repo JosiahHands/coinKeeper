@@ -581,7 +581,26 @@ const UI_SETTLE: Duration = Duration::from_millis(250);
 /// Act on a screen whose buttons keep moving after this long anyway.
 const MAX_UNSTABLE: Duration = Duration::from_millis(600);
 /// An energy reading stands in for a frame whose counter didn't read for this long.
-const ENERGY_FRESH: Duration = Duration::from_secs(3);
+pub const ENERGY_FRESH: Duration = Duration::from_secs(3);
+
+/// The energy to act on: `read` (this frame's own reading, which also becomes `seen`, the last
+/// real one), else the last real one while still [`ENERGY_FRESH`]. A stand-in is never taken
+/// for a reading, so it runs out.
+pub fn recent_energy(
+    read: Option<u8>,
+    seen: &mut Option<(u8, Instant)>,
+    now: Instant,
+) -> Option<u8> {
+    match read {
+        Some(e) => {
+            *seen = Some((e, now));
+            Some(e)
+        }
+        None => seen
+            .filter(|&(_, t)| now.duration_since(t) < ENERGY_FRESH)
+            .map(|(e, _)| e),
+    }
+}
 
 /// A click sent, waiting for the game to show it noticed.
 struct Pending {
@@ -841,20 +860,13 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
             // Nothing moved at all: the UI is as still as it gets.
             last.take().map(|(_, r)| r).unwrap_or_default()
         };
+        // Kept as read: a still frame reuses it, and only a real reading of the energy counter
+        // may count as a fresh one below.
+        last = Some((thumb.clone(), reading.clone()));
         // A counter that didn't read on this frame (mid-animation, a misread): the one read a
         // moment ago, so a sale isn't priced as if energy were unknown.
-        match reading.energy_pct {
-            Some(e) => energy_seen = Some((e, seen_at)),
-            None => {
-                if let Some((e, t)) = energy_seen
-                    && seen_at.duration_since(t) < ENERGY_FRESH
-                {
-                    reading.energy_pct = Some(e);
-                }
-            }
-        }
+        reading.energy_pct = recent_energy(reading.energy_pct, &mut energy_seen, seen_at);
         brain.observe(&reading);
-        last = Some((thumb.clone(), reading.clone()));
         live.offer(ctl, &frame);
         let settled = seen_at.duration_since(ui_since) >= UI_SETTLE;
         let restless = moving_since.is_some_and(|t| seen_at.duration_since(t) >= MAX_UNSTABLE);
@@ -930,8 +942,17 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                     }
                 }
                 let (x, y) = to_window(at, reading.size, &frame, &mut rng);
-                let recheck = Recheck::new(&frame, &reading, hud, at);
-                match press(&mut screen, ctl, (x, y), &recheck) {
+                // A build is paid for only if the settings, as they are at the press (they may
+                // have changed during the wait), still want it, and a fresh frame reads the same.
+                let spend = brain.spending();
+                let recheck = Recheck::new(&frame, &reading, hud, at).spending(spend);
+                let still_wanted = || match spend {
+                    Some(sp) if !ctl.settings().1.build_wants(sp.task, sp.price, sp.gold) => {
+                        Err("the building settings changed".to_string())
+                    }
+                    _ => Ok(()),
+                };
+                match press(&mut screen, ctl, (x, y), &recheck, &still_wanted) {
                     Err(Press::Stopped) => break,
                     Err(Press::ModeChanged) => {
                         // Nothing was pressed; the next step re-attaches in the new mode and
@@ -943,7 +964,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                         // Something else is at the spot now: read the screen again, leave the
                         // spot alone for a moment and drop any errand that led here. (Routine
                         // while the screen animates; only gems there are worth a log line.)
-                        if e == COSTLY_HELD {
+                        if e == COSTLY_HELD || spend.is_some() {
                             brain.held(at, Instant::now());
                             ctl.log(format!("Held back a click ({why}): {e}"));
                         } else {
@@ -1047,18 +1068,19 @@ enum Press {
 /// costly there. Every click goes through here.
 ///
 /// [`Screen::click_checked`] asks whether to call the click off until the press (also while it
-/// waits for the user's mouse to be still) and runs `recheck` on a frame captured right before
-/// pressing.
+/// waits for the user's mouse to be still) and runs `still_wanted`, then `recheck` on a frame
+/// captured, right before pressing.
 fn press<W: GameWindow>(
     screen: &mut W,
     ctl: &Ctl,
     xy: (u32, u32),
     recheck: &Recheck,
+    still_wanted: &dyn Fn() -> Result<(), String>,
 ) -> Result<(), Press> {
     let mode = screen.mode();
     let cancel = || ctl.stopped() || ctl.mode_changed(mode);
     let mut held = None;
-    let mut check = |fresh: &Frame| match recheck.check(fresh) {
+    let mut check = |fresh: &Frame| match still_wanted().and_then(|()| recheck.check(fresh)) {
         Ok(()) => true,
         Err(why) => {
             held = Some(why);
@@ -1436,9 +1458,18 @@ pub struct Recheck {
     /// What vision saw at the spot, and where.
     target: Option<(String, vision::Rect)>,
     patch: vision::Image,
+    /// A build being paid for: the fresh frame must show the same price, and gold that agrees.
+    spend: Option<Spend>,
 }
 
 impl Recheck {
+    /// The click pays for `spend` (see [`Brain::spending`]): also held back unless the fresh
+    /// frame reads the same price and about the same gold (a second, independent reading of
+    /// both, so a misread on the frame decided on is never paid for).
+    pub fn spending(self, spend: Option<Spend>) -> Self {
+        Self { spend, ..self }
+    }
+
     /// `at` in the work space of `frame`, the frame the click was decided on, as `reading`
     /// (read with the HUD at size `hud`) saw it.
     pub fn new(frame: &Frame, reading: &Reading, hud: f32, at: (u32, u32)) -> Self {
@@ -1455,6 +1486,7 @@ impl Recheck {
             hud,
             target,
             patch: work_crop(frame, size, Self::area(at, RECHECK_HALF)),
+            spend: None,
         }
     }
 
@@ -1471,11 +1503,21 @@ impl Recheck {
         if vision::costly_at(&piece, (self.at.0 - around.x, self.at.1 - around.y)) {
             return Err(COSTLY_HELD.into());
         }
-        if let Some((label, rect)) = &self.target {
-            let r = vision::Library::get().read(&Canvas::from_frame_hud(frame, self.hud));
-            if r.size != self.size {
-                return Err("the window changed size".into());
+        let fresh = (self.target.is_some() || self.spend.is_some())
+            .then(|| vision::Library::get().read(&Canvas::from_frame_hud(frame, self.hud)));
+        if fresh.as_ref().is_some_and(|r| r.size != self.size) {
+            return Err("the window changed size".into());
+        }
+        if let (Some(spend), Some(r)) = (self.spend, &fresh) {
+            let price = r.upgrade.and_then(|u| u.1).or(r.expand_price);
+            if price != Some(spend.price) {
+                return Err(format!("the price no longer reads {} gold", spend.price));
             }
+            if !r.gold.is_some_and(|g| gold_agrees(g, spend.gold)) {
+                return Err("the gold on hand no longer reads the same".into());
+            }
+        }
+        if let (Some((label, rect)), Some(r)) = (&self.target, &fresh) {
             let (cx, cy) = rect.center();
             let still = r.seen.iter().any(|(l, q)| {
                 let (qx, qy) = q.center();
@@ -1976,6 +2018,43 @@ struct BuildTrip {
     looked: u32,
 }
 
+/// A build the brain decided to pay for: what, its price, and the gold it saw on hand. The
+/// main loop checks it again right before the press (see [`Brain::spending`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spend {
+    pub task: BuildTask,
+    pub price: u64,
+    pub gold: u64,
+}
+
+/// The gold counter as far as building trusts it: a reading counts once the one before it
+/// agrees (within [`GOLD_AGREE_PCT`]), so a misread digit ("2.98M" read as "29.8M") on one
+/// frame is never spent from.
+#[derive(Clone, Copy, Debug, Default)]
+struct GoldWatch {
+    last: Option<u64>,
+    sure: Option<u64>,
+}
+
+const GOLD_AGREE_PCT: u64 = 5;
+
+/// Readings `a` and `b` of the gold counter agree.
+pub fn gold_agrees(a: u64, b: u64) -> bool {
+    a.abs_diff(b) <= a.max(b) * GOLD_AGREE_PCT / 100
+}
+
+impl GoldWatch {
+    fn see(&mut self, gold: Option<u64>) {
+        let Some(g) = gold else {
+            return;
+        };
+        if self.last.is_some_and(|l| gold_agrees(l, g)) {
+            self.sure = Some(g);
+        }
+        self.last = Some(g);
+    }
+}
+
 /// The brain's "not before" timers (and when the market was last visited).
 #[derive(Clone, Copy, Debug)]
 enum Timer {
@@ -2083,14 +2162,15 @@ pub struct Brain {
     /// Surcharge or Discount didn't change the open dialog's price: just Sell.
     plain_price: bool,
     /// Building (see [`Brain::build`]): the look under way, not before these, spots on the
-    /// shop floor that opened a piece of furniture (and its kind), and the gold the last
-    /// build click is to spend, then did ([`Brain::take_spent`]).
+    /// shop floor that opened a piece of furniture (and its kind), the build the last click
+    /// is to pay for, the gold it then did spend ([`Brain::take_spent`]), and the gold on hand.
     build: Option<BuildTrip>,
     upgrade_next: Option<Instant>,
     expand_next: Option<Instant>,
     furniture_at: Vec<((u32, u32), Furniture)>,
-    spending: Option<u64>,
+    spending: Option<Spend>,
     spent: Option<u64>,
+    gold: GoldWatch,
 }
 
 impl Brain {
@@ -2131,6 +2211,7 @@ impl Brain {
             furniture_at: Vec::new(),
             spending: None,
             spent: None,
+            gold: GoldWatch::default(),
         }
     }
 
@@ -2138,6 +2219,14 @@ impl Brain {
     /// `Upgrade` / `Expand`). Taken once.
     pub fn take_spent(&mut self) -> Option<u64> {
         self.spent.take()
+    }
+
+    /// The build the click just decided on is to pay for (an `Upgrade` or `Expand` click):
+    /// right before pressing, the caller checks it still holds (the settings may have changed
+    /// while the click waited, see [`Settings::build_wants`]) and that a fresh frame shows the
+    /// same price and gold ([`Recheck::spending`]).
+    pub fn spending(&self) -> Option<Spend> {
+        self.spending
     }
 
     /// A click the game reacted to that got its thing done (a sale, a collect...), to count;
@@ -2165,6 +2254,7 @@ impl Brain {
         }
         self.tapped_bubble = None;
         self.decided = None;
+        self.spending = None;
     }
 
     /// The click decided on for `at` was held back (the spot changed, or something costly is
@@ -2183,6 +2273,7 @@ impl Brain {
         self.errand_undo = None;
         self.tapped_bubble = None;
         self.decided = None;
+        self.spending = None;
         self.recent.push((at, now));
     }
 
@@ -2234,6 +2325,7 @@ impl Brain {
     /// [`Brain::decide`] doesn't see): note a customer's dialog going away after Sell, however
     /// briefly, before the next customer's opens.
     pub fn observe(&mut self, r: &Reading) {
+        self.gold.see(r.gold);
         if let Some(a) = &mut self.attempt
             && (!r.selling() || a.paid(r))
         {
@@ -2366,7 +2458,7 @@ impl Brain {
             self.next_customer();
         }
         if matches!(a.intent, Intent::Upgrade | Intent::Expand) {
-            self.spent = self.spending.take();
+            self.spent = self.spending.take().map(|s| s.price);
         }
         self.done = Some(a.intent);
     }
@@ -2859,13 +2951,13 @@ impl Brain {
                 self.furniture_at.insert(0, (spot, kind));
             }
             if let (Some(price), Some(gold), Some(at)) =
-                (price, r.gold, r.button(Button::UpgradeGold))
+                (price, self.gold_on_hand(r), r.button(Button::UpgradeGold))
                 && self.settings.build_wants(task, price, gold)
                 && !self.cooling(at, now)
             {
                 self.build = None;
                 self.arm(Timer::Upgrade, Some(now + UPGRADE_EVERY));
-                self.spending = Some(price);
+                self.spending = Some(Spend { task, price, gold });
                 return click(
                     at,
                     format!("Upgrading {} for {price} gold", kind_name(kind)),
@@ -2901,11 +2993,15 @@ impl Brain {
             let ours = self.build.take().is_some_and(|t| t.expand);
             self.errand = None;
             if ours
-                && let (Some(gold), Some(at)) = (r.gold, r.button(Button::ExpandGold))
+                && let (Some(gold), Some(at)) = (self.gold_on_hand(r), r.button(Button::ExpandGold))
                 && self.settings.build_wants(BuildTask::Expand, price, gold)
                 && !self.cooling(at, now)
             {
-                self.spending = Some(price);
+                self.spending = Some(Spend {
+                    task: BuildTask::Expand,
+                    price,
+                    gold,
+                });
                 return click(
                     at,
                     format!("Expanding the shop for {price} gold"),
@@ -2997,6 +3093,13 @@ impl Brain {
             "Looking for furniture to upgrade".into(),
             Intent::Navigate,
         )
+    }
+
+    /// The gold to build with: this frame's reading, when it agrees with the trusted one
+    /// ([`GoldWatch`]), and the lower of the two.
+    fn gold_on_hand(&self, r: &Reading) -> Option<u64> {
+        let (now, sure) = (r.gold?, self.gold.sure?);
+        gold_agrees(now, sure).then_some(now.min(sure))
     }
 
     /// The `n`th place to tap to find a piece of furniture: spots that opened one of a kind
@@ -5183,9 +5286,16 @@ pub mod vision {
                 r.seen.push(("FurnitureComplete".into(), bar));
             }
             let price = |b: Button| {
+                // The row under the label, a third wider on each side (a long price is wider
+                // than its label; the gem button's price sits well clear of that).
                 let (_, label) = found.iter().find(|(k, _)| *k == b)?.1;
-                let row = Rect::new(label.x, label.y + label.h, label.w, label.h + 8);
-                parse_amount(&self.text(c, row.clamp(c.size().0, c.size().1)))
+                let row = Rect::new(
+                    label.x.saturating_sub(label.w / 3),
+                    label.y + label.h,
+                    label.w * 5 / 3,
+                    label.h + 8,
+                );
+                parse_price(&self.text(c, row.clamp(c.size().0, c.size().1)))
             };
             if let Some(kind) = kind
                 && r.button(Button::UpgradeGold).is_some()
@@ -5868,6 +5978,30 @@ pub mod vision {
         let v: f64 = num.parse().ok()?;
         (v >= 0.0).then(|| (v * mult).round() as u64)
     }
+
+    /// A gold price as the game writes it under a buy button: "500", "2,500", "1,250,000". Only
+    /// well-formed and plausible ones: a price cut short or with a digit lost ("1,250,0",
+    /// "1,25,000") reads as nothing rather than as a smaller price.
+    pub fn parse_price(s: &str) -> Option<u64> {
+        let mut groups = s.split(',');
+        let first = groups.next()?;
+        let ok = |g: &str, len: std::ops::RangeInclusive<usize>| {
+            len.contains(&g.len()) && g.bytes().all(|b| b.is_ascii_digit())
+        };
+        // Up to 4 digits ungrouped ("2500" with its comma missed); else groups of 3.
+        let rest: Vec<&str> = groups.collect();
+        let well_formed = if rest.is_empty() {
+            ok(first, 1..=4)
+        } else {
+            ok(first, 1..=3) && !first.starts_with('0') && rest.iter().all(|g| ok(g, 3..=3))
+        };
+        let v: u64 = s.replace(',', "").parse().ok().filter(|_| well_formed)?;
+        (PRICE_MIN..=PRICE_MAX).contains(&v).then_some(v)
+    }
+
+    /// No furniture upgrade or expansion costs less, or more, than this much gold.
+    const PRICE_MIN: u64 = 100;
+    const PRICE_MAX: u64 = 1_000_000_000;
 
     /// Threads used to read one frame (the game itself needs CPU too).
     const WORKERS: usize = 8;
