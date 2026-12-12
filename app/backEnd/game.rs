@@ -834,6 +834,7 @@ pub mod screen {
         use super::{Frame, GAME_CLOSED, Guard, NOT_RUNNING};
         use crate::types::PlayMode;
         use std::cell::Cell;
+        use std::sync::atomic::{AtomicU64, Ordering};
         use std::sync::{Arc, Condvar, Mutex, mpsc};
         use std::time::{Duration, Instant};
         use windows::Foundation::TypedEventHandler;
@@ -1781,8 +1782,12 @@ pub mod screen {
         const WM_HOOKS_IN: u32 = WM_APP + 1;
         const WM_HOOKS_OUT: u32 = WM_APP + 2;
 
-        /// How many requests the hook thread has handled, and whether both hooks are in now.
+        /// The number of the last request the hook thread handled (see [`HOOKS_ASKED`]), and
+        /// whether both hooks are in now.
         static HOOKS_DONE: (Mutex<(u64, bool)>, Condvar) = (Mutex::new((0, false)), Condvar::new());
+        /// Numbers each request to the hook thread, so a late answer to an earlier one (that
+        /// timed out) is never taken for the answer to a later one.
+        static HOOKS_ASKED: AtomicU64 = AtomicU64::new(0);
 
         /// The thread that owns the [`hold_user_mouse`] and [`hold_user_keys`] hooks and pumps
         /// messages for them (a low-level hook runs on the installing thread, which must not
@@ -1804,7 +1809,10 @@ pub mod screen {
                     let mut msg = MSG::default();
                     // Make sure the thread has a message queue before anyone posts to it.
                     let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
-                    let _ = tx.send(GetCurrentThreadId());
+                    if tx.send(GetCurrentThreadId()).is_err() {
+                        // Started too late: nobody knows this thread, so nobody would end it.
+                        return;
+                    }
                     let module = GetModuleHandleW(None).ok().map(HINSTANCE::from);
                     let mut hooks = Vec::new();
                     while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
@@ -1834,7 +1842,7 @@ pub mod screen {
                         }
                         let (m, cv) = &HOOKS_DONE;
                         let mut done = lock(m);
-                        *done = (done.0 + 1, hooks.len() == 2);
+                        *done = (msg.wParam.0 as u64, hooks.len() == 2);
                         cv.notify_all();
                     }
                 })
@@ -1852,9 +1860,9 @@ pub mod screen {
             let id = hook_thread()?;
             let (m, cv) = &HOOKS_DONE;
             let done = lock(m);
-            let want = done.0 + 1;
+            let want = HOOKS_ASKED.fetch_add(1, Ordering::SeqCst) + 1;
             // SAFETY: posting to our own thread, which has a message queue.
-            unsafe { PostThreadMessageW(id, msg, WPARAM(0), LPARAM(0)) }
+            unsafe { PostThreadMessageW(id, msg, WPARAM(want as usize), LPARAM(0)) }
                 .map_err(|e| format!("Couldn't reach the input watcher: {e}"))?;
             let (done, _) = cv
                 .wait_timeout_while(done, Duration::from_secs(2), |d| d.0 < want)
