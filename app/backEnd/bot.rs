@@ -850,7 +850,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
             s.fps = rate.per_sec();
             s.energy_pct = reading.energy_pct.or(s.energy_pct);
             s.shop_level = reading.shop_level.or(s.shop_level);
-            s.gold = reading.gold.or(s.gold);
+            s.see_gold(reading.gold);
             s.gems = reading.gems.or(s.gems);
         });
 
@@ -1517,7 +1517,7 @@ impl Intent {
 }
 
 /// Default for [`Settings::discount_below_energy_pct`]: discount while energy is below this %.
-pub const DISCOUNT_BELOW_PCT: u8 = 25;
+pub const DISCOUNT_BELOW_PCT: u8 = 10;
 /// Don't click the same spot again for this long unless the game reacted to the last click
 /// there (see [`Brain::reacted`]).
 const CLICK_COOLDOWN: Duration = Duration::from_secs(6);

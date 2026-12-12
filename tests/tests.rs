@@ -82,6 +82,374 @@ mod settings {
             assert!(!STOP_HOTKEYS[..i].contains(key), "{key} listed twice");
         }
     }
+
+    #[test]
+    fn reset_to_default_keeps_the_game_and_auto_choices() {
+        use coinkeeper::types::{AutoScope, Tuning};
+        let scope = AutoScope {
+            timing: false,
+            ..AutoScope::FULL
+        };
+        let mut s = Settings {
+            mode: PlayMode::Idle,
+            game_path: Some("D:/Games/ShopTitan.exe".into()),
+            setup_done: true,
+            auto_update: true,
+            surcharge_at_energy_pct: 95,
+            discount_below_energy_pct: 60,
+            use_market: false,
+            click_delay_ms: 999,
+            idle_after_secs: 900,
+            tuning: Tuning::Auto,
+            auto_every_mins: 240,
+            auto_scope: scope,
+            ..Settings::default()
+        };
+        s.reset_to_default();
+        let d = Settings::default();
+        assert_eq!(
+            (s.surcharge_at_energy_pct, s.discount_below_energy_pct),
+            (d.surcharge_at_energy_pct, d.discount_below_energy_pct)
+        );
+        assert_eq!(
+            (s.use_market, s.click_delay_ms),
+            (d.use_market, d.click_delay_ms)
+        );
+        assert_eq!(s.idle_after_secs, d.idle_after_secs);
+        assert_eq!(s.mode, PlayMode::Idle);
+        assert!(s.game_path.is_some() && s.setup_done && s.auto_update);
+        assert_eq!(
+            (s.tuning, s.auto_every_mins, s.auto_scope),
+            (Tuning::Auto, 240, scope)
+        );
+    }
+
+    #[test]
+    fn defaults_start_manual_with_full_access_for_auto() {
+        use coinkeeper::types::{AUTO_EVERY_MINS, Tuning};
+        let d = Settings::default();
+        assert_eq!(d.tuning, Tuning::Manual);
+        assert!(d.auto_scope.is_full());
+        assert!(AUTO_EVERY_MINS.contains(&d.auto_every_mins));
+        // Surcharging spends energy before a full bar wastes what comes in; discounts only as
+        // a floor, well under it.
+        assert!(d.discount_below_energy_pct < d.surcharge_at_energy_pct);
+        let old: Settings = toml::from_str("surcharge_at_energy_pct = 70").unwrap();
+        assert_eq!(old.tuning, Tuning::Manual);
+        assert!(old.auto_scope.is_full());
+    }
+}
+
+mod stats {
+    use coinkeeper::stats::{self, History, Knob, Metric, Outcome, SAMPLE_SECS};
+    use coinkeeper::types::{AutoScope, BotStats, Settings, Tuning};
+
+    #[test]
+    fn student_t_tail_matches_tables() {
+        // Cauchy (1 degree of freedom): P(T > 1) = 1/4 exactly.
+        assert!((stats::t_above(1.0, 1.0) - 0.25).abs() < 1e-9);
+        // Tables: t = 1.812 and 2.228 with 10 degrees of freedom are the 5% and 2.5% points.
+        assert!((stats::t_above(1.812, 10.0) - 0.05).abs() < 5e-4);
+        assert!((stats::t_above(2.228, 10.0) - 0.025).abs() < 5e-4);
+        assert!((stats::t_above(0.0, 7.0) - 0.5).abs() < 1e-12);
+        assert!((stats::t_above(-2.228, 10.0) - 0.975).abs() < 5e-4);
+    }
+
+    #[test]
+    fn welch_tells_a_real_gain_from_noise() {
+        let a = [100.0, 104.0, 98.0, 101.0];
+        let better = [110.0, 113.0, 108.0, 112.0];
+        let same = [99.0, 103.0, 100.0, 102.0];
+        let (_, _, p) = stats::welch(&a, &better).unwrap();
+        assert!(p < 0.001, "{p}");
+        let (_, _, p) = stats::welch(&a, &same).unwrap();
+        assert!(p > 0.2, "{p}");
+        let (_, _, p) = stats::welch(&better, &a).unwrap();
+        assert!(p > 0.99, "{p}");
+        assert!(stats::welch(&[1.0], &better).is_none());
+    }
+
+    #[test]
+    fn gold_earned_counts_rises_not_spending_or_misreads() {
+        let mut s = BotStats::default();
+        for g in [
+            30_240_000, 30_250_000, 30_250_000, 30_270_000, // +30k
+            3_027_000,  // a dropped digit: not trusted
+            30_280_000, // +10k
+            30_080_000, // 200k spent: not earned
+            30_090_000, // +10k
+        ] {
+            s.see_gold(Some(g));
+        }
+        s.see_gold(None);
+        assert_eq!(s.gold_earned, 50_000);
+        assert_eq!(s.gold, Some(30_090_000));
+        // A real big change shows twice in a row and is then believed.
+        s.see_gold(Some(40_000_000));
+        s.see_gold(Some(40_000_000));
+        s.see_gold(Some(40_010_000));
+        assert_eq!(s.gold_earned, 60_000);
+    }
+
+    /// A stand-in shop: `gold_per_hour` by the settings, give or take 15% every 10 s.
+    struct Shop {
+        stats: BotStats,
+        now: u64,
+        seed: u64,
+    }
+
+    impl Shop {
+        fn new() -> Self {
+            Self {
+                stats: BotStats::default(),
+                now: 1_800_000_000,
+                seed: 7,
+            }
+        }
+
+        fn noise(&mut self) -> f64 {
+            self.seed = self
+                .seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.seed >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0
+        }
+
+        fn play(
+            &mut self,
+            h: &mut History,
+            s: &mut Settings,
+            secs: u64,
+            gold_per_hour: impl Fn(&Settings) -> f64,
+        ) {
+            for _ in 0..secs / 10 {
+                self.now += 10;
+                self.stats.session_secs += 10;
+                let rate = gold_per_hour(s) * (1.0 + 0.15 * self.noise());
+                self.stats.gold_earned += (rate * 10.0 / 3600.0) as u64;
+                self.stats.customers_served += 1;
+                h.tick(self.now, &self.stats, true, s);
+            }
+        }
+    }
+
+    /// Best at surcharging from 20% energy; nothing else matters.
+    fn by_surcharge(s: &Settings) -> f64 {
+        let off = (f64::from(s.surcharge_at_energy_pct) - 20.0) / 100.0;
+        1_000_000.0 * (1.0 - 5.0 * off * off)
+    }
+
+    fn auto() -> Settings {
+        Settings {
+            tuning: Tuning::Auto,
+            ..Settings::default()
+        }
+    }
+
+    #[test]
+    fn manual_records_stats_and_never_changes_a_setting() {
+        let mut h = History::default();
+        let mut s = Settings::default();
+        let mut shop = Shop::new();
+        shop.play(&mut h, &mut s, 3 * 3600, by_surcharge);
+        assert_eq!(s, Settings::default());
+        assert!(h.changes.is_empty() && h.test.is_none());
+        // One sample per 5 minutes of play (the first look starts the first one).
+        assert_eq!(h.samples.len() as u64, 3 * 3600 / SAMPLE_SECS - 1);
+        assert!(h.samples.iter().all(|x| x.secs == SAMPLE_SECS && !x.auto));
+        let gph = h.rate(Metric::Gold, 0, shop.now).unwrap();
+        let want = by_surcharge(&s);
+        assert!((gph - want).abs() < want * 0.05, "{gph} vs {want}");
+        let cph = h.rate(Metric::Customers, 0, shop.now).unwrap();
+        assert!((cph - 360.0).abs() < 1.0, "{cph}");
+    }
+
+    #[test]
+    fn auto_finds_the_better_setting_and_keeps_only_real_gains() {
+        let mut h = History::default();
+        let mut s = Settings {
+            auto_scope: AutoScope {
+                market: false,
+                timing: false,
+                ..AutoScope::FULL
+            },
+            ..auto()
+        };
+        let mut shop = Shop::new();
+        shop.play(&mut h, &mut s, 16 * 3600, by_surcharge);
+        assert_eq!(s.surcharge_at_energy_pct, 20, "{:#?}", h.changes);
+        let kept: Vec<_> = h
+            .changes
+            .iter()
+            .filter(|c| c.outcome == Outcome::Kept)
+            .collect();
+        assert!(
+            kept.iter()
+                .any(|c| c.knob == Knob::Surcharge && (c.from, c.to) == (40, 30)),
+            "{:#?}",
+            h.changes
+        );
+        for c in &kept {
+            assert!(
+                c.gain.unwrap() > 0.0 && c.p.unwrap() < stats::SIGNIFICANCE,
+                "{c:?}"
+            );
+        }
+        // Discounts make no difference here: changes to them aren't kept (at the 5% level,
+        // allow one fluke).
+        let discount_kept = kept.iter().filter(|c| c.knob == Knob::Discount).count();
+        assert!(discount_kept <= 1, "{:#?}", h.changes);
+        // Only what Auto may change changed.
+        let d = Settings::default();
+        assert_eq!(
+            (s.click_delay_ms, s.use_market),
+            (d.click_delay_ms, d.use_market)
+        );
+        assert_eq!(
+            (s.tick_ms, s.click_jitter_ms),
+            (d.tick_ms, d.click_jitter_ms)
+        );
+    }
+
+    #[test]
+    fn auto_stays_inside_its_scope() {
+        let mut h = History::default();
+        let mut s = Settings {
+            auto_scope: AutoScope {
+                selling: false,
+                market: false,
+                building: false,
+                timing: true,
+            },
+            ..auto()
+        };
+        let mut shop = Shop::new();
+        shop.stats.shop_level = Some(30);
+        shop.play(&mut h, &mut s, 6 * 3600, |s| {
+            1_000_000.0 - s.click_delay_ms as f64 * 2_000.0
+        });
+        assert!(!h.changes.is_empty());
+        assert!(h.changes.iter().all(|c| c.knob == Knob::ClickDelay));
+        let d = Settings::default();
+        assert_eq!(
+            (
+                s.surcharge_at_energy_pct,
+                s.discount_below_energy_pct,
+                s.use_market
+            ),
+            (
+                d.surcharge_at_energy_pct,
+                d.discount_below_energy_pct,
+                d.use_market
+            )
+        );
+        assert!(s.click_delay_ms < d.click_delay_ms, "{}", s.click_delay_ms);
+        assert!(s.click_delay_ms >= 80);
+    }
+
+    #[test]
+    fn a_change_that_earns_much_less_is_put_back_early() {
+        let mut h = History::default();
+        let mut s = auto();
+        let mut shop = Shop::new();
+        // Surcharging from 30% instead of 40% would halve the gold.
+        let rate = |s: &Settings| {
+            if s.surcharge_at_energy_pct < 40 {
+                300_000.0
+            } else {
+                1_000_000.0
+            }
+        };
+        shop.play(&mut h, &mut s, 3600, rate);
+        let first = &h.changes[0];
+        assert_eq!(
+            (first.knob, first.from, first.to),
+            (Knob::Surcharge, 40, 30)
+        );
+        assert_eq!(first.outcome, Outcome::Reverted, "{first:?}");
+        assert!(first.note.contains("early"), "{first:?}");
+        assert_eq!(s.surcharge_at_energy_pct, 40);
+    }
+
+    #[test]
+    fn a_setting_changed_by_hand_ends_its_test_and_stands() {
+        let mut h = History::default();
+        let mut s = auto();
+        let mut shop = Shop::new();
+        shop.play(&mut h, &mut s, 400, by_surcharge);
+        let t = h.test.clone().expect("a test running");
+        assert_eq!(t.knob, Knob::Surcharge);
+        s.surcharge_at_energy_pct = 77;
+        shop.play(&mut h, &mut s, 10, by_surcharge);
+        assert_eq!(s.surcharge_at_energy_pct, 77);
+        let c = &h.changes[0];
+        assert_eq!(c.outcome, Outcome::Stopped);
+        assert!(c.note.contains("by hand"), "{c:?}");
+    }
+
+    #[test]
+    fn turning_auto_off_or_stopping_puts_the_setting_back() {
+        let mut h = History::default();
+        let mut s = auto();
+        let mut shop = Shop::new();
+        // The first block of a test plays the current value; the second the change.
+        shop.play(&mut h, &mut s, 120 + 450 + 100, by_surcharge);
+        assert_eq!(s.surcharge_at_energy_pct, 30);
+        // Stopping the bot: back to 40 until it plays again, and the last minutes are kept.
+        let samples = h.samples.len();
+        assert!(h.end_session(shop.now, &shop.stats, &mut s));
+        assert_eq!(s.surcharge_at_energy_pct, 40);
+        assert_eq!(h.samples.len(), samples + 1);
+        assert!(h.test.is_some());
+        // A new session picks the test up again; turning Auto off ends it at 40.
+        shop.stats = BotStats::default();
+        shop.play(&mut h, &mut s, 200, by_surcharge);
+        s.tuning = Tuning::Manual;
+        shop.play(&mut h, &mut s, 10, by_surcharge);
+        assert_eq!(s.surcharge_at_energy_pct, 40);
+        assert!(h.test.is_none());
+        assert_eq!(h.changes[0].outcome, Outcome::Stopped);
+    }
+
+    #[test]
+    fn history_survives_a_restart_and_puts_an_unfinished_test_back() {
+        let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("history-test.json");
+        let _ = std::fs::remove_file(&path);
+        let mut h = History::load_from(path.clone());
+        let mut s = auto();
+        let mut shop = Shop::new();
+        shop.play(&mut h, &mut s, 120 + 450 + 600, by_surcharge);
+        assert_eq!(s.surcharge_at_energy_pct, 30);
+        // The app closes in the middle of the test (settings saved as they were).
+        let mut again = History::load_from(path.clone());
+        assert_eq!(again.samples, h.samples);
+        assert_eq!(again.changes, h.changes);
+        assert!(again.recover(&mut s));
+        assert_eq!(s.surcharge_at_energy_pct, 40);
+        assert_eq!(again.test.as_ref().map(|t| t.blocks.len()), Some(2));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn charts_bucket_play_by_time() {
+        let mut h = History::default();
+        let mut s = Settings::default();
+        let mut shop = Shop::new();
+        let start = shop.now;
+        shop.play(&mut h, &mut s, 2 * 3600, |_| 600_000.0);
+        let series = h.series(Metric::Gold, start, shop.now, 3600);
+        assert_eq!(series.len(), 2, "{series:?}");
+        assert_eq!(series[0].0, start);
+        assert_eq!(series[1].0, start + 3600);
+        for (_, v) in &series {
+            assert!((v - 600_000.0).abs() < 600_000.0 * 0.05, "{v}");
+        }
+        assert!(
+            h.series(Metric::Gold, shop.now, shop.now + 10, 60)
+                .is_empty()
+        );
+        assert_eq!(h.played_secs(start, shop.now), 2 * 3600 - SAMPLE_SECS);
+    }
 }
 
 mod game {

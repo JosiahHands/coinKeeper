@@ -1,11 +1,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! The window: a dashboard (Start/Stop, status, session stats, live view, activity log), a
-//! first-run checklist, Basic and Advanced settings tabs, the update bar and a global stop hotkey.
+//! first-run checklist, a Stats tab (charts over time, Auto's changes), Basic and Advanced
+//! settings tabs, the update bar and a global stop hotkey.
 //! This is the app's entry point; the bot and its types live in the `coinkeeper` library.
 
 use coinkeeper::bot::Bot;
 use coinkeeper::game::{self, GameInstall, screen};
-use coinkeeper::types::{BotStats, BotStatus, PlayMode, Preview, STOP_HOTKEYS, Settings};
+use coinkeeper::stats::{self, History, Metric, Outcome};
+use coinkeeper::types::{
+    AUTO_EVERY_MINS, AutoScope, BotStats, BotStatus, PlayMode, Preview, STOP_HOTKEYS, Settings,
+    Tuning,
+};
 use coinkeeper::update::{self, Release};
 use eframe::egui::{
     self, Align, Align2, Color32, FontFamily, FontId, Layout, RichText, Sense, Stroke, StrokeKind,
@@ -117,6 +122,7 @@ fn is_active(status: &BotStatus) -> bool {
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
     Dashboard,
+    Stats,
     Basic,
     Advanced,
 }
@@ -285,6 +291,48 @@ struct App {
     update: Arc<Mutex<UpdateState>>,
     last_update_check: Instant,
     relaunch_on_exit: bool,
+    /// Stats over time and Auto (see `coinkeeper::stats`), fed while the bot runs.
+    history: History,
+    /// The Stats tab's time range.
+    range: Range,
+}
+
+/// Time ranges on the Stats tab: label, length (0 = all), and chart bucket size, in seconds.
+#[derive(Clone, Copy, PartialEq)]
+enum Range {
+    Day,
+    Week,
+    Month,
+    All,
+}
+
+impl Range {
+    const ALL: [Range; 4] = [Range::Day, Range::Week, Range::Month, Range::All];
+
+    fn label(self) -> &'static str {
+        match self {
+            Range::Day => "24 hours",
+            Range::Week => "7 days",
+            Range::Month => "30 days",
+            Range::All => "All",
+        }
+    }
+
+    /// Seconds covered (`None` = everything) and seconds per chart point.
+    fn span(self) -> (Option<u64>, u64) {
+        match self {
+            Range::Day => (Some(86_400), 1_800),
+            Range::Week => (Some(7 * 86_400), 4 * 3_600),
+            Range::Month => (Some(30 * 86_400), 86_400),
+            Range::All => (None, 86_400),
+        }
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 impl App {
@@ -301,7 +349,15 @@ impl App {
         {
             settings.stop_hotkey = Settings::default().stop_hotkey;
         }
+        if !AUTO_EVERY_MINS.contains(&settings.auto_every_mins) {
+            settings.auto_every_mins = Settings::default().auto_every_mins;
+        }
+        // A test Auto was in the middle of when the app closed: back to the setting before it.
+        let mut history = History::load();
+        history.recover(&mut settings);
         let app = Self {
+            history,
+            range: Range::Day,
             use_local_game: settings.game_path.is_some(),
             game_path_text: settings
                 .game_path
@@ -358,6 +414,8 @@ impl App {
             self.stats = bot.stats();
             self.log = bot.log();
             self.end_session();
+            self.history
+                .end_session(unix_now(), &self.stats, &mut self.settings);
             let ctx = ctx.clone();
             self.stopping = Some(std::thread::spawn(move || {
                 bot.stop();
@@ -385,8 +443,18 @@ impl App {
         self.stats = bot.stats();
         self.log = bot.log();
         let preview = bot.preview();
-        if !is_active(&bot.status()) {
+        let status = bot.status();
+        let now = unix_now();
+        if is_active(&status) {
+            // Stats over time, and Auto's next step (which may change a setting; the bot gets
+            // it below, like any edit).
+            let playing = matches!(status, BotStatus::Running(_));
+            self.history
+                .tick(now, &self.stats, playing, &mut self.settings);
+        } else {
             self.end_session();
+            self.history
+                .end_session(now, &self.stats, &mut self.settings);
         }
         let Some(p) = preview else { return };
         let since = match &self.live {
@@ -538,6 +606,8 @@ impl App {
     fn on_close(&mut self) {
         self.stop_key.sync(None);
         if let Some(bot) = self.bot.take() {
+            self.history
+                .end_session(unix_now(), &bot.stats(), &mut self.settings);
             bot.stop();
         }
         if let Some(t) = self.stopping.take() {
@@ -568,6 +638,7 @@ impl App {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     for (tab, label) in [
                         (Tab::Dashboard, "Dashboard"),
+                        (Tab::Stats, "Stats"),
                         (Tab::Basic, "Basic"),
                         (Tab::Advanced, "Advanced"),
                     ] {
@@ -822,6 +893,9 @@ impl App {
                         PlayMode::Background => "Background mode",
                     },
                 );
+                if self.settings.tuning == Tuning::Auto {
+                    chip(ui, "Auto tuning");
+                }
                 if self.settings.surcharge_at_energy_pct > 0 {
                     chip(
                         ui,
@@ -1175,6 +1249,8 @@ impl App {
     fn basic_tab(&mut self, ui: &mut egui::Ui) {
         let background = self.background.clone();
         let style = self.background_style.describe();
+        let auto_status = self.history.auto_status(&self.settings);
+        let mut open_stats = false;
         let s = &mut self.settings;
         settings_column(ui, |ui| {
             page_title(
@@ -1182,6 +1258,98 @@ impl App {
                 "Basic settings",
                 "The few things most players want to set.",
             );
+
+            card(ui, |ui| {
+                card_title(ui, "Who sets these", None);
+                ui.horizontal(|ui| {
+                    let w = ((ui.available_width() - 10.0) / 2.0).max(150.0);
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    if mode_option(
+                        ui,
+                        w,
+                        s.tuning == Tuning::Manual,
+                        true,
+                        "Manual",
+                        "The settings stay as you set them. The defaults already play well.",
+                    ) {
+                        s.tuning = Tuning::Manual;
+                    }
+                    if mode_option(
+                        ui,
+                        w,
+                        s.tuning == Tuning::Auto,
+                        true,
+                        "Auto",
+                        "Tries one small change at a time and keeps it only when the gold per \
+                         hour proves it better (Welch's t-test, 95% sure).",
+                    ) {
+                        s.tuning = Tuning::Auto;
+                    }
+                });
+                ui.add_space(12.0);
+                ui.add_enabled_ui(s.tuning == Tuning::Auto, |ui| {
+                    setting_row(
+                        ui,
+                        "Correct at most every",
+                        "How long each test of a change runs. Longer tests are surer.",
+                        |ui| {
+                            egui::ComboBox::from_id_salt("auto_every")
+                                .selected_text(fmt_every(s.auto_every_mins))
+                                .show_ui(ui, |ui| {
+                                    for m in AUTO_EVERY_MINS {
+                                        ui.selectable_value(
+                                            &mut s.auto_every_mins,
+                                            *m,
+                                            fmt_every(*m),
+                                        );
+                                    }
+                                });
+                        },
+                    );
+                    setting_row(
+                        ui,
+                        "Auto may change",
+                        "Full access lets it change everything below. It never spends gems.",
+                        |ui| {
+                            let mut full = s.auto_scope.is_full();
+                            if ui.checkbox(&mut full, "Full access").changed() {
+                                // Off clears every box, to tick just the ones wanted.
+                                s.auto_scope = if full {
+                                    AutoScope::FULL
+                                } else {
+                                    AutoScope {
+                                        selling: false,
+                                        market: false,
+                                        timing: false,
+                                        building: false,
+                                    }
+                                };
+                            }
+                        },
+                    );
+                    let scope = &mut s.auto_scope;
+                    ui.indent("auto_scope", |ui| {
+                        ui.checkbox(
+                            &mut scope.selling,
+                            "Selling: when to surcharge and discount",
+                        );
+                        ui.checkbox(&mut scope.market, "Market: whether to visit it");
+                        ui.checkbox(&mut scope.timing, "Timing: the wait after each click");
+                        ui.checkbox(
+                            &mut scope.building,
+                            "Building: furniture and shop additions",
+                        );
+                    });
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(muted(&auto_status).small());
+                    if ui.link(RichText::new("See the stats").small()).clicked() {
+                        open_stats = true;
+                    }
+                });
+            });
+            ui.add_space(GAP);
 
             card(ui, |ui| {
                 card_title(ui, "How it plays", None);
@@ -1341,6 +1509,183 @@ impl App {
                     },
                 );
             });
+            ui.add_space(GAP);
+
+            card(ui, |ui| {
+                card_title(ui, "Defaults", None);
+                ui.add(
+                    egui::Label::new(muted(
+                        "Put every play setting here and on the Advanced tab back to the tuned \
+                         defaults. Kept: where the game is, Idle or Background, and Manual or \
+                         Auto.",
+                    ))
+                    .wrap(),
+                );
+                ui.add_space(6.0);
+                if ui.button("Reset to default").clicked() {
+                    s.reset_to_default();
+                }
+            });
+        });
+        if open_stats {
+            self.tab = Tab::Stats;
+        }
+    }
+
+    // ---- Stats tab ----
+
+    fn stats_tab(&mut self, ui: &mut egui::Ui) {
+        let now = unix_now();
+        let (span, bucket) = self.range.span();
+        let first = self.history.samples.first().map_or(now, |s| s.t - s.secs);
+        let from = span.map_or(first.saturating_sub(1), |d| now.saturating_sub(d));
+        let h = &self.history;
+        page_title(
+            ui,
+            "Stats",
+            "How the shop does over time, in Manual and Auto alike: recorded every 5 minutes of \
+             play.",
+        );
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for r in Range::ALL {
+                if ui.selectable_label(self.range == r, r.label()).clicked() {
+                    self.range = r;
+                }
+            }
+        });
+        ui.add_space(GAP);
+
+        let played = h.played_secs(from, now);
+        if played == 0 {
+            card(ui, |ui| {
+                ui.add(
+                    egui::Label::new(muted(
+                        "No stats for this time yet. Press Start on the dashboard: the first \
+                         point shows after 5 minutes of play.",
+                    ))
+                    .wrap(),
+                );
+            });
+            return;
+        }
+        let rate = |m| {
+            h.rate(m, from, now)
+                .map_or("—".into(), |r| compact(r as u64))
+        };
+        // The same length of time just before, to compare with.
+        let before = span.and_then(|d| h.rate(Metric::Gold, from.saturating_sub(d), from));
+        let gold_now = h.rate(Metric::Gold, from, now);
+        let trend = match (before, gold_now) {
+            (Some(b), Some(n)) if b > 0.0 => format!(
+                "{:+.0}% vs the {} before",
+                (n / b - 1.0) * 100.0,
+                self.range.label()
+            ),
+            _ => String::new(),
+        };
+        let tested: Vec<_> = h
+            .changes
+            .iter()
+            .filter(|c| c.t > from && c.outcome != Outcome::Testing)
+            .collect();
+        let kept = tested.iter().filter(|c| c.outcome == Outcome::Kept).count();
+        card(ui, |ui| {
+            tile_grid(
+                ui,
+                &[
+                    ("Gold per hour", rate(Metric::Gold)),
+                    ("Customers per hour", rate(Metric::Customers)),
+                    ("Crafts per hour", rate(Metric::Crafts)),
+                    ("Time played", fmt_duration(played)),
+                    ("Auto changes kept", format!("{kept} of {}", tested.len())),
+                ],
+            );
+            if !trend.is_empty() {
+                ui.label(muted(trend).small());
+            }
+        });
+        ui.add_space(GAP);
+
+        // Auto's changes, marked on the charts: kept in green, put back in grey, testing in gold.
+        let marks: Vec<(u64, Color32, String)> = h
+            .changes
+            .iter()
+            .filter(|c| c.t > from)
+            .map(|c| {
+                let color = match c.outcome {
+                    Outcome::Kept => theme::GOOD,
+                    Outcome::Testing => theme::GOLD,
+                    _ => theme::MUTED,
+                };
+                (c.t, color, format!("{}\n{}", c.what(), c.result()))
+            })
+            .collect();
+        for (metric, title) in [
+            (Metric::Gold, "Gold earned per hour"),
+            (Metric::Customers, "Customers served per hour"),
+        ] {
+            card(ui, |ui| {
+                card_title(
+                    ui,
+                    title,
+                    Some("Each point is the average over its time; lines mark Auto's changes"),
+                );
+                line_chart(
+                    ui,
+                    &h.series(metric, from, now, bucket),
+                    (from, now),
+                    &marks,
+                );
+            });
+            ui.add_space(GAP);
+        }
+
+        card(ui, |ui| {
+            card_title(
+                ui,
+                "Auto's changes",
+                Some("Newest first. Kept only when the gold per hour was clearly better."),
+            );
+            let list: Vec<_> = h
+                .changes
+                .iter()
+                .rev()
+                .filter(|c| c.t > from)
+                .take(50)
+                .collect();
+            if list.is_empty() {
+                ui.label(muted(if self.settings.tuning == Tuning::Auto {
+                    "None yet: Auto starts testing a few minutes after the bot starts playing."
+                } else {
+                    "None: Auto is off (turn it on in Basic settings)."
+                }));
+            }
+            for c in list {
+                ui.horizontal_wrapped(|ui| {
+                    let color = match c.outcome {
+                        Outcome::Kept => theme::GOOD,
+                        Outcome::Testing => theme::GOLD,
+                        _ => theme::MUTED,
+                    };
+                    status_dot(ui, color, 4.0);
+                    ui.label(RichText::new(c.what()).color(theme::TEXT));
+                    ui.label(
+                        muted(format!("{} · {}", c.result(), ago(now.saturating_sub(c.t)))).small(),
+                    );
+                });
+            }
+            ui.add_space(4.0);
+            ui.label(
+                muted(format!(
+                    "A test plays the old and new value in {} alternating blocks and compares \
+                     their gold per hour; a change is kept when it earned more and the chance it \
+                     isn't really better is under {:.0}%.",
+                    stats::BLOCKS,
+                    stats::SIGNIFICANCE * 100.0
+                ))
+                .small(),
+            );
         });
     }
 
@@ -1577,6 +1922,7 @@ impl eframe::App for App {
                         ui.set_width(ui.available_width() - 12.0);
                         match self.tab {
                             Tab::Dashboard => self.dashboard(ui),
+                            Tab::Stats => self.stats_tab(ui),
                             Tab::Basic => self.basic_tab(ui),
                             Tab::Advanced => self.advanced_tab(ui),
                         }
@@ -1892,7 +2238,9 @@ fn chip(ui: &mut egui::Ui, text: &str) {
         .fill(theme::TILE)
         .corner_radius(20)
         .inner_margin(egui::Margin::symmetric(9, 3))
-        .show(ui, |ui| ui.label(muted(text).small()));
+        .show(ui, |ui| {
+            ui.add(egui::Label::new(muted(text).small()).extend())
+        });
 }
 
 fn key_cap(ui: &mut egui::Ui, keys: &str) {
@@ -1934,6 +2282,115 @@ fn tile_grid(ui: &mut egui::Ui, tiles: &[(&str, String)]) {
             }
         });
         ui.add_space(gap - ui.spacing().item_spacing.y);
+    }
+}
+
+/// A line chart of `points` (time, value) over `span` (from, to; seconds since 1970), with
+/// vertical `marks` (time, colour, hover text). Values and marks show on hover.
+fn line_chart(
+    ui: &mut egui::Ui,
+    points: &[(u64, f64)],
+    span: (u64, u64),
+    marks: &[(u64, Color32, String)],
+) {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 160.0), Sense::hover());
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 8, theme::TILE);
+    let plot = egui::Rect::from_min_max(rect.min + vec2(48.0, 10.0), rect.max - vec2(12.0, 22.0));
+    let (from, to) = (span.0 as f64, span.1.max(span.0 + 1) as f64);
+    let top = points.iter().map(|&(_, v)| v).fold(0.0, f64::max).max(1.0) * 1.15;
+    let x = |t: u64| plot.left() + ((t as f64 - from) / (to - from)) as f32 * plot.width();
+    let y = |v: f64| plot.bottom() - (v / top) as f32 * plot.height();
+    let font = FontId::proportional(11.0);
+    for i in 0..=2 {
+        let v = top * f64::from(i) / 2.0;
+        let yy = y(v);
+        p.line_segment(
+            [egui::pos2(plot.left(), yy), egui::pos2(plot.right(), yy)],
+            stroke(1.0, theme::LINE),
+        );
+        p.text(
+            egui::pos2(plot.left() - 6.0, yy),
+            Align2::RIGHT_CENTER,
+            compact(v as u64),
+            font.clone(),
+            theme::MUTED,
+        );
+    }
+    let now = unix_now();
+    p.text(
+        egui::pos2(plot.left(), rect.bottom() - 4.0),
+        Align2::LEFT_BOTTOM,
+        ago(now.saturating_sub(span.0)),
+        font.clone(),
+        theme::MUTED,
+    );
+    p.text(
+        egui::pos2(plot.right(), rect.bottom() - 4.0),
+        Align2::RIGHT_BOTTOM,
+        "now",
+        font,
+        theme::MUTED,
+    );
+    let hover = resp.hover_pos();
+    let mut tip: Option<String> = None;
+    for (t, color, text) in marks {
+        let xx = x(*t);
+        p.line_segment(
+            [egui::pos2(xx, plot.top()), egui::pos2(xx, plot.bottom())],
+            stroke(1.5, color.gamma_multiply(0.7)),
+        );
+        p.circle_filled(egui::pos2(xx, plot.top()), 3.5, *color);
+        if hover.is_some_and(|h| (h.x - xx).abs() < 5.0) {
+            tip = Some(text.clone());
+        }
+    }
+    // Lines between points, broken where play stopped for a while.
+    let gap = points
+        .windows(2)
+        .map(|w| w[1].0 - w[0].0)
+        .min()
+        .unwrap_or(1)
+        * 3;
+    let mut run: Vec<egui::Pos2> = Vec::new();
+    let mut last_t = None;
+    for &(t, v) in points {
+        if last_t.is_some_and(|l: u64| t - l > gap) && run.len() > 1 {
+            p.add(egui::Shape::line(
+                std::mem::take(&mut run),
+                stroke(2.0, theme::GOLD),
+            ));
+        }
+        if last_t.is_some_and(|l: u64| t - l > gap) {
+            run.clear();
+        }
+        let pt = egui::pos2(x(t), y(v));
+        run.push(pt);
+        p.circle_filled(pt, 2.5, theme::GOLD);
+        if tip.is_none() && hover.is_some_and(|h| h.distance(pt) < 10.0) {
+            tip = Some(format!(
+                "{} per hour, {}",
+                compact(v as u64),
+                ago(now.saturating_sub(t))
+            ));
+        }
+        last_t = Some(t);
+    }
+    if run.len() > 1 {
+        p.add(egui::Shape::line(run, stroke(2.0, theme::GOLD)));
+    }
+    if let Some(text) = tip {
+        resp.on_hover_text_at_pointer(text);
+    }
+}
+
+/// "just now", "5 min ago", "3 h ago", "2 days ago".
+fn ago(secs: u64) -> String {
+    match secs {
+        0..60 => "just now".into(),
+        60..3_600 => format!("{} min ago", secs / 60),
+        3_600..172_800 => format!("{} h ago", secs / 3_600),
+        _ => format!("{} days ago", secs / 86_400),
     }
 }
 
@@ -2061,6 +2518,15 @@ fn fmt_duration(secs: u64) -> String {
         60..3_600 if secs.is_multiple_of(60) => format!("{} min", secs / 60),
         60..3_600 => format!("{} min {} s", secs / 60, secs % 60),
         _ => format!("{} h {} min", secs / 3_600, secs % 3_600 / 60),
+    }
+}
+
+/// An Auto test length: "30 min", "1 h", "24 h".
+fn fmt_every(mins: u32) -> String {
+    if mins < 60 {
+        format!("{mins} min")
+    } else {
+        format!("{} h", mins / 60)
     }
 }
 

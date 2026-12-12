@@ -23,6 +23,53 @@ impl PlayMode {
     }
 }
 
+/// Who sets the play settings: the user, or Auto (see `stats::History`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Tuning {
+    /// The settings stay as the user set them.
+    #[default]
+    Manual,
+    /// Auto tries one small change at a time and keeps it only when the numbers show it earns
+    /// more gold per hour.
+    Auto,
+}
+
+/// What Auto may change. All on is "Full access". Nothing it may change spends gems.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoScope {
+    /// When to surcharge and discount customers.
+    pub selling: bool,
+    /// Whether to visit the market.
+    pub market: bool,
+    /// The wait after each click.
+    pub timing: bool,
+    /// Furniture and shop additions.
+    pub building: bool,
+}
+
+impl Default for AutoScope {
+    fn default() -> Self {
+        Self::FULL
+    }
+}
+
+impl AutoScope {
+    pub const FULL: Self = Self {
+        selling: true,
+        market: true,
+        timing: true,
+        building: true,
+    };
+
+    pub fn is_full(&self) -> bool {
+        *self == Self::FULL
+    }
+}
+
+/// How often Auto may correct the settings (minutes per test), as offered in the GUI.
+pub const AUTO_EVERY_MINS: &[u32] = &[30, 60, 120, 240, 480, 1440];
+
 /// Everything the user can change in the GUI. Saved as TOML in the OS config dir.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -59,6 +106,15 @@ pub struct Settings {
     pub pixel_tolerance: u8,
     /// Restart the game if the screen hasn't changed for this many seconds (0 = never).
     pub stuck_restart_secs: u64,
+
+    // ---- Auto ----
+    /// Who sets the play settings (Manual or Auto).
+    pub tuning: Tuning,
+    /// Auto: how long each test of one change runs, in minutes (so at most one correction per
+    /// this long). One of [`AUTO_EVERY_MINS`].
+    pub auto_every_mins: u32,
+    /// Auto: which settings it may change.
+    pub auto_scope: AutoScope,
 }
 
 impl Default for Settings {
@@ -67,8 +123,11 @@ impl Default for Settings {
             mode: PlayMode::Background,
             use_market: true,
             market_level: 10,
-            surcharge_at_energy_pct: 80,
-            discount_below_energy_pct: 25,
+            // Energy keeps coming in while the bot plays (it rose while the bot only waited, and
+            // sat full at 290/290), and whatever arrives on a full bar is lost: surcharging from
+            // 40% spends it before it fills. Discounts trade gold for energy, so only as a floor.
+            surcharge_at_energy_pct: 40,
+            discount_below_energy_pct: 10,
             auto_update: false,
             idle_after_secs: 120,
             stop_hotkey: STOP_HOTKEYS[0].into(),
@@ -80,6 +139,9 @@ impl Default for Settings {
             launch_timeout_secs: 120,
             pixel_tolerance: 16,
             stuck_restart_secs: 300,
+            tuning: Tuning::Manual,
+            auto_every_mins: 60,
+            auto_scope: AutoScope::FULL,
         }
     }
 }
@@ -100,13 +162,36 @@ impl Settings {
         self.pixel_tolerance = d.pixel_tolerance;
         self.stuck_restart_secs = d.stuck_restart_secs;
     }
+
+    /// Every play setting back to its default ("Reset to default"). Kept: the game location, the
+    /// play mode (Background or Idle, which depends on the PC), the first-run card, the update
+    /// choice, and Manual or Auto with Auto's own choices.
+    pub fn reset_to_default(&mut self) {
+        *self = Self {
+            mode: self.mode,
+            game_path: self.game_path.take(),
+            setup_done: self.setup_done,
+            auto_update: self.auto_update,
+            tuning: self.tuning,
+            auto_every_mins: self.auto_every_mins,
+            auto_scope: self.auto_scope,
+            ..Self::default()
+        };
+    }
 }
 
 impl Settings {
+    /// `settings.toml` in the OS config dir's `coinKeeper` folder (the history, activity log and
+    /// screen pictures go next to it), or in `COINKEEPER_DIR` when that is set (to try the app
+    /// without touching a real setup).
     pub fn path() -> PathBuf {
-        dirs::config_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("coinKeeper")
+        std::env::var_os("COINKEEPER_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                dirs::config_dir()
+                    .unwrap_or_else(|| PathBuf::from("."))
+                    .join("coinKeeper")
+            })
             .join("settings.toml")
     }
 
@@ -185,10 +270,40 @@ pub struct BotStats {
     pub shop_level: Option<u32>,
     pub gold: Option<u64>,
     pub gems: Option<u64>,
+    /// Gold that came in this session: every rise of the gold counter (see [`BotStats::see_gold`]).
+    pub gold_earned: u64,
+    /// The last gold reading trusted, and one that jumped too far to trust yet.
+    pub gold_last: Option<u64>,
+    pub gold_odd: Option<u64>,
     /// Capture -> decision time of the last frame, and frames handled per second.
     pub frame_ms: f32,
     pub fps: f32,
     pub session_secs: u64,
+}
+
+impl BotStats {
+    /// Take a reading of the gold counter: rises count as gold earned, drops (gold spent) don't.
+    /// A reading that jumps more than 5% at once is a misread until the next reading agrees.
+    pub fn see_gold(&mut self, gold: Option<u64>) {
+        let Some(g) = gold else {
+            return;
+        };
+        self.gold = Some(g);
+        let Some(last) = self.gold_last else {
+            self.gold_last = Some(g);
+            return;
+        };
+        let small = g.abs_diff(last) <= last / 20 + 1_000;
+        if small {
+            self.gold_earned += g.saturating_sub(last);
+        }
+        if small || self.gold_odd == Some(g) {
+            self.gold_last = Some(g);
+            self.gold_odd = None;
+        } else {
+            self.gold_odd = Some(g);
+        }
+    }
 }
 
 /// What the bot saw last, for the GUI's live view: a downscaled RGBA picture of the game
