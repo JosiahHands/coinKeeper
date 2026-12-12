@@ -568,12 +568,20 @@ pub const MAX_POLL: Duration = Duration::from_millis(100);
 const REACT_TIMEOUT: Duration = Duration::from_millis(2500);
 /// After a click Windows refused (not the user being busy), wait this long before the next.
 const CLICK_RETRY: Duration = Duration::from_secs(1);
-/// Act on a screen whose buttons keep moving after this many frames anyway.
-const MAX_UNSTABLE_FRAMES: u32 = 6;
+/// Buttons must hold still this long before one is clicked: a dialog that just appeared
+/// ignores taps until its opening animation ends (a Sell pressed too soon did nothing, and
+/// the sale then waited [`OUTCOME_WAIT`] for a second press).
+const UI_SETTLE: Duration = Duration::from_millis(250);
+/// Act on a screen whose buttons keep moving after this long anyway.
+const MAX_UNSTABLE: Duration = Duration::from_millis(600);
+/// An energy reading stands in for a frame whose counter didn't read for this long.
+const ENERGY_FRESH: Duration = Duration::from_secs(3);
 
 /// A click sent, waiting for the game to show it noticed.
 struct Pending {
     before: Thumb,
+    /// (A price click:) the pixels around it before, see [`Patch`].
+    patch: Option<Patch>,
     /// Where it was clicked, as a fraction of the window.
     at: (f32, f32),
     work_at: (u32, u32),
@@ -598,7 +606,10 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
     let mut stuck = Stuck::new(&settings);
     let mut capture_errors = 0;
     let mut last: Option<(Thumb, Reading)> = None;
-    let mut unstable = 0;
+    // When the buttons on screen last moved or changed, and since when they have kept doing so
+    // (see `UI_SETTLE`).
+    let mut ui_since = Instant::now();
+    let mut moving_since: Option<Instant> = None;
     let mut pending: Option<Pending> = None;
     let mut last_click: Option<Instant> = None;
     let mut rate = Rate::default();
@@ -614,6 +625,8 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
     let mut hud_sure = false;
     let mut last_record: Option<Instant> = None;
     let mut circles = Circles::new();
+    // The last energy read, and when (see `ENERGY_FRESH`).
+    let mut energy_seen: Option<(u8, Instant)> = None;
 
     while !ctl.stopped() {
         // Settings changed in the GUI take effect now, mid-session.
@@ -748,7 +761,11 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
         // A click is in flight: look again (capture waits for the next frame) until the game
         // reacts to it, then read the new screen straight away.
         if let Some(p) = &pending {
-            if thumb.reacted(&p.before, p.at) {
+            let greyed = p
+                .patch
+                .as_ref()
+                .is_some_and(|b| Patch::new(&frame, p.at).change(b) >= Patch::REACTED);
+            if greyed || thumb.reacted(&p.before, p.at) {
                 brain.reacted(p.work_at);
                 // A sale or collect counts only once the brain saw it go through (a popup
                 // saying no is a reaction too); see `Brain::take_done`.
@@ -773,13 +790,13 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
         // (Also again when a frame made sense only at another HUD size: a still screen gets its
         // second look.)
         let changed = last.as_ref().is_none_or(|(t, _)| *t != thumb) || hud_votes == 1;
-        let reading = if changed {
+        let mut reading = if changed {
             let mut canvas = Canvas::from_frame_hud(&frame, hud);
             let mut reading = lib.read(&canvas);
             let other = if reading.shop {
                 None
             } else {
-                other_hud(lib, &frame, hud, &reading)
+                other_hud(lib, &frame, hud, &reading, hud_sure)
             };
             // The shop at another size settles it at once. Anything else (a dialog) counts only
             // until the shop has been seen at this size (e.g. starting on a dialog), and only on
@@ -809,19 +826,38 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
             frame_id += 1;
             staged = Some(preview_of(frame_id, &canvas, &reading));
             let stable = last.as_ref().is_some_and(|(_, r)| r.same_ui(&reading));
-            unstable = if stable { 0 } else { unstable + 1 };
+            if !stable {
+                ui_since = seen_at;
+                moving_since.get_or_insert(seen_at);
+            }
             reading
         } else {
             // Nothing moved at all: the UI is as still as it gets.
-            unstable = 0;
             last.take().map(|(_, r)| r).unwrap_or_default()
         };
+        // A counter that didn't read on this frame (mid-animation, a misread): the one read a
+        // moment ago, so a sale isn't priced as if energy were unknown.
+        match reading.energy_pct {
+            Some(e) => energy_seen = Some((e, seen_at)),
+            None => {
+                if let Some((e, t)) = energy_seen
+                    && seen_at.duration_since(t) < ENERGY_FRESH
+                {
+                    reading.energy_pct = Some(e);
+                }
+            }
+        }
         brain.observe(&reading);
         last = Some((thumb.clone(), reading.clone()));
-        if unstable > 0 && unstable < MAX_UNSTABLE_FRAMES {
-            // Buttons still moving (a dialog sliding in): look again before acting.
+        let settled = seen_at.duration_since(ui_since) >= UI_SETTLE;
+        let restless = moving_since.is_some_and(|t| seen_at.duration_since(t) >= MAX_UNSTABLE);
+        if !settled && !restless {
+            // Buttons just appeared or still moving (a dialog sliding in): look again before
+            // acting.
+            ctl.sleep(Duration::from_millis(10));
             continue;
         }
+        moving_since = None;
         if let Some(p) = staged.take() {
             publish_preview(ctl, p);
         }
@@ -905,12 +941,15 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                         ctl.stats(|s| s.clicks += 1);
                         circles.clicks += 1;
                         last_click = Some(now);
+                        let at_frac = (
+                            x as f32 / frame.width.max(1) as f32,
+                            y as f32 / frame.height.max(1) as f32,
+                        );
                         pending = Some(Pending {
                             before: thumb,
-                            at: (
-                                x as f32 / frame.width.max(1) as f32,
-                                y as f32 / frame.height.max(1) as f32,
-                            ),
+                            patch: matches!(intent, Intent::Surcharge | Intent::Discount)
+                                .then(|| Patch::new(&frame, at_frac)),
+                            at: at_frac,
                             work_at: at,
                             why,
                             intent,
@@ -947,11 +986,15 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
 /// Nothing on the frame makes sense when read with the HUD at size `hud` (`reading`): if
 /// something does at another of the game's HUD sizes, that canvas, its reading and the size.
 /// (The caller switches at once for the shop, else only when it happens twice in a row.)
+/// `sure`: the shop has been seen at `hud`, so only the shop counts at another size; a quick
+/// look for its bottom bar then saves reading the whole frame again (every unknown frame, and
+/// every frame of a dialog sliding in, comes here).
 fn other_hud(
     lib: &vision::Library,
     frame: &Frame,
     hud: f32,
     reading: &Reading,
+    sure: bool,
 ) -> Option<(Canvas, Reading, f32)> {
     // Something else that makes sense at this size (a dialog, the city): keep it.
     if reading.recognized() && !reading.hud_too_big {
@@ -960,12 +1003,15 @@ fn other_hud(
     vision::HUD_SIZES
         .into_iter()
         .filter(|&s| s != hud)
-        .map(|s| {
+        .filter_map(|s| {
             let c = Canvas::from_frame_hud(frame, s);
+            if sure && !lib.shop_bar(&c) {
+                return None;
+            }
             let r = lib.read(&c);
-            (c, r, s)
+            (if sure { r.shop } else { r.recognized() }).then_some((c, r, s))
         })
-        .find(|(_, r, _)| r.recognized())
+        .next()
 }
 
 /// Why [`press`] didn't click.
@@ -1368,6 +1414,55 @@ impl Thumb {
     pub fn reacted(&self, before: &Thumb, at: (f32, f32)) -> bool {
         let (all, near) = self.change(before, at);
         all >= 0.12 || near >= 0.2
+    }
+}
+
+/// The pixels right around a click, at full resolution: Surcharge and Discount grey out with
+/// too little change for a [`Thumb`] (a faded coin icon, a badge gone: about 17% of these
+/// pixels, against 0% beside an untouched button).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Patch {
+    px: Vec<[u8; 3]>,
+}
+
+impl Patch {
+    /// The patch is this fraction of the window each side of the click.
+    const HALF: f32 = 0.04;
+    /// Share of its pixels that must change for a reaction.
+    pub const REACTED: f32 = 0.08;
+
+    /// Around `at` (fractions of the window), every other pixel.
+    pub fn new(frame: &Frame, at: (f32, f32)) -> Self {
+        let (w, h) = (frame.width as f32, frame.height as f32);
+        let span = |c: f32, n: f32| {
+            let lo = ((c - Self::HALF) * n).max(0.0) as u32;
+            let hi = ((c + Self::HALF) * n).min(n - 1.0).max(0.0) as u32;
+            (lo, hi)
+        };
+        let ((x0, x1), (y0, y1)) = (span(at.0, w), span(at.1, h));
+        let px = (y0..y1)
+            .step_by(2)
+            .flat_map(|y| (x0..x1).step_by(2).map(move |x| (x, y)))
+            .map(|(x, y)| {
+                let p = frame.pixel(x, y).unwrap_or_default();
+                [p[0], p[1], p[2]]
+            })
+            .collect();
+        Self { px }
+    }
+
+    /// Share of the pixels that changed since `before` (all of them if the window resized).
+    pub fn change(&self, before: &Patch) -> f32 {
+        if self.px.len() != before.px.len() || self.px.is_empty() {
+            return 1.0;
+        }
+        let changed = self
+            .px
+            .iter()
+            .zip(&before.px)
+            .filter(|(a, b)| Thumb::differs(**a, **b))
+            .count();
+        changed as f32 / self.px.len() as f32
     }
 }
 
@@ -2741,25 +2836,45 @@ pub mod vision {
                 (a.min(src - 1), b)
             };
             let cols: Vec<(usize, usize)> = (0..w).map(|x| span(x, w, sw)).collect();
-            let mut px = Vec::with_capacity(w * h);
-            let mut acc = vec![[0u32; 3]; w];
-            for y in 0..h {
-                let (y0, y1) = span(y, h, sh);
-                acc.fill([0; 3]);
-                for sy in y0..y1 {
-                    let row = &self.px[sy * sw..][..sw];
-                    for (a, &(x0, x1)) in acc.iter_mut().zip(&cols) {
-                        for p in &row[x0..x1] {
-                            a[0] += p[0] as u32;
-                            a[1] += p[1] as u32;
-                            a[2] += p[2] as u32;
+            let mut px = vec![[0u8; 3]; w * h];
+            // Output rows `first..` into `out` (whole rows).
+            let rows = |first: usize, out: &mut [[u8; 3]]| {
+                let mut acc = vec![[0u32; 3]; w];
+                for (i, line) in out.chunks_mut(w).enumerate() {
+                    let (y0, y1) = span(first + i, h, sh);
+                    acc.fill([0; 3]);
+                    for sy in y0..y1 {
+                        let row = &self.px[sy * sw..][..sw];
+                        for (a, &(x0, x1)) in acc.iter_mut().zip(&cols) {
+                            for p in &row[x0..x1] {
+                                a[0] += p[0] as u32;
+                                a[1] += p[1] as u32;
+                                a[2] += p[2] as u32;
+                            }
                         }
                     }
+                    for ((o, a), &(x0, x1)) in line.iter_mut().zip(&acc).zip(&cols) {
+                        let n = ((y1 - y0) * (x1 - x0)) as u32;
+                        *o = a.map(|v| ((v + n / 2) / n) as u8);
+                    }
                 }
-                for (a, &(x0, x1)) in acc.iter().zip(&cols) {
-                    let n = ((y1 - y0) * (x1 - x0)) as u32;
-                    px.push(a.map(|v| ((v + n / 2) / n) as u8));
-                }
+            };
+            // A whole frame is worth a few threads (templates and crops are not).
+            let threads = if sw * sh >= 200_000 && h >= 64 {
+                std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+            } else {
+                1
+            };
+            if threads <= 1 || w == 0 {
+                rows(0, &mut px);
+            } else {
+                let per = h.div_ceil(threads);
+                std::thread::scope(|s| {
+                    for (i, chunk) in px.chunks_mut(per * w).enumerate() {
+                        let rows = &rows;
+                        s.spawn(move || rows(i * per, chunk));
+                    }
+                });
             }
             Self {
                 w: w as u32,
@@ -4264,6 +4379,16 @@ pub mod vision {
         }
 
         /// Read everything the bot cares about from a canvas.
+        /// The shop's bottom bar (City and Craft) is on `c`: a quick look (a few ms) for what
+        /// [`Self::read`] calls the shop.
+        pub fn shop_bar(&self, c: &Canvas) -> bool {
+            [Button::City, Button::Craft].into_iter().all(|b| {
+                self.buttons
+                    .iter()
+                    .any(|(k, ui)| *k == b && ui.find(c).is_some())
+            })
+        }
+
         pub fn read(&self, c: &Canvas) -> Reading {
             use std::sync::OnceLock;
             let mut r = Reading {
@@ -4272,9 +4397,15 @@ pub mod vision {
             };
             // Bubbles (and the city's upgrade bars) hang over the world, whose size the HUD
             // setting doesn't change: with a bigger HUD, look for them in a usual-size copy
-            // and scale what is found into this canvas.
-            let world_canvas = (c.hud != 1.0).then(|| Canvas::new(c.orig.clone()));
-            let world = world_canvas.as_ref().unwrap_or(c);
+            // (made by the first search that needs it) and scale what is found into this canvas.
+            let world_canvas = OnceLock::new();
+            let world = || -> &Canvas {
+                if c.hud == 1.0 {
+                    c
+                } else {
+                    world_canvas.get_or_init(|| Canvas::new(c.orig.clone()))
+                }
+            };
             let k = c.hud;
             let to_hud = |(x, y): (u32, u32)| {
                 (
@@ -4293,23 +4424,41 @@ pub mod vision {
             let (energy, level) = (OnceLock::new(), OnceLock::new());
             let (gold, gems) = (OnceLock::new(), OnceLock::new());
             let mut jobs: Vec<Box<dyn Fn() + Sync + '_>> = Vec::new();
-            // First the gray and colour pyramids, side by side (the searches wait for them).
+            // First the gray and colour pyramids, side by side (the searches wait for them),
+            // and the world's copy.
             jobs.push(Box::new(|| {
                 c.plane(true, LEVELS - 1);
             }));
             jobs.push(Box::new(|| {
                 c.plane(false, LEVELS - 1);
             }));
-            if world_canvas.is_some() {
+            if c.hud != 1.0 {
                 jobs.push(Box::new(|| {
-                    world.plane(true, LEVELS - 1);
+                    world().plane(true, LEVELS - 1);
                 }));
             }
+            // Then the slowest searches, so none of them is left running alone at the end.
             for (i, slot) in tails.iter().enumerate() {
                 jobs.push(Box::new(move || {
-                    let _ = slot.set(self.tails(world, k, i));
+                    let _ = slot.set(self.tails(world(), k, i));
                 }));
             }
+            let flags = [
+                (&self.tutorial_box, &tbox),
+                (&self.craft_title, &title),
+                (&self.warn_title, &warning),
+                (&self.gift_title, &gift),
+                (&self.masterpiece_title, &masterpiece),
+                (&self.offer_tab_on, &picker),
+            ];
+            for (ui, slot) in flags {
+                jobs.push(Box::new(move || {
+                    let _ = slot.set(ui.find(c).is_some());
+                }));
+            }
+            jobs.push(Box::new(|| {
+                let _ = more.set(self.more.find(c).map(|m| m.rect.center()));
+            }));
             for ((_, ui), slot) in self.buttons.iter().zip(&buttons) {
                 jobs.push(Box::new(move || {
                     let _ = slot.set(ui.click(c));
@@ -4326,17 +4475,9 @@ pub mod vision {
                 let _ = gold.set(self.counter(c, &self.gold_icon));
                 let _ = gems.set(self.counter(c, &self.gem_icon));
             }));
-            jobs.push(Box::new(|| {
-                let _ = tbox.set(self.tutorial_box.find(c).is_some());
-                let _ = title.set(self.craft_title.find(c).is_some());
-                let _ = warning.set(self.warn_title.find(c).is_some());
-                let _ = gift.set(self.gift_title.find(c).is_some());
-                let _ = masterpiece.set(self.masterpiece_title.find(c).is_some());
-                let _ = picker.set(self.offer_tab_on.find(c).is_some());
-                let _ = more.set(self.more.find(c).map(|m| m.rect.center()));
-            }));
             run_parallel(&jobs);
             drop(jobs);
+            let world = world();
 
             // A green Yes counts only as the refusal's confirmation under the "Warning!" title
             // (a Yes elsewhere could spend gems). That warning covers the sell dialog, whose
@@ -4730,7 +4871,8 @@ pub mod vision {
     /// A story dialog: the game letterboxes the screen (black bars along the top and bottom)
     /// and shows its cream text box along the bottom. Its "more" marker blinks, so the dialog
     /// is recognized by this layout instead. Returns a spot in the box (a tap there shows the
-    /// next line).
+    /// next line). Letterboxed without the box is a scene waiting for a tap on what it shows
+    /// ("Click to open the gift!" over a guildmate's gift): its middle.
     pub fn story_box(img: &Image) -> Option<(u32, u32)> {
         let (w, h) = (img.w, img.h);
         if w < 64 || h < 64 {
@@ -4741,10 +4883,20 @@ pub mod vision {
         };
         let black = |[r, g, b]: [u8; 3]| r.max(g).max(b) < 12;
         let cream = |[r, g, b]: [u8; 3]| r > 220 && g > 210 && b > 185 && r >= b + 15;
+        // (A screen fading to black is black all over: the scene shows between the bars.)
+        let letterboxed = across(1, &black) == 15
+            && across(h - 2, &black) == 15
+            && across(h / 2, &|p| !black(p)) >= 8;
+        if !letterboxed {
+            return None;
+        }
         // Below the text lines, above the box's bottom edge.
         let y = h * 94 / 100;
-        (across(1, &black) == 15 && across(h - 2, &black) == 15 && across(y, &cream) >= 13)
-            .then_some((w / 2, y))
+        Some(if across(y, &cream) >= 13 {
+            (w / 2, y)
+        } else {
+            (w / 2, h / 2)
+        })
     }
 
     /// The yellow count badge at the top right of the shop's Craft button: a crafting slot is
@@ -5057,7 +5209,7 @@ pub mod vision {
     }
 
     /// Threads used to read one frame (the game itself needs CPU too).
-    const WORKERS: usize = 4;
+    const WORKERS: usize = 8;
 
     /// Run every job, on up to [`WORKERS`] threads (this one included).
     fn run_parallel(jobs: &[Box<dyn Fn() + Sync + '_>]) {
