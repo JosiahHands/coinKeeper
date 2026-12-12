@@ -94,6 +94,17 @@ pub fn is_running() -> bool {
     imp::is_running()
 }
 
+/// Memory this app uses, in MB (Windows: private bytes; elsewhere: resident), if the system
+/// tells.
+pub fn memory_mb() -> Option<u64> {
+    imp::memory_mb()
+}
+
+/// Threads this app has running now, if the system tells.
+pub fn thread_count() -> Option<u32> {
+    imp::thread_count()
+}
+
 /// The game's folder inside whichever Steam library has it, if Steam has it installed.
 pub fn steam_game_dir() -> Option<PathBuf> {
     steam_roots().iter().find_map(|root| {
@@ -421,6 +432,50 @@ mod imp {
             found
         }
     }
+
+    pub fn memory_mb() -> Option<u64> {
+        use windows::Win32::System::ProcessStatus::{
+            GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+        };
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        let mut c = PROCESS_MEMORY_COUNTERS_EX {
+            cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: the counters struct is sized as `cb` says; the pseudo handle needs no closing.
+        unsafe {
+            GetProcessMemoryInfo(
+                GetCurrentProcess(),
+                (&raw mut c).cast::<PROCESS_MEMORY_COUNTERS>(),
+                c.cb,
+            )
+        }
+        .ok()?;
+        Some(c.PrivateUsage as u64 / 1_000_000)
+    }
+
+    pub fn thread_count() -> Option<u32> {
+        let me = std::process::id();
+        // SAFETY: plain Toolhelp snapshot walk; the entry struct is sized as the API requires.
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+            let mut entry = PROCESSENTRY32W {
+                dwSize: size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            let mut found = None;
+            let mut ok = Process32FirstW(snap, &mut entry).is_ok();
+            while ok {
+                if entry.th32ProcessID == me {
+                    found = Some(entry.cntThreads);
+                    break;
+                }
+                ok = Process32NextW(snap, &mut entry).is_ok();
+            }
+            let _ = CloseHandle(snap);
+            found
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -458,6 +513,19 @@ mod imp {
             cmdline.contains("shoptitan.exe")
         })
     }
+
+    pub fn memory_mb() -> Option<u64> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let line = status.lines().find(|l| l.starts_with("VmRSS:"))?;
+        let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+        Some(kb / 1000)
+    }
+
+    pub fn thread_count() -> Option<u32> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let line = status.lines().find(|l| l.starts_with("Threads:"))?;
+        line.split_whitespace().nth(1)?.parse().ok()
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -482,6 +550,25 @@ mod imp {
             .output()
             .is_ok_and(|o| o.status.success())
     }
+
+    pub fn memory_mb() -> Option<u64> {
+        let out = Command::new("ps")
+            .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+            .output()
+            .ok()?;
+        let kb: u64 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+        Some(kb / 1000)
+    }
+
+    pub fn thread_count() -> Option<u32> {
+        // `ps -M` lists the process's threads, one line each after a header line.
+        let out = Command::new("ps")
+            .args(["-M", "-p", &std::process::id().to_string()])
+            .output()
+            .ok()?;
+        let lines = String::from_utf8_lossy(&out.stdout).lines().count() as u32;
+        (lines > 1).then(|| lines - 1)
+    }
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
@@ -498,6 +585,14 @@ mod imp {
 
     pub fn is_running() -> bool {
         false
+    }
+
+    pub fn memory_mb() -> Option<u64> {
+        None
+    }
+
+    pub fn thread_count() -> Option<u32> {
+        None
     }
 }
 
@@ -787,7 +882,8 @@ pub mod screen {
         use super::{Frame, GAME_CLOSED, Guard, NOT_RUNNING};
         use crate::types::PlayMode;
         use std::cell::Cell;
-        use std::sync::{Arc, Condvar, Mutex};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{Arc, Condvar, Mutex, mpsc};
         use std::time::{Duration, Instant};
         use windows::Foundation::TypedEventHandler;
         use windows::Graphics::Capture::{
@@ -853,9 +949,9 @@ pub mod screen {
             SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageTimeoutW, SendNotifyMessageW,
             SetCursorPos, SetForegroundWindow, SetWindowPos, SetWindowsHookExW, ShowWindow,
             UnhookWindowsHookEx, WA_ACTIVE, WA_INACTIVE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_ACTIVATE,
-            WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
-            WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-            WM_XBUTTONDOWN, WM_XBUTTONUP, WindowFromPoint,
+            WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+            WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN,
+            WM_XBUTTONUP, WindowFromPoint,
         };
         use windows::core::{BOOL, Interface, PWSTR, factory};
 
@@ -899,10 +995,15 @@ pub mod screen {
             }
         }
 
+        /// Least time between starting capture sessions (each one a new graphics device).
+        const CAPTURE_RESTART_EVERY: Duration = Duration::from_secs(1);
+
         pub struct Window {
             /// `HWND` as an integer so `Window` is `Send`.
             hwnd: isize,
             capture: Option<Capture>,
+            /// When a capture session was last started (see [`CAPTURE_RESTART_EVERY`]).
+            capture_started: Option<Instant>,
             last_frame: Option<Frame>,
             /// Tick right after our own last real click (Idle mode), and where we left the cursor.
             bot_input_tick: Option<(u32, (i32, i32))>,
@@ -922,6 +1023,7 @@ pub mod screen {
                 Ok(Self {
                     hwnd: hwnd.0 as isize,
                     capture: None,
+                    capture_started: None,
                     last_frame: None,
                     bot_input_tick: None,
                     user_input_tick: Cell::new(last_input_tick()),
@@ -964,6 +1066,17 @@ pub mod screen {
                     restore_quietly(hwnd);
                 }
                 if self.capture.is_none() {
+                    // A session is a new graphics device and driver threads: after a failure,
+                    // start one at most about once a second.
+                    if self
+                        .capture_started
+                        .is_some_and(|t| t.elapsed() < CAPTURE_RESTART_EVERY)
+                    {
+                        return Err("Capturing the Shop Titans window failed; trying again \
+                                    shortly."
+                            .into());
+                    }
+                    self.capture_started = Some(Instant::now());
                     self.capture = Some(Capture::new(hwnd).map_err(|e| {
                         format!("Couldn't start capturing the Shop Titans window: {e}")
                     })?);
@@ -998,8 +1111,10 @@ pub mod screen {
                             .into()),
                     },
                     Err(e) => {
-                        // Drop the session so the next call starts a fresh one.
+                        // Drop the session so a later call starts a fresh one, which must then
+                        // show a picture of its own (an old one would hide a lasting failure).
                         self.capture = None;
+                        self.last_frame = None;
                         Err(format!("Capturing the Shop Titans window failed: {e}"))
                     }
                 }
@@ -1730,77 +1845,119 @@ pub mod screen {
             }
         }
 
-        /// Where a [`HookThread`] is in starting up. A thread the starter gave up on removes
-        /// its hooks itself as soon as it sees it was abandoned.
-        #[derive(Clone, Copy, PartialEq)]
-        enum HookState {
-            Starting,
-            Running(u32),
-            Failed,
-            Abandoned,
+        /// Ask the hook thread to put the hooks in (`WM_HOOKS_IN`) or take them out.
+        const WM_HOOKS_IN: u32 = WM_APP + 1;
+        const WM_HOOKS_OUT: u32 = WM_APP + 2;
+
+        /// The number of the last request the hook thread handled (see [`HOOKS_ASKED`]), and
+        /// whether both hooks are in now.
+        static HOOKS_DONE: (Mutex<(u64, bool)>, Condvar) = (Mutex::new((0, false)), Condvar::new());
+        /// Numbers each request to the hook thread, so a late answer to an earlier one (that
+        /// timed out) is never taken for the answer to a later one.
+        static HOOKS_ASKED: AtomicU64 = AtomicU64::new(0);
+
+        /// The thread that owns the [`hold_user_mouse`] and [`hold_user_keys`] hooks and pumps
+        /// messages for them (a low-level hook runs on the installing thread, which must not
+        /// block): started once and kept, its id here. Not a thread per click: some graphics
+        /// drivers keep memory for every thread the app ever starts (see `vision::pool`).
+        static HOOK_THREAD: Mutex<Option<u32>> = Mutex::new(None);
+
+        fn hook_thread() -> Result<u32, String> {
+            let mut id = lock(&HOOK_THREAD);
+            if let Some(id) = *id {
+                return Ok(id);
+            }
+            let (tx, rx) = mpsc::channel();
+            std::thread::Builder::new()
+                .name("coinkeeper-hooks".into())
+                // SAFETY: plain message-loop calls; a hook is only removed by the thread that
+                // put it in.
+                .spawn(move || unsafe {
+                    let mut msg = MSG::default();
+                    // Make sure the thread has a message queue before anyone posts to it.
+                    let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+                    if tx.send(GetCurrentThreadId()).is_err() {
+                        // Started too late: nobody knows this thread, so nobody would end it.
+                        return;
+                    }
+                    let module = GetModuleHandleW(None).ok().map(HINSTANCE::from);
+                    let mut hooks = Vec::new();
+                    while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                        match msg.message {
+                            WM_HOOKS_IN if hooks.is_empty() => {
+                                let mouse = SetWindowsHookExW(
+                                    WH_MOUSE_LL,
+                                    Some(hold_user_mouse),
+                                    module,
+                                    0,
+                                );
+                                let keys = SetWindowsHookExW(
+                                    WH_KEYBOARD_LL,
+                                    Some(hold_user_keys),
+                                    module,
+                                    0,
+                                );
+                                hooks = [mouse, keys].into_iter().flatten().collect();
+                            }
+                            WM_HOOKS_IN => {}
+                            WM_HOOKS_OUT => {
+                                for hook in hooks.drain(..) {
+                                    let _ = UnhookWindowsHookEx(hook);
+                                }
+                            }
+                            _ => continue,
+                        }
+                        let (m, cv) = &HOOKS_DONE;
+                        let mut done = lock(m);
+                        *done = (msg.wParam.0 as u64, hooks.len() == 2);
+                        cv.notify_all();
+                    }
+                })
+                .map_err(|e| format!("Couldn't start watching the mouse and keyboard: {e}"))?;
+            let started = rx
+                .recv_timeout(Duration::from_secs(2))
+                .map_err(|_| "Couldn't start watching the mouse and keyboard.".to_string())?;
+            *id = Some(started);
+            Ok(started)
         }
 
-        /// A thread that owns the [`hold_user_mouse`] and [`hold_user_keys`] hooks and pumps
-        /// messages for them (a low-level hook runs on the installing thread, which must not
-        /// block). Removed again when dropped, so the hooks only exist for one click.
-        struct HookThread {
-            thread_id: u32,
-            handle: Option<std::thread::JoinHandle<()>>,
+        /// Send `msg` to the hook thread and wait (up to 2 s) until it's handled. True if both
+        /// hooks are in afterwards.
+        fn ask_hooks(msg: u32) -> Result<bool, String> {
+            let id = hook_thread()?;
+            let (m, cv) = &HOOKS_DONE;
+            let done = lock(m);
+            let want = HOOKS_ASKED.fetch_add(1, Ordering::SeqCst) + 1;
+            // SAFETY: posting to our own thread, which has a message queue.
+            if let Err(e) = unsafe { PostThreadMessageW(id, msg, WPARAM(want as usize), LPARAM(0)) }
+            {
+                // The thread is gone: start a new one next time.
+                drop(done);
+                let mut known = lock(&HOOK_THREAD);
+                if *known == Some(id) {
+                    *known = None;
+                }
+                return Err(format!("Couldn't reach the input watcher: {e}"));
+            }
+            let (done, _) = cv
+                .wait_timeout_while(done, Duration::from_secs(2), |d| d.0 < want)
+                .unwrap_or_else(|e| e.into_inner());
+            if done.0 < want {
+                return Err("The input watcher didn't answer in time.".into());
+            }
+            Ok(done.1)
         }
+
+        /// The hooks, in for one click (a [`CursorLoan`]); taken out again when dropped.
+        struct HookThread;
 
         impl HookThread {
             fn start() -> Result<Self, String> {
-                let state = Arc::new((Mutex::new(HookState::Starting), Condvar::new()));
-                let s = state.clone();
-                let handle = std::thread::spawn(move || {
-                    // SAFETY: the hooks are removed before the thread ends; GetMessage services
-                    // them meanwhile.
-                    unsafe {
-                        let module = GetModuleHandleW(None).ok().map(HINSTANCE::from);
-                        let mut msg = MSG::default();
-                        // Make sure the thread has a message queue before anyone posts to it.
-                        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
-                        let mouse =
-                            SetWindowsHookExW(WH_MOUSE_LL, Some(hold_user_mouse), module, 0);
-                        let keys =
-                            SetWindowsHookExW(WH_KEYBOARD_LL, Some(hold_user_keys), module, 0);
-                        let run = {
-                            let (m, cv) = &*s;
-                            let mut st = lock(m);
-                            let run = *st == HookState::Starting && mouse.is_ok() && keys.is_ok();
-                            *st = match *st {
-                                HookState::Starting if run => {
-                                    HookState::Running(GetCurrentThreadId())
-                                }
-                                HookState::Starting => HookState::Failed,
-                                other => other,
-                            };
-                            cv.notify_all();
-                            run
-                        };
-                        if run {
-                            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {}
-                        }
-                        for hook in [mouse, keys].into_iter().flatten() {
-                            let _ = UnhookWindowsHookEx(hook);
-                        }
-                    }
-                });
-                let (m, cv) = &*state;
-                let mut st = cv
-                    .wait_timeout_while(lock(m), Duration::from_secs(2), |s| {
-                        *s == HookState::Starting
-                    })
-                    .map(|(st, _)| st)
-                    .unwrap_or_else(|e| e.into_inner().0);
-                match *st {
-                    HookState::Running(thread_id) => Ok(Self {
-                        thread_id,
-                        handle: Some(handle),
-                    }),
+                match ask_hooks(WM_HOOKS_IN) {
+                    Ok(true) => Ok(Self),
                     _ => {
-                        // Too slow: the thread removes its hooks once it gets that far.
-                        *st = HookState::Abandoned;
+                        // Whatever got in (now or once the thread gets to it) comes out again.
+                        let _ = ask_hooks(WM_HOOKS_OUT);
                         Err(
                             "Couldn't watch the mouse and keyboard during a background click."
                                 .into(),
@@ -1812,20 +1969,7 @@ pub mod screen {
 
         impl Drop for HookThread {
             fn drop(&mut self) {
-                // SAFETY: posting WM_QUIT to our own hook thread, which has a message queue.
-                let posted = (0..20).any(|_| {
-                    let ok = unsafe {
-                        PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0))
-                    }
-                    .is_ok();
-                    if !ok {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    ok
-                });
-                if posted && let Some(h) = self.handle.take() {
-                    let _ = h.join();
-                }
+                let _ = ask_hooks(WM_HOOKS_OUT);
             }
         }
 

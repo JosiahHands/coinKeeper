@@ -833,6 +833,42 @@ mod game {
         assert_eq!(game::find(&Settings::default()), Ok(GameInstall::Steam));
         println!("{} (running: {})", dir.display(), game::is_running());
     }
+
+    #[test]
+    fn tells_its_memory_and_threads() {
+        if cfg!(any(windows, target_os = "linux", target_os = "macos")) {
+            assert!(game::memory_mb().is_some_and(|mb| mb > 0));
+            assert!(game::thread_count().is_some_and(|n| n >= 1));
+        }
+    }
+
+    /// Lines written at once from many threads (the bot's and a panicking one) come out whole,
+    /// one per line.
+    #[test]
+    fn activity_lines_never_interleave() {
+        let dir = std::env::temp_dir().join(format!("coinkeeper-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                let dir = &dir;
+                s.spawn(move || {
+                    for i in 0..200 {
+                        coinkeeper::bot::append_activity(dir, &format!("thread {t} line {i} end"));
+                    }
+                });
+            }
+        });
+        let log = std::fs::read_to_string(dir.join("activity.log")).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 8 * 200);
+        assert!(
+            lines
+                .iter()
+                .all(|l| l.ends_with(" end") && l.matches("thread").count() == 1),
+            "{log}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 mod update {
@@ -1023,6 +1059,13 @@ mod bot {
     //! - quest_explore_big_hud_960x540: a quest area (Aurora Caves) with Explore Area.
     //! - sell_arrows_big_hud_960x540: an out-of-stock sell dialog, whose ‹ › item arrows look
     //!   like the upgrade dialog's.
+    //! - pet_view_big_hud_960x540: the shop's pet (Back, Customize, Pedigree, Feed), with a
+    //!   building's green upgrade arrow in the scenery. Overnight in December 2026 nothing on
+    //!   it was recognized and the bot restarted the game every two minutes for hours.
+    //! - hero_level_up_big_hud_960x540: a hero's "LEVEL UP!" (stats, Continue low on the
+    //!   screen), letterboxed like a story scene; tapped in the middle for five minutes.
+    //! - steam_error_960x540: the loading screen's "Error - Failed identification. Make sure
+    //!   your Steam application is open." with Retry and a red X (Steam signed in elsewhere).
     //!
     //! Kept in pieces (see `PIECES`), captured at 1600x900 in Background mode:
     //! - sell_hero_960x540: a hero's sell dialog (Refuse, Sell, Wait) for a Warrior Helmet the
@@ -1084,6 +1127,9 @@ mod bot {
         ("game_menu_big_hud_960x540", 28873, 960, 540),
         ("quest_explore_big_hud_960x540", 29413, 960, 540),
         ("sell_arrows_big_hud_960x540", 29953, 960, 540),
+        ("pet_view_big_hud_960x540", 30493, 960, 540),
+        ("hero_level_up_big_hud_960x540", 31033, 960, 540),
+        ("steam_error_960x540", 31573, 960, 540),
         ("tutorial_1280x720", 9403, 1280, 720),
     ];
 
@@ -3214,6 +3260,381 @@ mod bot {
         assert!(check.check(&frame).unwrap_err().contains("gems"));
     }
 
+    // ---- Screens it once got stuck on all night ----
+
+    fn at_big(name: &str) -> Reading {
+        Library::get().read(&Canvas::with_hud(fixture(name), vision::HUD_SIZES[1]))
+    }
+
+    /// Work-space point `p` of `r` in 1600x900 window pixels.
+    fn px_of(r: &Reading, p: (u32, u32)) -> (u32, u32) {
+        (p.0 * 1600 / r.size.0, p.1 * 900 / r.size.1)
+    }
+
+    #[test]
+    fn leaves_the_pet_screen_by_its_back_button() {
+        let r = at_big("pet_view_big_hud_960x540");
+        assert!(r.pet, "{:?}", r.seen);
+        // The building's green upgrade arrow behind the pet is no tutorial arrow to follow.
+        assert!(r.arrow.is_none(), "{:?}", r.arrow);
+        let back = r.button(Button::Back).expect("Back");
+        assert!(
+            near(px_of(&r, back), (1040, 805), 30),
+            "{:?}",
+            px_of(&r, back)
+        );
+        let (at, why) = clicked(real_brain(Settings::default()).decide(&r, Instant::now()));
+        assert!(why.contains("pet"), "{why}");
+        assert_eq!(at, back);
+    }
+
+    #[test]
+    fn leaves_the_pet_alone_once_a_customer_bubble_turned_out_to_be_it() {
+        let shop = read("shop_958x1000.png");
+        let pet = at_big("pet_view_big_hud_960x540");
+        let t0 = Instant::now();
+        let mut b = real_brain(Settings::default());
+        let (first, why) = clicked(b.decide(&shop, t0));
+        assert!(why.contains("customer"), "{why}");
+        let (_, why) = clicked(b.decide(&pet, t0 + Duration::from_secs(2)));
+        assert!(why.contains("pet"), "{why}");
+        b.reacted(first);
+        // Like any bubble that opened something else, left alone for a while (not for long:
+        // a real customer may stand there next).
+        let a = b.decide(&shop, t0 + Duration::from_secs(60));
+        if let Action::Click { at, .. } = a {
+            assert!(!near(at, first, 30), "tapped it again at once");
+        }
+    }
+
+    #[test]
+    fn continues_past_a_heros_level_up() {
+        // Its Continue sits low (below the middle two thirds), under a letterboxed scene that
+        // was taken for a story to tap through.
+        let r = at_big("hero_level_up_big_hud_960x540");
+        let go = r.button(Button::Continue).expect("Continue");
+        assert!(near(px_of(&r, go), (1142, 788), 30), "{:?}", px_of(&r, go));
+        let (at, why) = clicked(real_brain(Settings::default()).decide(&r, Instant::now()));
+        assert_eq!(at, go, "{why}");
+        assert!(why.contains("reward"), "{why}");
+    }
+
+    #[test]
+    fn backs_out_of_a_screen_where_only_a_back_button_is_known() {
+        // The pet screen with its Feed button painted over: nothing on it is known but Back. It
+        // stays an unknown screen (so the bot still taps past it and restarts if that fails),
+        // whose Back is tried first.
+        let mut img = fixture("pet_view_big_hud_960x540");
+        for y in 420..540 {
+            for x in 850..960 {
+                img.px[y * 960 + x] = [120, 60, 30];
+            }
+        }
+        let r = Library::get().read(&Canvas::with_hud(img, vision::HUD_SIZES[1]));
+        assert!(!r.pet && !r.recognized(), "{:?}", r.buttons);
+        let back = r.back_out.expect("Back");
+        assert!(
+            near(px_of(&r, back), (1040, 805), 30),
+            "{:?}",
+            px_of(&r, back)
+        );
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let mut b = real_brain(Settings::default());
+        assert!(matches!(b.decide(&r, t0), Action::Wait(_)));
+        let (at, why) = clicked(b.decide(&r, s(9)));
+        assert_eq!(at, back);
+        assert!(why.contains("Back"), "{why}");
+        // It did nothing: tap past the screen while it cools down (the two take turns), and
+        // restart the game in the end.
+        b.clicked(at, s(9));
+        let (at, why) = clicked(b.decide(&r, s(12)));
+        assert_ne!(at, back);
+        assert!(why.contains("Tapping past"), "{why}");
+        assert!(b.wants_restart(s(121)));
+    }
+
+    /// What v0.3.0 read on every screenshot (`name hud | buttons`, sorted), so the new screens'
+    /// buttons can't have changed what the bot sees anywhere else.
+    const V030_BUTTONS: &str = "\
+city_958x1000 1 | Complete@385,125 Market@453,904 Quest@854,828 Shop@333,906
+city_958x1000 1.6 |
+city_market_1280x673 1 | Complete@477,113 Market@142,475 Quest@902,474 Shop@29,475
+city_market_1280x673 1.6 |
+craft_menu_1280x673 1 | Close@941,61 CraftAgain@52,364
+craft_menu_1280x673 1.6 | Close@588,38
+craft_ready_1280x673 1 | City@29,475 CollectCraft@846,477 Craft@909,476 Design@252,482 Goals@142,480
+craft_ready_1280x673 1.6 |
+craft_ready_pulse_1280x673 1 | City@29,475 CollectCraft@846,477 Craft@909,476 Design@252,482 Goals@142,480
+craft_ready_pulse_1280x673 1.6 |
+craft_running_1280x673 1 | City@29,475 Craft@909,476 Design@252,482 Goals@142,480
+craft_running_1280x673 1.6 |
+crafts_ready_960x540 1 | City@29,507 CollectCraft@840,511 Craft@902,508 Design@250,514 Goals@141,512
+crafts_ready_960x540 1.6 |
+dialog_1280x673 1 |
+dialog_1280x673 1.6 |
+furniture_960x540 1 | Back@864,507
+furniture_960x540 1.6 |
+gift_960x540 1 | Accept@611,347 Refuse@316,346
+gift_960x540 1.6 |
+inventory_1600x900 1 | Close@934,61 OfferItem@52,431
+inventory_1600x900 1.6 |
+item_received_960x540 1 | Continue@480,510
+item_received_960x540 1.6 |
+market_1280x673 1 | Close@613,150 ExpandPlot@383,248 MarketSlot@383,329
+market_1280x673 1.6 |
+pass_popup_1280x673 1 | Close@670,145
+pass_popup_1280x673 1.6 | Close@419,90
+refuse_warning_1600x900 1 | ConfirmRefuse@544,338
+refuse_warning_1600x900 1.6 |
+reward_960x540 1 | Continue@480,506
+reward_960x540 1.6 |
+story_960x540 1 |
+story_960x540 1.6 |
+sell_1280x673 1 | Discount@610,209 Refuse@318,319 Sell@605,319 Surcharge@639,263
+sell_1280x673 1.6 |
+sell_discounted_1280x673 1 | Refuse@318,319 Sell@605,319
+sell_discounted_1280x673 1.6 |
+sell_out_of_stock_1280x673 1 | Refuse@318,319
+sell_out_of_stock_1280x673 1.6 |
+shop_958x1000 1 | City@333,906 Craft@861,830 Design@571,911 Goals@452,909
+shop_958x1000 1.6 |
+shop_big_hud_960x540 1 |
+shop_big_hud_960x540 1.6 | City@29,305 Craft@542,306 Design@250,312 Goals@141,310
+offer_warning_big_hud_960x540 1 |
+offer_warning_big_hud_960x540 1.6 | ConfirmRefuse@364,237
+offer_big_hud_960x540 1 |
+offer_big_hud_960x540 1.6 | Refuse@136,245
+guild_gift_big_hud_960x540 1 |
+guild_gift_big_hud_960x540 1.6 | GiftConfirm@300,274
+guild_gift_finish_big_hud_960x540 1 |
+guild_gift_finish_big_hud_960x540 1.6 | GiftConfirm@300,274
+masterpiece_big_hud_960x540 1 |
+masterpiece_big_hud_960x540 1.6 | Masterpiece@225,301
+upgrade_rack_big_hud_960x540 1 |
+upgrade_rack_big_hud_960x540 1.6 | Close@571,58 UpgradeGold@371,282 UpgradeNext@243,171
+upgrade_bin_big_hud_960x540 1 |
+upgrade_bin_big_hud_960x540 1.6 | Close@571,58 UpgradeGold@371,282 UpgradeNext@243,171
+expand_shop_big_hud_960x540 1 |
+expand_shop_big_hud_960x540 1.6 | Close@429,85 ExpandGold@231,258 GoBack@300,304
+upgrade_busy_big_hud_960x540 1 |
+upgrade_busy_big_hud_960x540 1.6 | Close@429,108
+upgrade_running_big_hud_960x540 1 |
+upgrade_running_big_hud_960x540 1.6 | Close@449,57
+upgrade_finished_big_hud_960x540 1 |
+upgrade_finished_big_hud_960x540 1.6 | Continue@300,308
+upgrade_complete_shop_big_hud_960x540 1 |
+upgrade_complete_shop_big_hud_960x540 1.6 | City@29,305 CollectCraft@480,309 Craft@542,306 Design@250,312 FurnitureComplete@304,84 Goals@141,310
+design_big_hud_960x540 1 |
+design_big_hud_960x540 1.6 | DesignDone@301,304 EditShop@566,313
+edit_shop_big_hud_960x540 1 |
+edit_shop_big_hud_960x540 1.6 | ExpandPlot@203,120 GoBack@300,304
+furniture_bar_big_hud_960x540 1 |
+furniture_bar_big_hud_960x540 1.6 | Back@323,305 FurnitureUpgrade@444,303
+game_menu_big_hud_960x540 1 |
+game_menu_big_hud_960x540 1.6 | MenuClose@575,18
+quest_explore_big_hud_960x540 1 |
+quest_explore_big_hud_960x540 1.6 | Close@583,21 Explore@469,297
+sell_arrows_big_hud_960x540 1 |
+sell_arrows_big_hud_960x540 1.6 | Refuse@137,245
+pet_view_big_hud_960x540 1 |
+pet_view_big_hud_960x540 1.6 |
+hero_level_up_big_hud_960x540 1 |
+hero_level_up_big_hud_960x540 1.6 |
+steam_error_960x540 1 |
+steam_error_960x540 1.6 | Close@429,108
+tutorial_1280x720 1 | City@29,507 Craft@902,508 Design@250,514 Goals@141,512
+tutorial_1280x720 1.6 |
+achievements_960x540 1 | ClaimReward@379,255 Close@625,160
+achievements_960x540 1.6 |
+building_invest_960x540 1 | Close@751,163
+building_invest_960x540 1.6 |
+building_levelup_960x540 1 | Continue@594,396
+building_levelup_960x540 1.6 |
+city_quest_ready_960x540 1 | CollectQuest@840,511 Market@141,507 Shop@29,507
+city_quest_ready_960x540 1.6 |
+goals_claim_960x540 1 | ClaimReward@384,238 Close@607,156
+goals_claim_960x540 1.6 |
+market_create_960x540 1 | Close@614,163 CreateOffer@415,227
+market_create_960x540 1.6 |
+offer_confirm_960x540 1 | Close@614,163 Confirm@543,378
+offer_confirm_960x540 1.6 |
+offer_items_960x540 1 | Close@934,61 OfferItem@52,431
+offer_items_960x540 1.6 |
+offer_quantity_960x540 1 | Close@614,163 Next@543,378
+offer_quantity_960x540 1.6 |
+quest_areas_960x540 1 | Close@934,61 QuestArea@262,433
+quest_areas_960x540 1.6 |
+quest_battle_960x540 1 | SkipBattle@907,519
+quest_battle_960x540 1.6 |
+quest_loot_960x540 1 | CollectLoot@407,404
+quest_loot_960x540 1.6 |
+quest_team_960x540 1 | Close@763,123 Explore@649,398
+quest_team_960x540 1.6 |
+title_acquired_960x540 1 | Continue@550,403 Continue@552,403
+title_acquired_960x540 1.6 |
+trade_slot_purchase_960x540 1 | Close@609,209
+trade_slot_purchase_960x540 1.6 |
+big_hud_960x540 1 |
+big_hud_960x540 1.6 | City@29,305
+worker_levelup_960x540 1 | Continue@595,397
+worker_levelup_960x540 1.6 |
+market_trade_done_960x540 1 | Close@609,167 CollectMarket@455,289 ExpandPlot@380,264
+market_trade_done_960x540 1.6 |
+sell_hero_960x540 1 | Refuse@316,346 Sell@601,346
+sell_hero_960x540 1.6 |
+missing_requirements_960x540 1 | Close@609,192
+missing_requirements_960x540 1.6 |
+";
+
+    #[test]
+    fn the_new_screens_change_nothing_the_bot_saw_before() {
+        // Every screenshot reads the same buttons as in v0.3.0 at both HUD sizes, except the
+        // ones v0.3.1 learned to get out of. And none but the pet's reads as the pet's.
+        let changed = [
+            ("pet_view_big_hud_960x540 1.6", "Back@390,304"),
+            ("hero_level_up_big_hud_960x540 1.6", "Continue@429,295"),
+            ("steam_error_960x540 1", "Retry@480,378"),
+            ("steam_error_960x540 1.6", "Close@429,108 Retry@300,236"),
+        ];
+        let mut want: std::collections::BTreeMap<String, String> = V030_BUTTONS
+            .lines()
+            .map(|l| {
+                let (k, v) = l.split_once(" |").unwrap();
+                (k.to_string(), v.trim().to_string())
+            })
+            .collect();
+        for (k, v) in changed {
+            assert!(want.insert(k.to_string(), v.to_string()).is_some(), "{k}");
+        }
+        let mut names: Vec<&str> = SCREENS
+            .iter()
+            .map(|s| s.0)
+            .chain(PIECES.iter().map(|p| p.0))
+            .collect();
+        names.dedup();
+        let mut got = std::collections::BTreeMap::new();
+        for name in names {
+            for hud in vision::HUD_SIZES {
+                let r = Library::get().read(&Canvas::with_hud(fixture(name), hud));
+                let pet = name.starts_with("pet_view") && hud > 1.0;
+                assert_eq!(r.pet, pet, "{name} at {hud}");
+                let mut buttons: Vec<String> = r
+                    .buttons
+                    .iter()
+                    .map(|(b, p)| format!("{b:?}@{},{}", p.0, p.1))
+                    .collect();
+                buttons.sort();
+                got.insert(format!("{name} {hud}"), buttons.join(" "));
+            }
+        }
+        let diffs: Vec<String> = want
+            .iter()
+            .filter(|(k, v)| got.get(*k) != Some(*v))
+            .map(|(k, v)| format!("{k}: was {v:?}, now {:?}", got.get(k)))
+            .chain(
+                got.keys()
+                    .filter(|k| !want.contains_key(*k))
+                    .map(|k| format!("{k}: new")),
+            )
+            .collect();
+        assert!(diffs.is_empty(), "{}", diffs.join("\n"));
+    }
+
+    #[test]
+    fn retries_the_steam_sign_in_instead_of_closing_its_error() {
+        // Read at either HUD size (whichever the bot was using when the game restarted).
+        for hud in vision::HUD_SIZES {
+            let r = Library::get().read(&Canvas::with_hud(fixture("steam_error_960x540"), hud));
+            let retry = r.button(Button::Retry).expect("Retry");
+            assert!(
+                near(px_of(&r, retry), (800, 630), 30),
+                "{hud}: {:?}",
+                px_of(&r, retry)
+            );
+            let t0 = Instant::now();
+            let mut b = real_brain(Settings::default());
+            let (at, why) = clicked(b.decide(&r, t0));
+            assert_eq!(at, retry, "{hud}: {why}");
+            assert!(why.contains("Retry"), "{why}");
+            // The error came straight back: not the X, and not again at once.
+            b.clicked(at, t0);
+            b.reacted(at);
+            let a = b.decide(&r, t0 + Duration::from_secs(5));
+            assert!(
+                matches!(&a, Action::Wait(w) if w.contains("Steam")),
+                "{a:?}"
+            );
+            let (again, _) = clicked(b.decide(&r, t0 + Duration::from_secs(31)));
+            assert_eq!(again, retry);
+        }
+    }
+
+    #[test]
+    fn retry_is_only_the_steam_errors() {
+        let names = SCREENS
+            .iter()
+            .map(|s| s.0)
+            .chain(PIECES.iter().map(|p| p.0));
+        for name in names.filter(|n| !n.starts_with("steam_error")) {
+            for hud in vision::HUD_SIZES {
+                let r = Library::get().read(&Canvas::with_hud(fixture(name), hud));
+                assert!(r.button(Button::Retry).is_none(), "{name} at {hud}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_restart_that_gets_nothing_done_waits_longer_each_time() {
+        use coinkeeper::bot::{RESTART_HOLD_FIRST, RESTART_HOLD_MAX, Restarts};
+        let thumb = |name: &str| {
+            let img = fixture(name);
+            Thumb::new(&Frame {
+                width: img.w,
+                height: img.h,
+                rgba: img
+                    .px
+                    .iter()
+                    .flat_map(|p| [p[0], p[1], p[2], 255])
+                    .collect(),
+            })
+        };
+        let (pet, shop) = (
+            thumb("pet_view_big_hud_960x540"),
+            thumb("shop_big_hud_960x540"),
+        );
+        let t0 = Instant::now();
+        let m = |n: u64| t0 + Duration::from_secs(n * 60);
+        let mut r = Restarts::default();
+        assert_eq!(r.allow(&pet, m(0)), Ok(()));
+        // The game came back to the same screen: no restart every two minutes all night.
+        assert_eq!(r.allow(&pet, m(2)), Err(Some(RESTART_HOLD_FIRST)));
+        assert_eq!(r.allow(&pet, m(5)), Err(None));
+        assert_eq!(r.allow(&pet, m(12)), Ok(()));
+        assert_eq!(r.allow(&pet, m(14)), Err(Some(RESTART_HOLD_FIRST * 2)));
+        assert_eq!(r.allow(&pet, m(33)), Err(None));
+        assert_eq!(r.allow(&pet, m(34)), Ok(()));
+        assert_eq!(r.allow(&pet, m(36)), Err(Some(RESTART_HOLD_FIRST * 4)));
+        assert_eq!(r.allow(&pet, m(76)), Ok(()));
+        assert_eq!(r.allow(&pet, m(78)), Err(Some(RESTART_HOLD_MAX)));
+        // A new screen gets one restart of its own, even during a hold.
+        let mut r = Restarts::default();
+        assert_eq!(r.allow(&pet, m(0)), Ok(()));
+        assert_eq!(r.allow(&shop, m(2)), Ok(()));
+        let mut r = Restarts::default();
+        assert_eq!(r.allow(&pet, m(0)), Ok(()));
+        assert_eq!(r.allow(&pet, m(2)), Err(Some(RESTART_HOLD_FIRST)));
+        assert_eq!(r.allow(&shop, m(3)), Ok(()));
+        // Two screens taking turns, nothing done in between: held off all the same.
+        let mut r = Restarts::default();
+        assert_eq!(r.allow(&pet, m(0)), Ok(()));
+        assert_eq!(r.allow(&shop, m(2)), Ok(()));
+        assert_eq!(r.allow(&pet, m(4)), Err(Some(RESTART_HOLD_FIRST)));
+        assert_eq!(r.allow(&shop, m(6)), Err(None));
+        assert_eq!(r.allow(&pet, m(14)), Ok(()));
+        assert_eq!(r.allow(&shop, m(16)), Err(Some(RESTART_HOLD_FIRST * 2)));
+    }
+
     #[test]
     fn a_build_is_paid_for_only_if_a_fresh_frame_reads_the_same() {
         use coinkeeper::bot::{Recheck, Spend};
@@ -3936,6 +4357,42 @@ mod live_settings {
         let (fps, _, p95, _) = live_view_pace(4);
         assert!(fps >= 5.0, "{fps:.1} pictures/s");
         assert!(p95 < 600, "95th-percentile gap {p95} ms");
+    }
+
+    #[test]
+    fn live_view_shows_twenty_pictures_a_second_while_the_bot_waits() {
+        // A screen the bot only waits on for now (nothing recognized, not yet time to tap past
+        // it), in a game that animates: a steady 20 pictures a second (it was 15 at most, and
+        // none at all during each wait).
+        let fake = FakeGame::new(Frame {
+            width: 1280,
+            height: 673,
+            rgba: vec![0; 1280 * 673 * 4],
+        });
+        fake.0.flicker.store(true, Ordering::SeqCst);
+        *fake.0.frame_gap.lock().unwrap() = Duration::from_millis(16);
+        let bot = Bot::start_with(quick(), fake.clone());
+        let times = Arc::new(Mutex::new(Vec::<Instant>::new()));
+        let t = times.clone();
+        bot.on_preview(move || t.lock().unwrap().push(Instant::now()));
+        std::thread::sleep(Duration::from_secs(4));
+        bot.stop();
+        assert!(fake.seen().clicks.is_empty(), "the bot clicked");
+        let times = times.lock().unwrap().clone();
+        // From the second picture on (the first look takes longer). The typical gap shows the
+        // pace; the overall rate only that it never runs ahead of it (a busy CI machine may
+        // stall a picture now and then).
+        assert!(times.len() >= 20, "only {} pictures in 4 s", times.len());
+        let times = &times[1..];
+        let fps = (times.len() - 1) as f64 / (times[times.len() - 1] - times[0]).as_secs_f64();
+        let mut gaps: Vec<u128> = times
+            .windows(2)
+            .map(|w| (w[1] - w[0]).as_millis())
+            .collect();
+        gaps.sort_unstable();
+        let median = gaps[gaps.len() / 2];
+        assert!((40..=70).contains(&median), "median gap {median} ms");
+        assert!(fps <= 21.0, "{fps:.1} pictures/s");
     }
 
     #[test]

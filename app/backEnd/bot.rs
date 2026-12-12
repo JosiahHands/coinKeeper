@@ -70,6 +70,50 @@ pub fn record_dir() -> std::path::PathBuf {
 
 /// The activity log is started over (the old one kept as `activity.old.log`) past this size.
 const RECORD_LOG_MAX: u64 = 2_000_000;
+
+/// Append `line` to `activity.log` in `dir`, with the time. Best effort: a full disk never
+/// stops the bot.
+pub fn append_activity(dir: &std::path::Path, line: &str) {
+    use std::io::Write;
+    // One writer at a time (the bot's thread, a panic on another), so lines never interleave
+    // and the log is started over only once.
+    static WRITING: Mutex<()> = Mutex::new(());
+    let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let path = dir.join("activity.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > RECORD_LOG_MAX) {
+        let _ = std::fs::rename(&path, dir.join("activity.old.log"));
+    }
+    let _ = std::fs::create_dir_all(dir);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let text = format!("{} {line}\n", utc_stamp(unix_secs()));
+        let _ = f.write_all(text.as_bytes());
+    }
+}
+
+/// From now on a panic on any thread (the window's too, which would otherwise vanish without
+/// a word) is written to the activity log in `dir`, then handled as before.
+pub fn log_panics(dir: std::path::PathBuf) {
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        append_activity(
+            &dir,
+            &format!(
+                "coinKeeper hit a bug on its {} thread: {}",
+                thread.name().unwrap_or("unnamed"),
+                info.to_string().replace('\n', " ")
+            ),
+        );
+        before(info);
+    }));
+}
+
+/// How often the activity log notes how much memory the app uses.
+const MEMORY_NOTE_EVERY: Duration = Duration::from_secs(60 * 60);
 /// Pictures of unrecognized screens kept, and at most one saved per this long.
 const RECORD_SCREENS: usize = 30;
 const RECORD_SCREEN_EVERY: Duration = Duration::from_secs(60);
@@ -259,21 +303,17 @@ impl Ctl {
     /// Append `line` to `activity.log`, with the time. Best effort: a full disk never stops the
     /// bot.
     fn write_record(&self, line: &str) {
-        use std::io::Write;
-        let Some(dir) = &self.shared.record else {
-            return;
-        };
-        let path = dir.join("activity.log");
-        if std::fs::metadata(&path).is_ok_and(|m| m.len() > RECORD_LOG_MAX) {
-            let _ = std::fs::rename(&path, dir.join("activity.old.log"));
+        if let Some(dir) = &self.shared.record {
+            append_activity(dir, line);
         }
-        let _ = std::fs::create_dir_all(dir);
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-        {
-            let _ = writeln!(f, "{} {line}", utc_stamp(unix_secs()));
+    }
+
+    /// Note in the activity log how much memory the app uses (every
+    /// [`MEMORY_NOTE_EVERY`], so a slow leak shows long before it hurts).
+    fn note_memory(&self) {
+        if let Some(mb) = game::memory_mb() {
+            let threads = game::thread_count().map_or(String::new(), |n| format!(", {n} threads"));
+            self.write_record(&format!("Memory in use: {mb} MB{threads}"));
         }
     }
 
@@ -648,8 +688,11 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
     let mut hud_sure = false;
     let mut last_record: Option<Instant> = None;
     let mut circles = Circles::new();
+    let mut restarts = Restarts::default();
     // The last energy read, and when (see `ENERGY_FRESH`).
     let mut energy_seen: Option<(u8, Instant)> = None;
+    ctl.note_memory();
+    let mut memory_noted = Instant::now();
 
     while !ctl.stopped() {
         // Settings changed in the GUI take effect now, mid-session.
@@ -729,6 +772,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
         let frame = match screen.capture() {
             Ok(f) => {
                 capture_errors = 0;
+                live.capture_failed = false;
                 f
             }
             Err(e) => {
@@ -751,9 +795,28 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
             }
         };
         let seen_at = Instant::now();
+        if seen_at.duration_since(memory_noted) >= MEMORY_NOTE_EVERY {
+            memory_noted = seen_at;
+            ctl.note_memory();
+        }
         let thumb = Thumb::new(&frame);
         let circling = circles.going(seen_at, &settings);
-        if circling || stuck.frozen(&thumb, seen_at) || brain.wants_restart(seen_at) {
+        let due = circling || stuck.frozen(&thumb, seen_at) || brain.wants_restart(seen_at);
+        let restart = due
+            && match restarts.allow(&thumb, seen_at) {
+                Ok(()) => true,
+                Err(Some(hold)) => {
+                    ctl.log(format!(
+                        "Restarting the game got nothing done; restarting again in {} min \
+                         (meanwhile looking for a way out)",
+                        hold.as_secs() / 60
+                    ));
+                    ctl.record_screen(&frame, "stuck-again");
+                    false
+                }
+                Err(None) => false,
+            };
+        if restart {
             // Nothing on screen has moved (or made sense) for a long time, or the bot keeps
             // clicking without getting anywhere: close the game and start it again (connect()
             // relaunches it once it's gone).
@@ -796,6 +859,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                     report(ctl, p.intent, &p.why);
                     if counts(p.intent) {
                         circles.progress();
+                        restarts = Restarts::default();
                     }
                 }
                 pending = None;
@@ -897,6 +961,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
             }
             if counts(intent) {
                 circles.progress();
+                restarts = Restarts::default();
             }
         }
         let took = seen_at.elapsed();
@@ -923,13 +988,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                 ctl.set(BotStatus::Running(why.clone()));
                 // Click no faster than a person would, with a little randomness.
                 let mode = screen.mode();
-                let mut meanwhile = || {
-                    if live.due()
-                        && let Ok(f) = screen.capture()
-                    {
-                        live.offer(ctl, &f);
-                    }
-                };
+                let mut meanwhile = || live.refresh(ctl, &mut screen);
                 match ctl.click_gap(last_click, rng.below(1001), mode, &mut meanwhile) {
                     Ok(()) => {}
                     Err(Press::Stopped) => break,
@@ -952,7 +1011,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                     }
                     _ => Ok(()),
                 };
-                match press(&mut screen, ctl, (x, y), &recheck, &still_wanted) {
+                match press(&mut screen, ctl, (x, y), &recheck, &still_wanted, &mut live) {
                     Err(Press::Stopped) => break,
                     Err(Press::ModeChanged) => {
                         // Nothing was pressed; the next step re-attaches in the new mode and
@@ -1013,7 +1072,16 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
             }
             Action::Wait(why) => {
                 ctl.set(BotStatus::Running(why));
-                ctl.sleep(poll_every(&settings));
+                // (The live view keeps moving meanwhile.)
+                let until = Instant::now() + poll_every(&settings);
+                while !ctl.stopped() {
+                    live.refresh(ctl, &mut screen);
+                    let now = Instant::now();
+                    if now >= until {
+                        break;
+                    }
+                    std::thread::sleep((until - now).min(Duration::from_millis(5)));
+                }
             }
         }
     }
@@ -1069,22 +1137,26 @@ enum Press {
 ///
 /// [`Screen::click_checked`] asks whether to call the click off until the press (also while it
 /// waits for the user's mouse to be still) and runs `still_wanted`, then `recheck` on a frame
-/// captured, right before pressing.
+/// captured, right before pressing (that frame also goes to the `live` view).
 fn press<W: GameWindow>(
     screen: &mut W,
     ctl: &Ctl,
     xy: (u32, u32),
     recheck: &Recheck,
     still_wanted: &dyn Fn() -> Result<(), String>,
+    live: &mut Live,
 ) -> Result<(), Press> {
     let mode = screen.mode();
     let cancel = || ctl.stopped() || ctl.mode_changed(mode);
     let mut held = None;
-    let mut check = |fresh: &Frame| match still_wanted().and_then(|()| recheck.check(fresh)) {
-        Ok(()) => true,
-        Err(why) => {
-            held = Some(why);
-            false
+    let mut check = |fresh: &Frame| {
+        live.offer(ctl, fresh);
+        match still_wanted().and_then(|()| recheck.check(fresh)) {
+            Ok(()) => true,
+            Err(why) => {
+                held = Some(why);
+                false
+            }
         }
     };
     let res = screen.click_checked(xy.0, xy.1, &cancel, &mut check);
@@ -1126,6 +1198,61 @@ impl Circles {
         settings.stuck_restart_secs > 0
             && self.clicks >= CIRCLE_CLICKS
             && now.duration_since(self.since) >= CIRCLE_TIME
+    }
+}
+
+/// Game restarts that got nothing done (the restarted game came back to the same screen, or
+/// to another one the bot can't get past either). Restarting again straight away would loop:
+/// one night it restarted every two minutes for hours on one screen. After a restart that
+/// achieved nothing, the same screen, or a second fruitless restart in a row whatever the
+/// screen, waits before the next one: from [`RESTART_HOLD_FIRST`], twice as long each time, up
+/// to [`RESTART_HOLD_MAX`]. Meanwhile the bot keeps looking for a way out. A new screen gets
+/// one restart of its own even during a hold. Getting something done starts over (the caller
+/// replaces it with a fresh one).
+#[derive(Default)]
+pub struct Restarts {
+    /// The screen the last restart was meant to get past.
+    last: Option<Thumb>,
+    /// Restarts since anything got done.
+    fruitless: u32,
+    hold: Duration,
+    until: Option<Instant>,
+}
+
+pub const RESTART_HOLD_FIRST: Duration = Duration::from_secs(10 * 60);
+pub const RESTART_HOLD_MAX: Duration = Duration::from_secs(60 * 60);
+
+impl Restarts {
+    /// A restart is due on `screen`: `Ok` to restart now. Else not yet: `Err(Some(wait))` as
+    /// a hold of `wait` begins, `Err(None)` while it lasts.
+    pub fn allow(&mut self, screen: &Thumb, now: Instant) -> Result<(), Option<Duration>> {
+        let same = self
+            .last
+            .as_ref()
+            .is_some_and(|last| !screen.reacted(last, (0.5, 0.5)));
+        let held_out = match self.until.take() {
+            Some(until) if now < until => {
+                if same || self.fruitless >= 2 {
+                    self.until = Some(until);
+                    return Err(None);
+                }
+                false
+            }
+            Some(_) => true,
+            None => false,
+        };
+        if !held_out && self.fruitless >= 1 && (same || self.fruitless >= 2) {
+            self.hold = if self.hold.is_zero() {
+                RESTART_HOLD_FIRST
+            } else {
+                (self.hold * 2).min(RESTART_HOLD_MAX)
+            };
+            self.until = Some(now + self.hold);
+            return Err(Some(self.hold));
+        }
+        self.fruitless += 1;
+        self.last = Some(screen.clone());
+        Ok(())
     }
 }
 
@@ -1246,8 +1373,8 @@ fn preview_boxes(
         .collect()
 }
 
-/// A new live-view picture at most this often (15 a second).
-const PREVIEW_EVERY: Duration = Duration::from_millis(66);
+/// A new live-view picture this often (20 a second).
+pub const PREVIEW_EVERY: Duration = Duration::from_millis(50);
 
 /// The live view, on the bot thread. Every captured frame is offered (while a click waits for
 /// the game, while a dialog slides in, between looks), so the picture moves with the game
@@ -1260,37 +1387,58 @@ struct Live {
     size: (u32, u32),
     id: u64,
     sent: Option<Instant>,
+    /// A capture for the live view failed: take none until the bot's own next look worked
+    /// (a failing capture may start a new capture session every time).
+    capture_failed: bool,
 }
 
 impl Live {
+    /// Publish a fresh picture from `screen` if one is due (and capture hasn't just failed).
+    fn refresh(&mut self, ctl: &Ctl, screen: &mut impl GameWindow) {
+        if self.capture_failed || !self.due() {
+            return;
+        }
+        match screen.capture() {
+            Ok(f) => self.offer(ctl, &f),
+            Err(_) => self.capture_failed = true,
+        }
+    }
+
     fn read(&mut self, r: &Reading) {
         self.seen.clone_from(&r.seen);
         self.size = r.size;
     }
 
-    /// Run `work` (a look at the screen: tens of milliseconds) on a helper thread, meanwhile
-    /// publishing fresh frames from `screen`, so the picture doesn't freeze while the bot reads.
+    /// Run `work` (a look at the screen: tens of milliseconds) on the reading threads
+    /// ([`vision::pool`]), meanwhile publishing fresh frames from `screen`, so the picture
+    /// doesn't freeze while the bot reads.
     fn while_busy<T: Send>(
         &mut self,
         ctl: &Ctl,
         screen: &mut impl GameWindow,
         work: impl FnOnce() -> T + Send,
     ) -> T {
-        std::thread::scope(|s| {
-            let job = s.spawn(work);
-            while !job.is_finished() {
-                if self.due()
-                    && let Ok(f) = screen.capture()
-                {
-                    self.offer(ctl, &f);
-                }
+        /// Marks the work finished even if it panics (the scope then passes the panic on).
+        struct Done<'a>(&'a AtomicBool);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let done = AtomicBool::new(false);
+        let mut out = None;
+        vision::pool().in_place_scope(|s| {
+            let (done, out) = (&done, &mut out);
+            s.spawn(move |_| {
+                let _done = Done(done);
+                *out = Some(work());
+            });
+            while !done.load(Ordering::Acquire) {
+                self.refresh(ctl, screen);
                 std::thread::sleep(Duration::from_millis(4));
             }
-            match job.join() {
-                Ok(v) => v,
-                Err(e) => std::panic::resume_unwind(e),
-            }
-        })
+        });
+        out.expect("the work ran to the end")
     }
 
     /// Time for another picture.
@@ -1298,12 +1446,18 @@ impl Live {
         self.sent.is_none_or(|t| t.elapsed() >= PREVIEW_EVERY)
     }
 
-    /// Publish `frame` unless one went out less than [`PREVIEW_EVERY`] ago.
+    /// Publish `frame` unless one went out less than [`PREVIEW_EVERY`] ago. The next one is due
+    /// a steady [`PREVIEW_EVERY`] after this one was (a little late now and then doesn't slow
+    /// the pace); after a longer gap, counting from now.
     fn offer(&mut self, ctl: &Ctl, frame: &Frame) {
         if !self.due() {
             return;
         }
-        self.sent = Some(Instant::now());
+        let now = Instant::now();
+        self.sent = Some(match self.sent {
+            Some(t) if now.duration_since(t) < PREVIEW_EVERY * 2 => t + PREVIEW_EVERY,
+            _ => now,
+        });
         self.id += 1;
         publish_preview(ctl, frame_preview(self.id, frame, &self.seen, self.size));
     }
@@ -1840,6 +1994,9 @@ const GOALS_EVERY: Duration = Duration::from_secs(10 * 60);
 /// game after this long.
 const UNKNOWN_TAP_AFTER: Duration = Duration::from_secs(8);
 const UNKNOWN_RESTART_AFTER: Duration = Duration::from_secs(2 * 60);
+/// Press Retry on the game's Steam error at most this often (Steam may be in use elsewhere
+/// for a while; no need to hammer it).
+const RETRY_EVERY: Duration = Duration::from_secs(30);
 /// A bubble tapped as a customer that opened something the bot only closes (the shopkeeper's
 /// achievement medal opens Achievements) is not a customer: skip that spot for this long.
 const NOT_A_CUSTOMER_FOR: Duration = Duration::from_secs(5 * 60);
@@ -2131,6 +2288,8 @@ pub struct Brain {
     not_customers: Vec<((u32, u32), Instant)>,
     /// Since when nothing on screen has been recognized.
     unknown_since: Option<Instant>,
+    /// Not before this, press Retry on the game's Steam error again.
+    retry_next: Option<Instant>,
     /// Not before this, open the crafting menu again.
     craft_next: Option<Instant>,
     last_market: Option<Instant>,
@@ -2189,6 +2348,7 @@ impl Brain {
             not_customers: Vec::new(),
             errand_undo: None,
             unknown_since: None,
+            retry_next: None,
             craft_next: None,
             last_market: None,
             city_next: None,
@@ -2605,6 +2765,19 @@ impl Brain {
             return click(at, why, intent);
         }
 
+        // 1a. The game couldn't sign in to Steam while loading ("Failed identification"):
+        //     Retry, now and then (its X only brings the error back).
+        if let Some(at) = r.button(Button::Retry) {
+            self.errand = None;
+            if self.retry_next.is_some_and(|t| now < t) || self.cooling(at, now) {
+                return Action::Wait(
+                    "The game can't reach Steam (signed in elsewhere?); retrying soon".into(),
+                );
+            }
+            self.retry_next = Some(now + RETRY_EVERY);
+            return click(at, "Retrying the game's Steam sign-in", Intent::Close);
+        }
+
         // 1b. The guild gift's "Choose a guildmate to receive your gift!": it has no close
         //     button, and tapping beside it does nothing, so the gift goes to the guildmate the
         //     game picked (it costs nothing).
@@ -2626,6 +2799,18 @@ impl Brain {
         {
             self.errand = None;
             return click(at, "Collecting a masterpiece", Intent::Close);
+        }
+
+        // 1d. The pet's screen (the shop's pet, tapped as if it were a customer): back out (that
+        //     spot is then skipped like any bubble that opened something else). Before the
+        //     tutorial's arrows: the scenery behind the pet has green arrows of its own.
+        if r.pet
+            && let Some(at) = r.button(Button::Back)
+            && !self.cooling(at, now)
+        {
+            self.errand = None;
+            self.not_a_customer_within(now, NOT_A_CUSTOMER_WITHIN + UNKNOWN_TAP_AFTER);
+            return click(at, "Leaving the pet's screen", Intent::Close);
         }
 
         // 2. A customer is at the counter: sell, surcharge or discount (or turn them away
@@ -2834,6 +3019,18 @@ impl Brain {
         // 10. A screen nothing is known on (loading, a reward to tap away, a new popup): after
         //     a while tap a harmless spot; much later, restart the game.
         let since = *self.unknown_since.get_or_insert(now);
+        // Its Back first, if it shows one (and that didn't just do nothing).
+        if now.duration_since(since) >= UNKNOWN_TAP_AFTER
+            && let Some(at) = r.back_out
+            && !self.cooling(at, now)
+        {
+            self.not_a_customer_within(now, NOT_A_CUSTOMER_WITHIN + UNKNOWN_TAP_AFTER);
+            return click(
+                at,
+                "Backing out of a screen I don't recognize (its Back button)",
+                Intent::Recover,
+            );
+        }
         let at = harmless_spot(r.size);
         if now.duration_since(since) >= UNKNOWN_TAP_AFTER && !self.cooling(at, now) {
             // A bubble tap that led here (e.g. the guild gift's "Choose a guildmate", whose
@@ -3399,6 +3596,13 @@ pub mod vision {
 
         /// Area-average resize (good for shrinking; plain sampling when growing).
         pub fn resize(&self, w: u32, h: u32) -> Self {
+            self.resize_on(w, h, true)
+        }
+
+        /// [`Image::resize`], with a big image shared out to the reading threads ([`pool`])
+        /// when `share`. Never share inside a lock the reading threads may wait on: a thread
+        /// waiting for the pool picks up other reading work meanwhile, which may want that lock.
+        fn resize_on(&self, w: u32, h: u32, share: bool) -> Self {
             let (sw, sh) = (self.w as usize, self.h as usize);
             let (w, h) = (w as usize, h as usize);
             // Source span [start, end) of output column/row i.
@@ -3432,8 +3636,8 @@ pub mod vision {
                 }
             };
             // A whole frame is worth a few threads (templates and crops are not).
-            let threads = if sw * sh >= 200_000 && h >= 64 {
-                std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+            let threads = if share && sw * sh >= 200_000 && h >= 64 {
+                pool().current_num_threads().min(4)
             } else {
                 1
             };
@@ -3441,10 +3645,10 @@ pub mod vision {
                 rows(0, &mut px);
             } else {
                 let per = h.div_ceil(threads);
-                std::thread::scope(|s| {
+                pool().in_place_scope(|s| {
                     for (i, chunk) in px.chunks_mut(per * w).enumerate() {
                         let rows = &rows;
-                        s.spawn(move || rows(i * per, chunk));
+                        s.spawn(move |_| rows(i * per, chunk));
                     }
                 });
             }
@@ -3885,6 +4089,15 @@ pub mod vision {
 
         /// Prepare a frame from a game whose HUD is drawn `hud` times the usual size.
         pub fn with_hud(orig: Image, hud: f32) -> Self {
+            Self::build(orig, hud, true)
+        }
+
+        /// [`Canvas::new`] on this thread alone (see [`Image::resize_on`]).
+        fn alone(orig: Image) -> Self {
+            Self::build(orig, 1.0, false)
+        }
+
+        fn build(orig: Image, hud: f32, share: bool) -> Self {
             let (w, h) = work_size(orig.w, orig.h);
             let (w, h) = (
                 ((w as f32 / hud).round() as u32).max(1),
@@ -3893,7 +4106,7 @@ pub mod vision {
             let work = if (orig.w, orig.h) == (w, h) {
                 orig.clone()
             } else {
-                orig.resize(w, h)
+                orig.resize_on(w, h, share)
             };
             Self {
                 orig,
@@ -4212,6 +4425,10 @@ pub mod vision {
     pub enum Button {
         /// Sell at the asking price.
         Sell,
+        /// The green Retry on the game's "Error - Failed identification. Make sure your Steam
+        /// application is open." (while loading; Steam signed in elsewhere). Its X only brings
+        /// it back.
+        Retry,
         /// Sell for more; costs energy.
         Surcharge,
         /// Sell for less; gives energy.
@@ -4356,6 +4573,11 @@ pub mod vision {
         pub upgrade_busy: bool,
         /// "UPGRADE FINISHED!" (its OK collects it).
         pub upgrade_finished: bool,
+        /// The pet's screen (Back, Customize, Pedigree, Feed along the bottom): only left.
+        pub pet: bool,
+        /// A Back along the bottom of a screen nothing else is recognized on (which this
+        /// doesn't make recognized): tried before tapping past it.
+        pub back_out: Option<(u32, u32)>,
         /// Everything recognized, labelled, for the GUI's live view.
         pub seen: Vec<(String, Rect)>,
     }
@@ -4534,6 +4756,12 @@ pub mod vision {
         ("shop_city_big", 0, 575, 84, 64),
         ("continue_small", 85, 575, 124, 38),
         ("market_collect", 210, 575, 58, 18),
+        // The pet's screen (tapping the shop's pet opens it): its Back and Feed buttons.
+        ("pet_back", 0, 1197, 50, 53),
+        ("pet_feed", 51, 1197, 46, 46),
+        // Retry on the loading screen's Steam error, at both HUD sizes' work scales.
+        ("retry", 98, 1197, 176, 48),
+        ("retry_small", 275, 1197, 110, 30),
     ];
 
     /// A UI element: one or more looks (e.g. greyed out in the tutorial, coloured normally),
@@ -4691,6 +4919,8 @@ pub mod vision {
         offer_tab_on: Ui,
         /// The shop's City button with the game's HUD size set larger than usual.
         big_hud: Ui,
+        /// The pet screen's Feed button (its Back then counts, wherever it sits).
+        pet_feed: Ui,
         glyphs: Glyphs,
     }
 
@@ -4889,6 +5119,19 @@ pub mod vision {
                         Button::MenuClose,
                         Ui::new(&["menu_title"], true, Zone::TopRight, 0.85).aim(96, 0),
                     ),
+                    // The loading screen's Steam error: Retry (drawn the same whatever the HUD
+                    // size, so looked for at both sizes it can appear in the work space; the
+                    // small one scores lower, its text being only a few pixels tall). In grey:
+                    // in colour every green button looks like it. Counted only when nothing
+                    // but the error's X is beside it (see `read`).
+                    (
+                        Button::Retry,
+                        Ui::new(&["retry"], true, Zone::Whole, 0.85).hint(is_bar_green),
+                    ),
+                    (
+                        Button::Retry,
+                        Ui::new(&["retry_small"], true, Zone::Whole, 0.8).hint(is_bar_green),
+                    ),
                     // The red X on dialogs and menus (crafting menu, achievements, market...).
                     (
                         Button::Close,
@@ -4907,6 +5150,11 @@ pub mod vision {
                     (
                         Button::Back,
                         Ui::new(&["edit_back", "furn_back"], true, Zone::Bottom, 0.85),
+                    ),
+                    // The pet screen's Back: the same button, drawn bigger.
+                    (
+                        Button::Back,
+                        Ui::new(&["pet_back"], true, Zone::Bottom, 0.85),
                     ),
                     // A finished craft: the "Ready" label under its slot next to Craft. Click
                     // the slot's middle, above the label.
@@ -4939,10 +5187,11 @@ pub mod vision {
                             0.85,
                         ),
                     ),
-                    // The big green Continue under "TITLE ACQUIRED!" and a building's "LEVEL UP!".
+                    // The big green Continue under "TITLE ACQUIRED!", a building's "LEVEL UP!"
+                    // and a hero's (whose Continue sits low, below the middle two thirds).
                     (
                         Button::Continue,
-                        Ui::new(&["continue_big", "continue_big2"], true, Zone::Center, 0.85)
+                        Ui::new(&["continue_big", "continue_big2"], true, Zone::Whole, 0.85)
                             .hint(is_bar_green),
                     ),
                     // A worker's "LEVEL UP!": the same button with smaller text. (Its picture is
@@ -5045,6 +5294,7 @@ pub mod vision {
                 furniture_complete: Ui::new(&["furn_complete"], true, Zone::AboveBar, 0.8),
                 offer_tab_on: Ui::new(&["offer_tab_on"], false, Zone::Bottom, 0.9),
                 big_hud: Ui::new(&["shop_city_big"], true, Zone::Bottom, 0.85),
+                pet_feed: Ui::new(&["pet_feed"], false, Zone::Bottom, 0.85),
                 glyphs: Glyphs::build(&[
                     ("text_energy", "93/290"),
                     ("text_gold", "86"),
@@ -5098,7 +5348,7 @@ pub mod vision {
                 if c.hud == 1.0 {
                     c
                 } else {
-                    world_canvas.get_or_init(|| Canvas::new(c.orig.clone()))
+                    world_canvas.get_or_init(|| Canvas::alone(c.orig.clone()))
                 }
             };
             let k = c.hud;
@@ -5115,7 +5365,7 @@ pub mod vision {
                 self.buttons.iter().map(|_| OnceLock::new()).collect();
             let (tbox, more, arrow) = (OnceLock::new(), OnceLock::new(), OnceLock::new());
             let (title, warning, picker) = (OnceLock::new(), OnceLock::new(), OnceLock::new());
-            let (gift, masterpiece) = (OnceLock::new(), OnceLock::new());
+            let (gift, masterpiece, pet) = (OnceLock::new(), OnceLock::new(), OnceLock::new());
             let (expand, busy, finished) = (OnceLock::new(), OnceLock::new(), OnceLock::new());
             let (kind, complete) = (OnceLock::new(), OnceLock::new());
             let (energy, level) = (OnceLock::new(), OnceLock::new());
@@ -5150,6 +5400,7 @@ pub mod vision {
                 (&self.expand_title, &expand),
                 (&self.upgrade_busy, &busy),
                 (&self.upgrade_finished, &finished),
+                (&self.pet_feed, &pet),
             ];
             for (ui, slot) in flags {
                 jobs.push(Box::new(move || {
@@ -5227,18 +5478,27 @@ pub mod vision {
                 has(Button::FurnitureUpgrade),
             );
             let bottom_right = Zone::BottomRight.rect(c.size());
+            // The pet's screen: its Back counts wherever it sits, and its arrows aren't the
+            // tutorial's (see below).
+            r.pet = pet.into_inner().unwrap_or(false) && has(Button::Back);
+            // A Back that doesn't count here, kept for a screen nothing else is known on.
+            let mut loose_back: Option<Found> = None;
             for (b, (at, rect)) in &found {
                 let (b, at, rect) = (b, *at, *rect);
                 {
+                    if *b == Button::Back
+                        && (r.button(Button::Back).is_some()
+                            || !(furniture_bar || r.pet || bottom_right.contains(at.0, at.1)))
+                    {
+                        loose_back = loose_back.or(Some((at, rect)));
+                        continue;
+                    }
                     if (*b == Button::ConfirmRefuse && !warning)
                         || (*b == Button::GiftConfirm && !gift)
                         || (*b == Button::Masterpiece && !masterpiece)
                         || (matches!(b, Button::UpgradeGold | Button::UpgradeNext)
                             && !upgrade_dialog)
                         || (*b == Button::ExpandGold && !expand)
-                        || (*b == Button::Back
-                            && !furniture_bar
-                            && !bottom_right.contains(at.0, at.1))
                         || (warning && covered(*b))
                     {
                         continue;
@@ -5252,6 +5512,15 @@ pub mod vision {
                     r.buttons.push((*b, at));
                     r.seen.push((format!("{b:?}"), rect));
                 }
+            }
+            // Retry only over the loading screen, where nothing but the error's X is beside it
+            // (a green button elsewhere is never taken for it).
+            if r.buttons
+                .iter()
+                .any(|(b, _)| !matches!(b, Button::Retry | Button::Close))
+            {
+                r.buttons.retain(|(b, _)| *b != Button::Retry);
+                r.seen.retain(|(l, _)| l != "Retry");
             }
             // The city view itself (its bottom bar, nothing over it): finished upgrades.
             let city = r.button(Button::Shop).is_some() && r.button(Button::Market).is_some();
@@ -5322,7 +5591,11 @@ pub mod vision {
             if r.more.is_none() && r.buttons.is_empty() {
                 r.more = story_box(c.image());
             }
-            if let Some((a, rect)) = arrow.into_inner().flatten() {
+            // (On the pet's screen a building's upgrade timer, a green up arrow, hangs in the
+            // scenery.)
+            if let Some((a, rect)) = arrow.into_inner().flatten()
+                && !r.pet
+            {
                 r.arrow = Some(a);
                 r.seen.push(("Tutorial arrow".into(), rect));
             }
@@ -5371,6 +5644,16 @@ pub mod vision {
             }
             // Only when nothing else made sense: the shop with a bigger HUD than ours.
             r.hud_too_big = r.buttons.is_empty() && !r.shop && self.big_hud.find(c).is_some();
+            // Else a Back along the bottom of a screen nothing else is known on: a way out to
+            // try (always safe to press: it only ever leaves a screen). Not a recognized screen:
+            // if it does nothing, the bot still taps past and restarts as on any unknown one.
+            if !r.hud_too_big
+                && !r.recognized()
+                && let Some((at, rect)) = loose_back
+            {
+                r.back_out = Some(at);
+                r.seen.push(("Back".into(), rect));
+            }
             r
         }
 
@@ -6006,7 +6289,25 @@ pub mod vision {
     /// Threads used to read one frame (the game itself needs CPU too).
     const WORKERS: usize = 8;
 
-    /// Run every job, on up to [`WORKERS`] threads (this one included).
+    /// The threads that read frames (up to [`WORKERS`]), started once and kept. Not a thread
+    /// per read: some graphics drivers (NVIDIA's OpenGL, which the app window uses) keep
+    /// memory for every thread the app ever starts, and reading unknown screens for a night
+    /// that way used up all the memory there was.
+    pub fn pool() -> &'static rayon::ThreadPool {
+        static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+        POOL.get_or_init(|| {
+            let n = std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .min(WORKERS);
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(n)
+                .thread_name(|i| format!("coinkeeper-read-{i}"))
+                .build()
+                .expect("starting the reading threads")
+        })
+    }
+
+    /// Run every job, on the [`pool`] (this thread helping).
     fn run_parallel(jobs: &[Box<dyn Fn() + Sync + '_>]) {
         let next = std::sync::atomic::AtomicUsize::new(0);
         let work = || {
@@ -6015,12 +6316,10 @@ pub mod vision {
                 job();
             }
         };
-        let n = std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
-            .min(WORKERS);
-        std::thread::scope(|s| {
-            for _ in 1..n {
-                s.spawn(work);
+        let pool = pool();
+        pool.in_place_scope(|s| {
+            for _ in 1..pool.current_num_threads() {
+                s.spawn(|_| work());
             }
             work();
         });
