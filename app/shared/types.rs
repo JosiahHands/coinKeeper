@@ -59,6 +59,202 @@ pub struct Settings {
     pub pixel_tolerance: u8,
     /// Restart the game if the screen hasn't changed for this many seconds (0 = never).
     pub stuck_restart_secs: u64,
+
+    // ---- Building (furniture upgrades and shop expansions, gold only) ----
+    /// How the bot decides what to build.
+    pub build_mode: BuildMode,
+    /// [`BuildMode::Settings`]: upgrade furniture, and expand the shop.
+    pub build_upgrades: bool,
+    pub build_expand: bool,
+    /// [`BuildMode::Settings`]: only upgrade these kinds of furniture (empty = every kind).
+    pub build_prefer: Vec<Furniture>,
+    /// Every mode: never spend more than this % of the gold on hand on one thing...
+    pub build_max_pct: u8,
+    /// ...nor go below this much gold.
+    pub build_keep_gold: u64,
+    /// [`BuildMode::List`]: the things to build, and nothing else.
+    pub build_list: Vec<BuildTask>,
+    /// [`BuildMode::Auto`]: how much each kind of build is worth (Auto tunes these).
+    pub build_weights: BuildWeights,
+}
+
+/// How the bot decides what to build. Whatever the mode, it pays in gold only (never gems)
+/// and keeps to [`Settings::build_max_pct`] and [`Settings::build_keep_gold`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum BuildMode {
+    /// Build nothing.
+    Off,
+    /// Only what is on [`Settings::build_list`].
+    List,
+    /// Upgrades and expansions as the Building settings say.
+    #[default]
+    Settings,
+    /// Whatever [`Settings::build_score`] rates high enough ([`BuildWeights`]).
+    Auto,
+}
+
+impl BuildMode {
+    pub const ALL: [BuildMode; 4] = [
+        BuildMode::Off,
+        BuildMode::Settings,
+        BuildMode::List,
+        BuildMode::Auto,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            BuildMode::Off => "Off",
+            BuildMode::List => "My list",
+            BuildMode::Settings => "Follow settings",
+            BuildMode::Auto => "Let Auto decide",
+        }
+    }
+}
+
+/// Kinds of furniture, as the game's upgrade dialog labels them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Furniture {
+    /// Displays (tables, shelves, racks, mannequins): more max energy and item capacity.
+    Rack,
+    /// Trunks: a bigger inventory.
+    Storage,
+    /// Resource bins: more of a resource kept.
+    Bin,
+}
+
+impl Furniture {
+    pub const ALL: [Furniture; 3] = [Furniture::Rack, Furniture::Storage, Furniture::Bin];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Furniture::Rack => "Displays (racks, tables, shelves)",
+            Furniture::Storage => "Storage (trunks)",
+            Furniture::Bin => "Resource bins",
+        }
+    }
+}
+
+/// One thing the bot can build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BuildTask {
+    /// Upgrade a piece of furniture of this kind.
+    Upgrade(Furniture),
+    /// Expand the shop (more furniture space).
+    Expand,
+}
+
+impl BuildTask {
+    /// Every task, for the GUI's list editor.
+    pub fn all() -> impl Iterator<Item = BuildTask> {
+        Furniture::ALL
+            .into_iter()
+            .map(BuildTask::Upgrade)
+            .chain([BuildTask::Expand])
+    }
+
+    pub fn name(self) -> String {
+        match self {
+            BuildTask::Upgrade(k) => format!("Upgrade {}", k.name().to_lowercase()),
+            BuildTask::Expand => "Expand the shop".into(),
+        }
+    }
+}
+
+/// What each kind of build is worth to [`BuildMode::Auto`] (see [`Settings::build_score`]).
+/// Auto mode tunes these; 0 means never.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BuildWeights {
+    pub rack: f32,
+    pub storage: f32,
+    pub bin: f32,
+    pub expand: f32,
+    /// Build only what scores at least this.
+    pub min_score: f32,
+}
+
+impl Default for BuildWeights {
+    fn default() -> Self {
+        Self {
+            rack: 1.2,
+            storage: 1.0,
+            bin: 0.8,
+            expand: 1.0,
+            min_score: 3.0,
+        }
+    }
+}
+
+impl BuildWeights {
+    pub fn of(&self, task: BuildTask) -> f32 {
+        match task {
+            BuildTask::Upgrade(Furniture::Rack) => self.rack,
+            BuildTask::Upgrade(Furniture::Storage) => self.storage,
+            BuildTask::Upgrade(Furniture::Bin) => self.bin,
+            BuildTask::Expand => self.expand,
+        }
+    }
+}
+
+impl Settings {
+    /// Spending `price` keeps to the limits every build mode keeps.
+    pub fn build_affordable(&self, price: u64, gold: u64) -> bool {
+        price > 0
+            && price <= gold.saturating_mul(self.build_max_pct as u64) / 100
+            && gold - price >= self.build_keep_gold
+    }
+
+    /// [`BuildMode::Auto`]'s rating of `task` at `price` with `gold` on hand: its weight times
+    /// how many times over the gold covers the price (on a log scale), so cheap builds of
+    /// valued kinds come first. With the default weights a display upgrade scores 3 (the
+    /// default [`BuildWeights::min_score`]) at about 8% of the gold.
+    pub fn build_score(&self, task: BuildTask, price: u64, gold: u64) -> f32 {
+        if price == 0 || gold <= price {
+            return 0.0;
+        }
+        self.build_weights.of(task) * (gold as f32 / price as f32).ln()
+    }
+
+    /// Would the bot spend `price` of its `gold` on `task`? The mode's own choice, within
+    /// [`Self::build_affordable`].
+    pub fn build_wants(&self, task: BuildTask, price: u64, gold: u64) -> bool {
+        self.build_affordable(price, gold) && self.build_considers(task, price, gold)
+    }
+
+    /// The mode's choice alone, before the spending limits.
+    fn build_considers(&self, task: BuildTask, price: u64, gold: u64) -> bool {
+        match self.build_mode {
+            BuildMode::Off => false,
+            BuildMode::List => self.build_list.contains(&task),
+            BuildMode::Settings => match task {
+                BuildTask::Upgrade(k) => {
+                    self.build_upgrades
+                        && (self.build_prefer.is_empty() || self.build_prefer.contains(&k))
+                }
+                BuildTask::Expand => self.build_expand,
+            },
+            BuildMode::Auto => {
+                self.build_weights.of(task) > 0.0
+                    && self.build_score(task, price, gold) >= self.build_weights.min_score
+            }
+        }
+    }
+
+    /// Could the mode want `task` at all, whatever the price? Decides whether the bot goes
+    /// looking.
+    pub fn build_may(&self, task: BuildTask) -> bool {
+        match self.build_mode {
+            BuildMode::Auto => self.build_weights.of(task) > 0.0,
+            _ => self.build_considers(task, 1, u64::MAX),
+        }
+    }
+
+    /// [`Self::build_may`] for upgrading some kind of furniture.
+    pub fn build_may_upgrade(&self) -> bool {
+        Furniture::ALL
+            .into_iter()
+            .any(|k| self.build_may(BuildTask::Upgrade(k)))
+    }
 }
 
 impl Default for Settings {
@@ -80,6 +276,17 @@ impl Default for Settings {
             launch_timeout_secs: 120,
             pixel_tolerance: 16,
             stuck_restart_secs: 300,
+            build_mode: BuildMode::Settings,
+            build_upgrades: true,
+            build_expand: true,
+            build_prefer: Vec::new(),
+            build_max_pct: 10,
+            build_keep_gold: 0,
+            build_list: vec![
+                BuildTask::Upgrade(Furniture::Rack),
+                BuildTask::Upgrade(Furniture::Storage),
+            ],
+            build_weights: BuildWeights::default(),
         }
     }
 }
@@ -179,6 +386,10 @@ pub struct BotStats {
     pub quests_collected: u32,
     /// Free goal, achievement and title rewards claimed.
     pub rewards_claimed: u32,
+    /// Furniture upgrades and shop expansions started, and the gold they cost.
+    pub furniture_upgrades: u32,
+    pub shop_expansions: u32,
+    pub build_gold_spent: u64,
     pub clicks: u32,
     /// Last values read off the HUD, if visible.
     pub energy_pct: Option<u8>,

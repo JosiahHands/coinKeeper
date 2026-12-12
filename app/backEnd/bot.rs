@@ -25,7 +25,7 @@
 
 use crate::game;
 use crate::game::screen::{self, Frame, Screen};
-use crate::types::{BotStats, BotStatus, PlayMode, Preview, Settings};
+use crate::types::{BotStats, BotStatus, BuildTask, Furniture, PlayMode, Preview, Settings};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -839,6 +839,10 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
         }
         if let Some(intent) = brain.take_done() {
             report(ctl, intent, "");
+            if let Some(gold) = brain.take_spent() {
+                ctl.stats(|s| s.build_gold_spent += gold);
+                ctl.log(format!("Spent {gold} gold on it"));
+            }
             if counts(intent) {
                 circles.progress();
             }
@@ -1063,6 +1067,8 @@ fn counts(intent: Intent) -> bool {
             | Intent::Building
             | Intent::QuestStart
             | Intent::QuestCollect
+            | Intent::Upgrade
+            | Intent::Expand
     )
 }
 
@@ -1082,6 +1088,8 @@ fn report(ctl: &Ctl, intent: Intent, why: &str) {
         Intent::Building => s.buildings_completed += 1,
         Intent::QuestStart => s.quests_started += 1,
         Intent::QuestCollect => s.quests_collected += 1,
+        Intent::Upgrade => s.furniture_upgrades += 1,
+        Intent::Expand => s.shop_expansions += 1,
         _ => {}
     });
     let line = match intent {
@@ -1099,6 +1107,8 @@ fn report(ctl: &Ctl, intent: Intent, why: &str) {
         Intent::Building => "Collected a finished building upgrade".to_string(),
         Intent::QuestStart => "Sent heroes on a quest".to_string(),
         Intent::QuestCollect => "Collected a quest's loot".to_string(),
+        Intent::Upgrade => "Started a furniture upgrade".to_string(),
+        Intent::Expand => "Started expanding the shop".to_string(),
         Intent::Customer | Intent::Navigate | Intent::Read | Intent::Refuse => return,
         _ => why.to_string(),
     };
@@ -1487,6 +1497,9 @@ pub enum Intent {
     Read,
     /// Tap a harmless spot to get off a screen nothing else recognizes.
     Recover,
+    /// Start a furniture upgrade, or a shop expansion, for gold (see [`Brain::build`]).
+    Upgrade,
+    Expand,
 }
 
 impl Intent {
@@ -1503,6 +1516,8 @@ impl Intent {
                     | Intent::Claim
                     | Intent::Building
                     | Intent::QuestCollect
+                    | Intent::Upgrade
+                    | Intent::Expand
             )
     }
 
@@ -1680,6 +1695,56 @@ const CHECK_GOALS: &[Step] = &[
     step(Button::Close, Intent::Close),
 ];
 
+// ---- Building: furniture upgrades and shop expansions (see `Brain::build`) ----
+
+/// Look for furniture to upgrade this often, and this long after starting an upgrade (the
+/// game upgrades one piece at a time; one still going says so and is left to finish).
+const UPGRADE_EVERY: Duration = Duration::from_secs(10 * 60);
+/// After a look that found nothing to upgrade, or an upgrade still going.
+const UPGRADE_RETRY: Duration = Duration::from_secs(30 * 60);
+/// Look into expanding the shop this often (an expansion takes most of a day).
+const EXPAND_EVERY: Duration = Duration::from_secs(2 * 60 * 60);
+/// A look for something to build gives up after this long.
+const BUILD_TRIP_MAX: Duration = Duration::from_secs(2 * 60);
+/// Taps on the shop floor to find a piece of furniture, and the wait after each for its bar.
+const PROBES_MAX: u32 = 6;
+const PROBE_WAIT: Duration = Duration::from_millis(1500);
+/// Pieces looked at in one upgrade dialog (its arrow goes round the pieces of one kind).
+const UPGRADE_LOOKS_MAX: u32 = 30;
+/// Where furniture usually stands in the shop view, as fractions of the window (the walls'
+/// shelves, tables and trunks, away from the HUD), tried after spots that worked before.
+const PROBE_SPOTS: [(f32, f32); 8] = [
+    (0.41, 0.33),
+    (0.68, 0.59),
+    (0.62, 0.57),
+    (0.27, 0.39),
+    (0.50, 0.25),
+    (0.33, 0.22),
+    (0.80, 0.45),
+    (0.56, 0.42),
+];
+
+/// Into Edit Shop and onto an expansion plot (its dialog then shows the price; see
+/// [`Brain::build`]).
+const EXPAND_SHOP: &[Step] = &[
+    step(Button::Design, Intent::Navigate),
+    step(Button::EditShop, Intent::Navigate),
+    step(Button::ExpandPlot, Intent::Navigate),
+];
+
+/// A look for something to build under way.
+#[derive(Clone, Copy, Debug)]
+struct BuildTrip {
+    /// Expanding the shop (else upgrading furniture).
+    expand: bool,
+    since: Instant,
+    /// Upgrade: taps on the shop floor so far, and the last one (where and when).
+    probes: u32,
+    probe: Option<((u32, u32), Instant)>,
+    /// Pieces looked at in the upgrade dialog.
+    looked: u32,
+}
+
 /// The brain's "not before" timers (and when the market was last visited).
 #[derive(Clone, Copy, Debug)]
 enum Timer {
@@ -1689,6 +1754,8 @@ enum Timer {
     Quest,
     Offer,
     Market,
+    Upgrade,
+    Expand,
 }
 
 /// A click decided on, and the close button (X) showing when it was: once the game reacts,
@@ -1722,6 +1789,15 @@ impl Try {
 
 fn near(a: (u32, u32), b: (u32, u32)) -> bool {
     a.0.abs_diff(b.0) < 25 && a.1.abs_diff(b.1) < 25
+}
+
+/// A kind of furniture as the activity log names it.
+fn kind_name(k: Furniture) -> &'static str {
+    match k {
+        Furniture::Rack => "a display",
+        Furniture::Storage => "a trunk",
+        Furniture::Bin => "a resource bin",
+    }
 }
 
 /// The decision maker. Holds just enough memory to avoid hammering one spot and to
@@ -1775,6 +1851,15 @@ pub struct Brain {
     sale_tries: u32,
     /// Surcharge or Discount didn't change the open dialog's price: just Sell.
     plain_price: bool,
+    /// Building (see [`Brain::build`]): the look under way, not before these, spots on the
+    /// shop floor that opened a piece of furniture (and its kind), and the gold the last
+    /// build click is to spend, then did ([`Brain::take_spent`]).
+    build: Option<BuildTrip>,
+    upgrade_next: Option<Instant>,
+    expand_next: Option<Instant>,
+    furniture_at: Vec<((u32, u32), Furniture)>,
+    spending: Option<u64>,
+    spent: Option<u64>,
 }
 
 impl Brain {
@@ -1809,7 +1894,19 @@ impl Brain {
             unsellable: false,
             sale_tries: 0,
             plain_price: false,
+            build: None,
+            upgrade_next: None,
+            expand_next: None,
+            furniture_at: Vec::new(),
+            spending: None,
+            spent: None,
         }
+    }
+
+    /// Gold a furniture upgrade or shop expansion just spent (with [`Brain::take_done`]'s
+    /// `Upgrade` / `Expand`). Taken once.
+    pub fn take_spent(&mut self) -> Option<u64> {
+        self.spent.take()
     }
 
     /// A click the game reacted to that got its thing done (a sale, a collect...), to count;
@@ -2020,6 +2117,9 @@ impl Brain {
                 Intent::Sell | Intent::Gift => !a.gone,
                 Intent::Surcharge => r.button(Button::Surcharge).is_some(),
                 Intent::Discount => r.button(Button::Discount).is_some(),
+                // Paid for once its dialog went away (a "busy" popup over it is refused above).
+                Intent::Upgrade => r.button(Button::UpgradeGold).is_some(),
+                Intent::Expand => r.button(Button::ExpandGold).is_some(),
                 _ => false,
             };
         if unsettled {
@@ -2033,6 +2133,9 @@ impl Brain {
         }
         if matches!(a.intent, Intent::Sell | Intent::Gift) {
             self.next_customer();
+        }
+        if matches!(a.intent, Intent::Upgrade | Intent::Expand) {
+            self.spent = self.spending.take();
         }
         self.done = Some(a.intent);
     }
@@ -2053,6 +2156,8 @@ impl Brain {
             Timer::Quest => &mut self.quest_next,
             Timer::Offer => &mut self.offer_next,
             Timer::Market => &mut self.last_market,
+            Timer::Upgrade => &mut self.upgrade_next,
+            Timer::Expand => &mut self.expand_next,
         }
     }
 
@@ -2233,6 +2338,11 @@ impl Brain {
             ),
             (Button::Continue, "Collecting a reward", Intent::Close),
             (
+                Button::FurnitureComplete,
+                "Collecting a finished furniture upgrade",
+                Intent::Navigate,
+            ),
+            (
                 Button::CollectMarket,
                 "Collecting a finished market trade",
                 Intent::Collect,
@@ -2343,6 +2453,11 @@ impl Brain {
         if let Some(a) = self.in_market(r, now) {
             return a;
         }
+        // 7d. Building: upgrade furniture and expand the shop with gold (and leave the screens
+        //     that takes).
+        if let Some(a) = self.build(r, now) {
+            return a;
+        }
 
         // 8. A dialog we don't otherwise handle: close it.
         if let Some(at) = r.button(Button::Close)
@@ -2358,6 +2473,12 @@ impl Brain {
         {
             self.not_a_customer(now);
             return click(at, "Leaving the furniture menu", Intent::Close);
+        }
+        if let Some(at) = r.button(Button::MenuClose)
+            && !self.cooling(at, now)
+        {
+            self.not_a_customer(now);
+            return click(at, "Closing the game's menu", Intent::Close);
         }
 
         // 8c. In the city with nothing to do there: back to the shop, where the work is.
@@ -2466,6 +2587,217 @@ impl Brain {
         self.arm(Timer::Offer, Some(now + MARKET_EVERY));
         self.start("Putting an item up for sale", LIST_OFFER, now);
         self.errand_step(r, now)
+    }
+
+    /// Building, with gold only and as [`Settings::build_wants`] decides (it also keeps to the
+    /// spending limits): upgrade furniture and expand the shop.
+    ///
+    /// - Upgrades: the game upgrades one piece at a time, from the piece's own menu. Every
+    ///   [`UPGRADE_EVERY`] the bot taps the shop floor where furniture stands (spots that
+    ///   worked before first, then [`PROBE_SPOTS`]) until a piece's bar shows, opens its
+    ///   Upgrade, and reads the kind and gold price there. It upgrades a piece it wants, or
+    ///   steps on with the dialog's arrow (round the pieces of that kind); a kind it doesn't
+    ///   want at all is closed at once, and its spot skipped from then on.
+    /// - Expansions: every [`EXPAND_EVERY`], Design, Edit Shop and a "+" plot ([`EXPAND_SHOP`]);
+    ///   the "Expand Shop" dialog's gold Expand if the price is right.
+    ///
+    /// Gem buttons ("Instant upgrade", "Expand instantly", "Finish now") are never pressed:
+    /// only the gold ones are ever reported, a dialog that isn't wanted is closed with its X,
+    /// and an upgrade already going ("Furniture Upgrade") is closed and tried again later.
+    fn build(&mut self, r: &Reading, now: Instant) -> Option<Action> {
+        let click = |at, why: String, intent| Some(Action::Click { at, why, intent });
+        if self
+            .build
+            .is_some_and(|t| now.duration_since(t.since) >= BUILD_TRIP_MAX)
+        {
+            self.build = None;
+        }
+        // An upgrade still going: closed (step 8), tried again later.
+        if r.upgrade_busy {
+            self.build = None;
+            self.upgrade_next = Some(now + UPGRADE_RETRY);
+            return None;
+        }
+
+        // The upgrade dialog (one the bot didn't open is just closed).
+        if let Some((kind, price)) = r.upgrade {
+            let mut trip = self.build.filter(|t| !t.expand)?;
+            let task = BuildTask::Upgrade(kind);
+            if let Some((spot, _)) = trip.probe.take() {
+                self.furniture_at.retain(|&(p, _)| !near(p, spot));
+                self.furniture_at.insert(0, (spot, kind));
+            }
+            if let (Some(price), Some(gold), Some(at)) =
+                (price, r.gold, r.button(Button::UpgradeGold))
+                && self.settings.build_wants(task, price, gold)
+                && !self.cooling(at, now)
+            {
+                self.build = None;
+                self.arm(Timer::Upgrade, Some(now + UPGRADE_EVERY));
+                self.spending = Some(price);
+                return click(
+                    at,
+                    format!("Upgrading {} for {price} gold", kind_name(kind)),
+                    Intent::Upgrade,
+                );
+            }
+            // Not this one: on round the pieces of this kind, if the kind is wanted at all.
+            if self.settings.build_may(task)
+                && trip.looked < UPGRADE_LOOKS_MAX
+                && let Some(at) = r.button(Button::UpgradeNext)
+            {
+                if self.cooling(at, now) {
+                    self.build = Some(trip);
+                    return Some(Action::Wait(
+                        "Looking at the next piece of furniture".into(),
+                    ));
+                }
+                trip.looked += 1;
+                self.build = Some(trip);
+                return click(
+                    at,
+                    "Looking at the next piece of furniture".into(),
+                    Intent::Navigate,
+                );
+            }
+            self.build = None;
+            self.upgrade_next = Some(now + UPGRADE_RETRY);
+            return None;
+        }
+
+        // The "Expand Shop" dialog (closed unless the bot came for it and the price is right).
+        if let Some(price) = r.expand_price {
+            let ours = self.build.take().is_some_and(|t| t.expand);
+            self.errand = None;
+            if ours
+                && let (Some(gold), Some(at)) = (r.gold, r.button(Button::ExpandGold))
+                && self.settings.build_wants(BuildTask::Expand, price, gold)
+                && !self.cooling(at, now)
+            {
+                self.spending = Some(price);
+                return click(
+                    at,
+                    format!("Expanding the shop for {price} gold"),
+                    Intent::Expand,
+                );
+            }
+            return None;
+        }
+
+        // A piece of furniture's bar: open its upgrades (on a look for one; else Back, step 8b).
+        if let Some(at) = r.button(Button::FurnitureUpgrade)
+            && self.build.is_some_and(|t| !t.expand)
+            && !self.cooling(at, now)
+        {
+            return click(
+                at,
+                "Opening the furniture's upgrades".into(),
+                Intent::Navigate,
+            );
+        }
+
+        // Edit Shop and design mode, with nothing more to do there: leave.
+        if self.errand.is_none() {
+            for (b, why) in [
+                (Button::GoBack, "Leaving Edit Shop"),
+                (Button::DesignDone, "Leaving design mode"),
+            ] {
+                if let Some(at) = r.button(b)
+                    && !self.cooling(at, now)
+                {
+                    self.build = None;
+                    return click(at, why.into(), Intent::Close);
+                }
+            }
+        }
+
+        if !r.shop || r.gold.is_none() {
+            return None;
+        }
+        // In the shop: start a look when one is due.
+        if self.build.is_none() && self.errand.is_none() {
+            let expand_due = self.expand_next.is_none_or(|t| now >= t);
+            let upgrade_due = self.upgrade_next.is_none_or(|t| now >= t);
+            if expand_due && self.settings.build_may(BuildTask::Expand) && self.can(EXPAND_SHOP) {
+                self.arm(Timer::Expand, Some(now + EXPAND_EVERY));
+                self.build = Some(BuildTrip {
+                    expand: true,
+                    since: now,
+                    probes: 0,
+                    probe: None,
+                    looked: 0,
+                });
+                self.start("Looking into expanding the shop", EXPAND_SHOP, now);
+                return self.errand_step(r, now);
+            }
+            if upgrade_due && self.settings.build_may_upgrade() {
+                self.upgrade_next = Some(now + UPGRADE_RETRY);
+                self.build = Some(BuildTrip {
+                    expand: false,
+                    since: now,
+                    probes: 0,
+                    probe: None,
+                    looked: 0,
+                });
+            }
+        }
+        // Looking for a piece of furniture: tap the next spot (after the last tap had its
+        // moment to open something).
+        let mut trip = self.build.filter(|t| !t.expand)?;
+        if trip
+            .probe
+            .is_some_and(|(_, t)| now.duration_since(t) < PROBE_WAIT)
+        {
+            return Some(Action::Wait("Looking for furniture to upgrade".into()));
+        }
+        if let Some((spot, _)) = trip.probe {
+            // That tap opened nothing: not a spot to try again.
+            self.furniture_at.retain(|&(p, _)| !near(p, spot));
+        }
+        let Some(spot) = self.probe_spot(r, trip.probes) else {
+            self.build = None;
+            return None;
+        };
+        trip.probes += 1;
+        trip.probe = Some((spot, now));
+        self.build = Some(trip);
+        click(
+            spot,
+            "Looking for furniture to upgrade".into(),
+            Intent::Navigate,
+        )
+    }
+
+    /// The `n`th place to tap to find a piece of furniture: spots that opened one of a kind
+    /// still wanted, then the usual places, never on a customer's bubble. None after
+    /// [`PROBES_MAX`] taps.
+    fn probe_spot(&self, r: &Reading, n: u32) -> Option<(u32, u32)> {
+        if n >= PROBES_MAX {
+            return None;
+        }
+        let (w, h) = r.size;
+        let usual = PROBE_SPOTS
+            .iter()
+            .map(|&(x, y)| ((x * w as f32) as u32, (y * h as f32) as u32));
+        let free = |p: &(u32, u32)| {
+            !r.bubbles.iter().any(|b| {
+                let reach = (40.0 * b.scale) as u32 + 10;
+                b.center.0.abs_diff(p.0) < reach && b.center.1.abs_diff(p.1) < reach
+            })
+        };
+        let skip: Vec<(u32, u32)> = self
+            .furniture_at
+            .iter()
+            .filter(|&&(_, k)| !self.settings.build_may(BuildTask::Upgrade(k)))
+            .map(|&(p, _)| p)
+            .collect();
+        self.furniture_at
+            .iter()
+            .filter(|&&(_, k)| self.settings.build_may(BuildTask::Upgrade(k)))
+            .map(|&(p, _)| p)
+            .chain(usual.filter(|p| !skip.iter().any(|&s| near(s, *p))))
+            .filter(free)
+            .nth(n as usize)
     }
 
     /// Choose how to sell to the customer in the open sell dialog.
@@ -2656,6 +2988,7 @@ pub mod vision {
     //! work-space captures of the real game.
 
     use crate::game::screen::Frame;
+    use crate::types::Furniture;
 
     /// Work space for a 16:9 window. Other aspect ratios keep the shorter side scaled to match.
     pub const WORK_W: u32 = 960;
@@ -3600,6 +3933,34 @@ pub mod vision {
         Next,
         /// Green "Confirm" on the new offer's summary (gold price, no fee).
         Confirm,
+
+        // ---- Building (see `Brain::build`) ----
+        /// A selected piece of furniture's "Upgrade" (green arrow, in the bar along the
+        /// bottom with Back, Skins, Content and Edit).
+        FurnitureUpgrade,
+        /// The furniture upgrade dialog's gold "Upgrade" (its price under it). Only reported
+        /// with the dialog's arrow to the next piece beside it; the gem "Instant upgrade" next to
+        /// it is never pressed.
+        UpgradeGold,
+        /// That dialog's arrow on to the next piece of the same kind.
+        UpgradeNext,
+        /// "COMPLETE" over a piece of furniture whose upgrade is done.
+        FurnitureComplete,
+        /// "Design" in the shop's bottom bar (furniture and the shop's layout).
+        Design,
+        /// Design mode's "Edit Shop" (bottom right), where the shop is expanded.
+        EditShop,
+        /// A green "+" plot in Edit Shop: expand the shop there.
+        ExpandPlot,
+        /// The "Expand Shop" dialog's gold "Expand" (its price under it). Only reported with
+        /// that title; "Expand instantly" for gems beside it is never pressed.
+        ExpandGold,
+        /// Leave design mode ("Done") and Edit Shop ("Go back").
+        DesignDone,
+        GoBack,
+        /// The game's side "MENU" (Store, Mailbox...): found by its title, clicked on the
+        /// "≡" that closes it.
+        MenuClose,
     }
 
     /// Everything the bot can tell from one frame. Coordinates are work-space pixels.
@@ -3631,6 +3992,16 @@ pub mod vision {
         pub hud_too_big: bool,
         /// The crafting menu is open (its row of item cards is showing).
         pub craft_menu: bool,
+        /// The furniture upgrade dialog (only with a kind label the bot knows): the piece's
+        /// kind and the gold price of its next level.
+        pub upgrade: Option<(Furniture, Option<u64>)>,
+        /// The "Expand Shop" dialog's gold price.
+        pub expand_price: Option<u64>,
+        /// "Furniture Upgrade": an upgrade is already under way (its timer, or "already being
+        /// upgraded. Spend gems to finish instantly?"). Only closed.
+        pub upgrade_busy: bool,
+        /// "UPGRADE FINISHED!" (its OK collects it).
+        pub upgrade_finished: bool,
         /// Everything recognized, labelled, for the GUI's live view.
         pub seen: Vec<(String, Rect)>,
     }
@@ -3768,6 +4139,27 @@ pub mod vision {
         ("gift_finish", 0, 684, 100, 30),
         ("masterpiece_title", 0, 714, 170, 26),
         ("masterpiece_collect", 0, 740, 94, 24),
+        // Building: furniture upgrades and shop expansions (see `Brain::build`).
+        ("up_gold", 0, 764, 82, 14),
+        ("up_next", 0, 778, 26, 30),
+        ("cat_rack", 0, 808, 32, 12),
+        ("cat_storage", 0, 820, 45, 12),
+        ("cat_bin", 0, 832, 27, 12),
+        ("furn_upgrade", 0, 844, 44, 42),
+        ("furn_back", 0, 886, 44, 42),
+        ("expand_title", 0, 928, 88, 20),
+        ("expand_gold", 0, 948, 92, 15),
+        ("design_done", 0, 963, 50, 22),
+        ("design_editshop", 0, 985, 52, 22),
+        ("design_box", 0, 1007, 26, 18),
+        ("expand_plus", 0, 1025, 24, 24),
+        ("edit_goback", 0, 1049, 52, 18),
+        ("furn_busy", 0, 1067, 124, 18),
+        ("upgrade_finished", 0, 1085, 200, 22),
+        ("furn_complete", 0, 1107, 86, 19),
+        ("shop_design", 0, 1126, 48, 32),
+        ("furn_busy2", 0, 1158, 135, 19),
+        ("menu_title", 0, 1177, 42, 20),
         ("warn_yes", 73, 242, 108, 32),
         ("shop_goals", 0, 424, 40, 38),
         ("city_quest", 41, 424, 46, 36),
@@ -3933,6 +4325,14 @@ pub mod vision {
         gift_title: Ui,
         /// "MASTERPIECE!" over a craft that came out better.
         masterpiece_title: Ui,
+        /// Building: the kind labels under a piece's name in its upgrade dialog, the "Expand
+        /// Shop" and "Furniture Upgrade" titles, "UPGRADE FINISHED!", and "COMPLETE" over a
+        /// finished piece (world-sized, so looked for in the world plane).
+        furniture_kinds: Vec<(Furniture, Ui)>,
+        expand_title: Ui,
+        upgrade_busy: Ui,
+        upgrade_finished: Ui,
+        furniture_complete: Ui,
         /// The item picker of a new market offer, showing equipment (its tab selected).
         offer_tab_on: Ui,
         /// The shop's City button with the game's HUD size set larger than usual.
@@ -4091,6 +4491,50 @@ pub mod vision {
                         Button::Masterpiece,
                         Ui::new(&["masterpiece_collect"], true, Zone::Whole, 0.85),
                     ),
+                    // Building (see `Brain::build`). The gold Upgrade / Expand are matched in
+                    // colour (the gem buttons beside them are blue) and kept only with their
+                    // dialog's arrow / title (see `read`); the click goes to the button's middle,
+                    // below its label.
+                    (
+                        Button::FurnitureUpgrade,
+                        Ui::new(&["furn_upgrade"], true, Zone::Bottom, 0.85),
+                    ),
+                    (
+                        Button::UpgradeGold,
+                        Ui::new(&["up_gold"], false, Zone::Center, 0.85).aim(0, 9),
+                    ),
+                    (
+                        Button::UpgradeNext,
+                        Ui::new(&["up_next"], true, Zone::Center, 0.85),
+                    ),
+                    (
+                        Button::Design,
+                        Ui::new(&["shop_design"], true, Zone::Bottom, 0.85),
+                    ),
+                    (
+                        Button::EditShop,
+                        Ui::new(&["design_editshop"], true, Zone::BottomRight, 0.85),
+                    ),
+                    (
+                        Button::ExpandPlot,
+                        Ui::new(&["expand_plus"], true, Zone::AboveBar, 0.85),
+                    ),
+                    (
+                        Button::ExpandGold,
+                        Ui::new(&["expand_gold"], false, Zone::Center, 0.85).aim(0, 9),
+                    ),
+                    (
+                        Button::DesignDone,
+                        Ui::new(&["design_done"], true, Zone::Bottom, 0.85),
+                    ),
+                    (
+                        Button::GoBack,
+                        Ui::new(&["edit_goback"], true, Zone::Bottom, 0.85),
+                    ),
+                    (
+                        Button::MenuClose,
+                        Ui::new(&["menu_title"], true, Zone::TopRight, 0.85).aim(96, 0),
+                    ),
                     // The red X on dialogs and menus (crafting menu, achievements, market...).
                     (
                         Button::Close,
@@ -4108,7 +4552,7 @@ pub mod vision {
                     ),
                     (
                         Button::Back,
-                        Ui::new(&["edit_back"], true, Zone::BottomRight, 0.85),
+                        Ui::new(&["edit_back", "furn_back"], true, Zone::Bottom, 0.85),
                     ),
                     // A finished craft: the "Ready" label under its slot next to Craft. Click
                     // the slot's middle, above the label.
@@ -4178,7 +4622,7 @@ pub mod vision {
                     ),
                     (
                         Button::Explore,
-                        Ui::new(&["quest_explore"], true, Zone::Center, 0.85),
+                        Ui::new(&["quest_explore"], true, Zone::Whole, 0.85),
                     ),
                     (
                         Button::SkipBattle,
@@ -4233,6 +4677,18 @@ pub mod vision {
                 warn_title: Ui::new(&["warn_title"], true, Zone::Middle, 0.85),
                 gift_title: Ui::new(&["gift_choose"], false, Zone::Center, 0.85),
                 masterpiece_title: Ui::new(&["masterpiece_title"], true, Zone::AboveBar, 0.85),
+                furniture_kinds: [
+                    (Furniture::Rack, "cat_rack"),
+                    (Furniture::Storage, "cat_storage"),
+                    (Furniture::Bin, "cat_bin"),
+                ]
+                .into_iter()
+                .map(|(k, f)| (k, Ui::new(&[f], true, Zone::AboveBar, 0.85)))
+                .collect(),
+                expand_title: Ui::new(&["expand_title"], true, Zone::AboveBar, 0.85),
+                upgrade_busy: Ui::new(&["furn_busy", "furn_busy2"], true, Zone::AboveBar, 0.85),
+                upgrade_finished: Ui::new(&["upgrade_finished"], true, Zone::AboveBar, 0.85),
+                furniture_complete: Ui::new(&["furn_complete"], true, Zone::AboveBar, 0.8),
                 offer_tab_on: Ui::new(&["offer_tab_on"], false, Zone::Bottom, 0.9),
                 big_hud: Ui::new(&["shop_city_big"], true, Zone::Bottom, 0.85),
                 glyphs: Glyphs::build(&[
@@ -4290,6 +4746,8 @@ pub mod vision {
             let (tbox, more, arrow) = (OnceLock::new(), OnceLock::new(), OnceLock::new());
             let (title, warning, picker) = (OnceLock::new(), OnceLock::new(), OnceLock::new());
             let (gift, masterpiece) = (OnceLock::new(), OnceLock::new());
+            let (expand, busy, finished) = (OnceLock::new(), OnceLock::new(), OnceLock::new());
+            let (kind, complete) = (OnceLock::new(), OnceLock::new());
             let (energy, level) = (OnceLock::new(), OnceLock::new());
             let (gold, gems) = (OnceLock::new(), OnceLock::new());
             let mut jobs: Vec<Box<dyn Fn() + Sync + '_>> = Vec::new();
@@ -4335,6 +4793,18 @@ pub mod vision {
                 let _ = picker.set(self.offer_tab_on.find(c).is_some());
                 let _ = more.set(self.more.find(c).map(|m| m.rect.center()));
             }));
+            jobs.push(Box::new(|| {
+                let _ = expand.set(self.expand_title.find(c).is_some());
+                let _ = busy.set(self.upgrade_busy.find(c).is_some());
+                let _ = finished.set(self.upgrade_finished.find(c).is_some());
+                let _ = kind.set(
+                    self.furniture_kinds
+                        .iter()
+                        .find(|(_, ui)| ui.find(c).is_some())
+                        .map(|&(k, _)| k),
+                );
+                let _ = complete.set(self.furniture_complete.find(world).map(|m| m.rect));
+            }));
             run_parallel(&jobs);
             drop(jobs);
 
@@ -4354,11 +4824,38 @@ pub mod vision {
                         | Button::Accept
                 )
             };
-            for ((b, _), slot) in self.buttons.iter().zip(buttons) {
-                if let Some((at, rect)) = slot.into_inner().flatten() {
+            let found: Vec<(Button, Found)> = self
+                .buttons
+                .iter()
+                .zip(buttons)
+                .filter_map(|((b, _), slot)| slot.into_inner().flatten().map(|f| (*b, f)))
+                .collect();
+            let has = |b: Button| found.iter().any(|(k, _)| *k == b);
+            // Building: the gold Upgrade only in its dialog (its arrow beside it, the piece's
+            // kind under its name), the gold Expand only under its title, and the furniture
+            // bar's Back only with that bar's Upgrade (or where the design screens' Back sits,
+            // bottom right). The sell dialog's arrows look like the upgrade dialog's: never
+            // with its buttons.
+            let expand = expand.into_inner().unwrap_or(false);
+            let kind = kind.into_inner().flatten();
+            let customer = found.iter().any(|(k, _)| covered(*k));
+            let (upgrade_dialog, furniture_bar) = (
+                has(Button::UpgradeNext) && kind.is_some() && !customer,
+                has(Button::FurnitureUpgrade),
+            );
+            let bottom_right = Zone::BottomRight.rect(c.size());
+            for (b, (at, rect)) in &found {
+                let (b, at, rect) = (b, *at, *rect);
+                {
                     if (*b == Button::ConfirmRefuse && !warning)
                         || (*b == Button::GiftConfirm && !gift)
                         || (*b == Button::Masterpiece && !masterpiece)
+                        || (matches!(b, Button::UpgradeGold | Button::UpgradeNext)
+                            && !upgrade_dialog)
+                        || (*b == Button::ExpandGold && !expand)
+                        || (*b == Button::Back
+                            && !furniture_bar
+                            && !bottom_right.contains(at.0, at.1))
                         || (warning && covered(*b))
                     {
                         continue;
@@ -4395,6 +4892,31 @@ pub mod vision {
                 r.buttons.push((Button::Complete, bar.center()));
                 r.seen.push(("Complete".into(), bar));
             }
+            // Building: a finished furniture upgrade's "COMPLETE" (in the shop), the upgrade
+            // and expansion dialogs' prices (the number under the gold button's label).
+            if r.button(Button::City).is_some()
+                && let Some(bar) = complete.into_inner().flatten()
+            {
+                let (x, y) = to_hud((bar.x, bar.y));
+                let bar = Rect::new(x, y, (bar.w as f32 / k) as u32, (bar.h as f32 / k) as u32);
+                r.buttons.push((Button::FurnitureComplete, bar.center()));
+                r.seen.push(("FurnitureComplete".into(), bar));
+            }
+            let price = |b: Button| {
+                let (_, label) = found.iter().find(|(k, _)| *k == b)?.1;
+                let row = Rect::new(label.x, label.y + label.h, label.w, label.h + 8);
+                parse_amount(&self.text(c, row.clamp(c.size().0, c.size().1)))
+            };
+            if let Some(kind) = kind
+                && r.button(Button::UpgradeGold).is_some()
+            {
+                r.upgrade = Some((kind, price(Button::UpgradeGold)));
+            }
+            if r.button(Button::ExpandGold).is_some() {
+                r.expand_price = price(Button::ExpandGold);
+            }
+            r.upgrade_busy = busy.into_inner().unwrap_or(false);
+            r.upgrade_finished = finished.into_inner().unwrap_or(false);
             r.shop = r.button(Button::City).is_some() && r.button(Button::Craft).is_some();
             r.tutorial_text = tbox.into_inner().unwrap_or(false);
             r.craft_menu = title.into_inner().unwrap_or(false);

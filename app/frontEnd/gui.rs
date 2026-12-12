@@ -5,7 +5,9 @@
 
 use coinkeeper::bot::Bot;
 use coinkeeper::game::{self, GameInstall, screen};
-use coinkeeper::types::{BotStats, BotStatus, PlayMode, Preview, STOP_HOTKEYS, Settings};
+use coinkeeper::types::{
+    BotStats, BotStatus, BuildMode, BuildTask, Furniture, PlayMode, Preview, STOP_HOTKEYS, Settings,
+};
 use coinkeeper::update::{self, Release};
 use eframe::egui::{
     self, Align, Align2, Color32, FontFamily, FontId, Layout, RichText, Sense, Stroke, StrokeKind,
@@ -869,6 +871,9 @@ impl App {
                 ("Quests collected", compact(s.quests_collected.into())),
                 ("Rewards claimed", compact(s.rewards_claimed.into())),
                 ("Market trips", compact(s.market_trips.into())),
+                ("Furniture upgrades", compact(s.furniture_upgrades.into())),
+                ("Shop expansions", compact(s.shop_expansions.into())),
+                ("Gold on building", compact(s.build_gold_spent)),
             ];
             tile_grid(ui, &tiles);
             ui.add_space(10.0);
@@ -1311,6 +1316,9 @@ impl App {
                     );
                 });
             });
+            ui.add_space(GAP);
+
+            build_card(ui, s);
             ui.add_space(GAP);
 
             card(ui, |ui| {
@@ -1760,6 +1768,111 @@ fn card_title(ui: &mut egui::Ui, title: &str, subtitle: Option<&str>) {
         }
     });
     ui.add_space(8.0);
+}
+
+/// Basic tab: what the bot may build (furniture upgrades and shop expansions) and how it
+/// decides. Gold only, whatever the mode.
+fn build_card(ui: &mut egui::Ui, s: &mut Settings) {
+    card(ui, |ui| {
+        card_title(
+            ui,
+            "Building",
+            Some("Furniture upgrades and shop expansions, paid in gold. Never gems."),
+        );
+        setting_row(
+            ui,
+            "Decide by",
+            match s.build_mode {
+                BuildMode::Off => "Build nothing.",
+                BuildMode::Settings => "Upgrade and expand as set below.",
+                BuildMode::List => "Only what's on your list below.",
+                BuildMode::Auto => "Whatever Auto rates worth it (it tunes the weights over time).",
+            },
+            |ui| {
+                egui::ComboBox::from_id_salt("build_mode")
+                    .selected_text(s.build_mode.name())
+                    .show_ui(ui, |ui| {
+                        for m in BuildMode::ALL {
+                            ui.selectable_value(&mut s.build_mode, m, m.name());
+                        }
+                    });
+            },
+        );
+        if s.build_mode == BuildMode::Off {
+            return;
+        }
+        setting_row(
+            ui,
+            "Spend at most",
+            "Of the gold on hand, on any one upgrade or expansion.",
+            |ui| {
+                ui.add(egui::Slider::new(&mut s.build_max_pct, 1..=50).suffix("%"));
+            },
+        );
+        setting_row(
+            ui,
+            "Always keep",
+            "Never build below this much gold.",
+            |ui| {
+                ui.add(
+                    egui::DragValue::new(&mut s.build_keep_gold)
+                        .update_while_editing(false)
+                        .speed(10_000)
+                        .range(0..=1_000_000_000)
+                        .suffix(" gold"),
+                );
+            },
+        );
+        match s.build_mode {
+            BuildMode::Settings => {
+                setting_row(ui, "Upgrade furniture", "One piece at a time.", |ui| {
+                    ui.checkbox(&mut s.build_upgrades, "");
+                });
+                setting_row(
+                    ui,
+                    "Expand the shop",
+                    "More room for furniture (takes most of a day).",
+                    |ui| {
+                        ui.checkbox(&mut s.build_expand, "");
+                    },
+                );
+                ui.add_enabled_ui(s.build_upgrades, |ui| {
+                    hint(ui, "Upgrade only these kinds (none ticked = every kind):");
+                    ui.horizontal_wrapped(|ui| {
+                        for k in Furniture::ALL {
+                            let mut on = s.build_prefer.contains(&k);
+                            if ui.checkbox(&mut on, k.name()).changed() {
+                                s.build_prefer.retain(|&p| p != k);
+                                if on {
+                                    s.build_prefer.push(k);
+                                }
+                            }
+                        }
+                    });
+                });
+            }
+            BuildMode::List => {
+                hint(ui, "The bot builds only what's ticked here.");
+                for t in BuildTask::all() {
+                    let mut on = s.build_list.contains(&t);
+                    if ui.checkbox(&mut on, t.name()).changed() {
+                        s.build_list.retain(|&p| p != t);
+                        if on {
+                            s.build_list.push(t);
+                        }
+                    }
+                }
+            }
+            BuildMode::Auto => {
+                hint(
+                    ui,
+                    "Auto weighs each kind of build against its price and adjusts the weights \
+                     as it learns what pays off.",
+                );
+            }
+            BuildMode::Off => {}
+        }
+    });
 }
 
 fn page_title(ui: &mut egui::Ui, title: &str, subtitle: &str) {

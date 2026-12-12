@@ -28,6 +28,51 @@ mod settings {
     }
 
     #[test]
+    fn building_follows_its_mode_within_the_limits() {
+        use coinkeeper::types::{BuildMode, BuildTask, Furniture};
+        let rack = BuildTask::Upgrade(Furniture::Rack);
+        let bin = BuildTask::Upgrade(Furniture::Bin);
+        let gold = 1_000_000;
+        let s = Settings::default();
+        // Follow settings: anything, up to 10% of the gold.
+        assert!(s.build_wants(rack, 100_000, gold));
+        assert!(!s.build_wants(rack, 100_001, gold));
+        assert!(!s.build_wants(rack, 0, gold));
+        assert!(s.build_wants(BuildTask::Expand, 50_000, gold));
+        // Preferred kinds only; a reserve kept.
+        let s = Settings {
+            build_prefer: vec![Furniture::Bin],
+            build_keep_gold: 950_000,
+            ..Settings::default()
+        };
+        assert!(!s.build_wants(rack, 500, gold));
+        assert!(s.build_wants(bin, 50_000, gold));
+        assert!(!s.build_wants(bin, 50_001, gold));
+        // My list: only what's on it.
+        let s = Settings {
+            build_mode: BuildMode::List,
+            build_list: vec![bin],
+            ..Settings::default()
+        };
+        assert!(s.build_wants(bin, 500, gold) && !s.build_wants(rack, 500, gold));
+        assert!(!s.build_may(BuildTask::Expand) && s.build_may_upgrade());
+        // Auto: a score, cheaper and more valued first.
+        let s = Settings {
+            build_mode: BuildMode::Auto,
+            ..Settings::default()
+        };
+        assert!(s.build_score(rack, 500, gold) > s.build_score(rack, 50_000, gold));
+        assert!(s.build_score(rack, 500, gold) > s.build_score(bin, 500, gold));
+        assert!(s.build_wants(rack, 500, gold) && !s.build_wants(rack, 90_000, gold));
+        // Off: nothing.
+        let s = Settings {
+            build_mode: BuildMode::Off,
+            ..Settings::default()
+        };
+        assert!(!s.build_may_upgrade() && !s.build_wants(rack, 1, gold));
+    }
+
+    #[test]
     fn reset_advanced_keeps_basic_settings() {
         let mut s = Settings {
             mode: PlayMode::Idle,
@@ -311,6 +356,27 @@ mod bot {
     //!   outstanding item!" (a Superior Black Robe) with Collect and "Upgrade to FLAWLESS" for 22
     //!   gems (never pressed).
     //!
+    //! Building, at the same HUD size (level-30 shop at night, gold about 30M):
+    //! - upgrade_rack_big_hud_960x540: a Table's upgrade dialog ("Rack"; gold Upgrade 100,000,
+    //!   gem "Instant upgrade" 100 never pressed; the ‹ › arrows to the other racks).
+    //! - upgrade_bin_big_hud_960x540: an Iron Bin's ("Bin", 500 gold).
+    //! - expand_shop_big_hud_960x540: "Expand Shop" from an Edit Shop plot (Expand 1,000,000
+    //!   gold, "Expand instantly" for gems never pressed).
+    //! - upgrade_busy_big_hud_960x540: "Furniture Upgrade - Mannequin is already being upgraded.
+    //!   Spend gems to finish instantly?" after a second Upgrade (Cancel, gem button, red X).
+    //! - upgrade_running_big_hud_960x540: Upgrade on the piece being upgraded: its timer and
+    //!   "Finish now" for gems.
+    //! - upgrade_finished_big_hud_960x540: "UPGRADE FINISHED!" with OK.
+    //! - upgrade_complete_shop_big_hud_960x540: the shop with a finished upgrade's green
+    //!   "COMPLETE" over the piece.
+    //! - design_big_hud_960x540: design mode (Pets, Customize, Furniture, Done, Edit Shop).
+    //! - edit_shop_big_hud_960x540: Edit Shop, green "+" plots and Go back.
+    //! - furniture_bar_big_hud_960x540: a piece's bar (Back, Skins, Upgrade, Content, Edit).
+    //! - game_menu_big_hud_960x540: the game's side MENU (Store, Mailbox...) over the shop.
+    //! - quest_explore_big_hud_960x540: a quest area (Aurora Caves) with Explore Area.
+    //! - sell_arrows_big_hud_960x540: an out-of-stock sell dialog, whose ‹ › item arrows look
+    //!   like the upgrade dialog's.
+    //!
     //! Kept in pieces (see `PIECES`), captured at 1600x900 in Background mode:
     //! - sell_hero_960x540: a hero's sell dialog (Refuse, Sell, Wait) for a Warrior Helmet the
     //!   game won't sell.
@@ -323,7 +389,7 @@ mod bot {
     };
     use coinkeeper::bot::{Action, Brain, Intent, Rng, Thumb, to_window};
     use coinkeeper::game::screen::Frame;
-    use coinkeeper::types::Settings;
+    use coinkeeper::types::{Furniture, Settings};
     use std::collections::HashMap;
     use std::path::Path;
     use std::sync::{Mutex, OnceLock};
@@ -358,6 +424,19 @@ mod bot {
         ("guild_gift_big_hud_960x540", 21853, 960, 540),
         ("guild_gift_finish_big_hud_960x540", 22393, 960, 540),
         ("masterpiece_big_hud_960x540", 22933, 960, 540),
+        ("upgrade_rack_big_hud_960x540", 23473, 960, 540),
+        ("upgrade_bin_big_hud_960x540", 24013, 960, 540),
+        ("expand_shop_big_hud_960x540", 24553, 960, 540),
+        ("upgrade_busy_big_hud_960x540", 25093, 960, 540),
+        ("upgrade_running_big_hud_960x540", 25633, 960, 540),
+        ("upgrade_finished_big_hud_960x540", 26173, 960, 540),
+        ("upgrade_complete_shop_big_hud_960x540", 26713, 960, 540),
+        ("design_big_hud_960x540", 27253, 960, 540),
+        ("edit_shop_big_hud_960x540", 27793, 960, 540),
+        ("furniture_bar_big_hud_960x540", 28333, 960, 540),
+        ("game_menu_big_hud_960x540", 28873, 960, 540),
+        ("quest_explore_big_hud_960x540", 29413, 960, 540),
+        ("sell_arrows_big_hud_960x540", 29953, 960, 540),
         ("tutorial_1280x720", 9403, 1280, 720),
     ];
 
@@ -2299,6 +2378,334 @@ mod bot {
                 assert!(r.button(Button::GiftConfirm).is_none(), "{name} at {hud}");
             }
         }
+    }
+
+    // ---- Building: furniture upgrades and shop expansions ----
+
+    #[test]
+    fn reads_the_building_screens_with_a_bigger_hud() {
+        let big = vision::HUD_SIZES[1];
+        let at_big = |name: &str| Library::get().read(&Canvas::with_hud(fixture(name), big));
+        let px = |r: &Reading, p: (u32, u32)| (p.0 * 1600 / r.size.0, p.1 * 900 / r.size.1);
+        let decide =
+            |r: &Reading| clicked(real_brain(Settings::default()).decide(r, Instant::now()));
+
+        // The upgrade dialog: its kind and gold price; the gold Upgrade at (990, 750).
+        let r = at_big("upgrade_rack_big_hud_960x540");
+        assert_eq!(r.upgrade, Some((Furniture::Rack, Some(100_000))));
+        let gold = r.button(Button::UpgradeGold).expect("gold Upgrade");
+        assert!(near(px(&r, gold), (990, 750), 40), "{:?}", px(&r, gold));
+        assert!(r.button(Button::UpgradeNext).is_some());
+        // Not ours to upgrade (no look for furniture going): closed.
+        assert!(decide(&r).1.contains("Closing"));
+        let r = at_big("upgrade_bin_big_hud_960x540");
+        assert_eq!(r.upgrade.map(|u| u.0), Some(Furniture::Bin));
+
+        // "Expand Shop": the price; the gold Expand under its title.
+        let r = at_big("expand_shop_big_hud_960x540");
+        assert_eq!(r.expand_price, Some(1_000_000));
+        assert!(r.button(Button::ExpandGold).is_some());
+        assert!(decide(&r).1.contains("Closing"));
+
+        // An upgrade already going (two ways of saying so): closed, never "finish with gems".
+        for name in [
+            "upgrade_busy_big_hud_960x540",
+            "upgrade_running_big_hud_960x540",
+        ] {
+            let r = at_big(name);
+            assert!(r.upgrade_busy, "{name}");
+            assert!(r.upgrade.is_none(), "{name}");
+            assert!(decide(&r).1.contains("Closing"), "{name}");
+        }
+
+        // A finished upgrade: "COMPLETE" in the shop is tapped, "UPGRADE FINISHED!" is OK'd.
+        let r = at_big("upgrade_complete_shop_big_hud_960x540");
+        assert!(r.button(Button::FurnitureComplete).is_some());
+        let r = at_big("upgrade_finished_big_hud_960x540");
+        assert!(r.upgrade_finished);
+        assert!(r.button(Button::Continue).is_some());
+
+        // Design mode and Edit Shop, not on an errand there: left (Done, Go back).
+        let r = at_big("design_big_hud_960x540");
+        assert!(r.button(Button::EditShop).is_some());
+        assert!(decide(&r).1.contains("design mode"));
+        let r = at_big("edit_shop_big_hud_960x540");
+        assert!(r.button(Button::ExpandPlot).is_some());
+        assert!(decide(&r).1.contains("Edit Shop"));
+
+        // A piece's bar: Back (bottom middle at this HUD size), unless looking for an upgrade.
+        let r = at_big("furniture_bar_big_hud_960x540");
+        assert!(r.button(Button::FurnitureUpgrade).is_some());
+        let (at, why) = decide(&r);
+        assert!(why.contains("furniture menu"), "{why}");
+        assert!(near(px(&r, at), (860, 815), 40), "{:?}", px(&r, at));
+
+        // The game's side menu: closed on its "≡" (1535, 48).
+        let r = at_big("game_menu_big_hud_960x540");
+        let (at, why) = decide(&r);
+        assert!(why.contains("menu"), "{why}");
+        assert!(near(px(&r, at), (1535, 48), 40), "{:?}", px(&r, at));
+
+        // A quest area's Explore Area (1245, 795), low on the screen at this HUD size.
+        let r = at_big("quest_explore_big_hud_960x540");
+        let explore = r.button(Button::Explore).expect("Explore Area");
+        assert!(
+            near(px(&r, explore), (1245, 795), 40),
+            "{:?}",
+            px(&r, explore)
+        );
+
+        // The sell dialog's item arrows aren't the upgrade dialog's.
+        let r = at_big("sell_arrows_big_hud_960x540");
+        assert!(r.button(Button::UpgradeNext).is_none());
+        assert!(r.upgrade.is_none());
+    }
+
+    #[test]
+    fn the_gold_upgrade_passes_the_last_look_and_instant_upgrade_does_not() {
+        let big = vision::HUD_SIZES[1];
+        let img = fixture("upgrade_rack_big_hud_960x540");
+        let r = Library::get().read(&Canvas::with_hud(img.clone(), big));
+        let frame = Frame {
+            width: img.w,
+            height: img.h,
+            rgba: img
+                .px
+                .iter()
+                .flat_map(|p| [p[0], p[1], p[2], 255])
+                .collect(),
+        };
+        let gold = r.button(Button::UpgradeGold).unwrap();
+        let check = coinkeeper::bot::Recheck::new(&frame, &r, big, gold);
+        assert_eq!(check.check(&frame), Ok(()));
+        let instant = (1330 * r.size.0 / 1600, 750 * r.size.1 / 900);
+        let check = coinkeeper::bot::Recheck::new(&frame, &r, big, instant);
+        assert!(check.check(&frame).unwrap_err().contains("gems"));
+    }
+
+    #[test]
+    fn building_buttons_count_only_on_their_screens() {
+        let building = |n: &str| {
+            [
+                "upgrade_",
+                "expand_",
+                "design_",
+                "edit_shop",
+                "furniture_bar",
+            ]
+            .iter()
+            .any(|p| n.starts_with(p))
+        };
+        let names = SCREENS
+            .iter()
+            .map(|s| s.0)
+            .chain(PIECES.iter().map(|p| p.0));
+        for name in names.filter(|n| !building(n)) {
+            for hud in vision::HUD_SIZES {
+                let r = Library::get().read(&Canvas::with_hud(fixture(name), hud));
+                for b in [
+                    Button::UpgradeGold,
+                    Button::ExpandGold,
+                    Button::FurnitureUpgrade,
+                ] {
+                    assert!(r.button(b).is_none(), "{b:?} on {name} at {hud}");
+                }
+                assert!(r.upgrade.is_none() && r.expand_price.is_none(), "{name}");
+            }
+        }
+    }
+
+    /// The shop, mid-afternoon: nothing to do but build. Work space 600x338.
+    fn build_shop(gold: u64) -> Reading {
+        Reading {
+            size: (600, 338),
+            shop: true,
+            gold: Some(gold),
+            buttons: vec![(Button::Design, (250, 312))],
+            ..Reading::default()
+        }
+    }
+
+    fn upgrade_dialog(kind: Furniture, price: u64, gold: u64) -> Reading {
+        Reading {
+            size: (600, 338),
+            gold: Some(gold),
+            upgrade: Some((kind, Some(price))),
+            buttons: vec![
+                (Button::UpgradeGold, (371, 282)),
+                (Button::UpgradeNext, (243, 171)),
+                (Button::Close, (571, 58)),
+            ],
+            ..Reading::default()
+        }
+    }
+
+    /// Up to the upgrade dialog: a tap on the floor, the piece's bar, its Upgrade.
+    fn to_upgrade_dialog(b: &mut Brain, t0: Instant) -> Instant {
+        let (_, why) = clicked(b.decide(&build_shop(30_000_000), t0));
+        assert!(why.contains("furniture to upgrade"), "{why}");
+        let bar = Reading {
+            size: (600, 338),
+            buttons: vec![
+                (Button::FurnitureUpgrade, (444, 303)),
+                (Button::Back, (323, 305)),
+            ],
+            ..Reading::default()
+        };
+        let t = t0 + Duration::from_secs(2);
+        let (at, why) = clicked(b.decide(&bar, t));
+        assert_eq!(at, (444, 303), "{why}");
+        t + Duration::from_secs(2)
+    }
+
+    /// A brain with the city trip out of the way (it comes first, and isn't what's tested).
+    fn build_brain(settings: Settings) -> Brain {
+        Brain::new(settings, |b| b != Button::Shop && Library::get().knows(b))
+    }
+
+    fn upgrades_only() -> Settings {
+        Settings {
+            build_expand: false,
+            ..Settings::default()
+        }
+    }
+
+    #[test]
+    fn upgrades_a_wanted_piece_with_gold() {
+        let t0 = Instant::now();
+        let mut b = build_brain(upgrades_only());
+        let t = to_upgrade_dialog(&mut b, t0);
+        let (at, intent) = act(
+            &mut b,
+            &upgrade_dialog(Furniture::Rack, 100_000, 30_000_000),
+            t,
+        );
+        assert_eq!((at, intent), ((371, 282), Intent::Upgrade));
+        // Once the dialog is gone, it counts, with the gold it took.
+        let after = Reading {
+            size: (600, 338),
+            buttons: vec![
+                (Button::Back, (323, 305)),
+                (Button::FurnitureUpgrade, (444, 303)),
+            ],
+            ..Reading::default()
+        };
+        b.decide(&after, t + Duration::from_secs(1));
+        assert_eq!(b.take_done(), Some(Intent::Upgrade));
+        assert_eq!(b.take_spent(), Some(100_000));
+        // Then it backs out, and doesn't look again for a while.
+        let (_, why) = clicked(b.decide(&after, t + Duration::from_secs(3)));
+        assert!(why.contains("furniture menu"), "{why}");
+        let a = b.decide(&build_shop(30_000_000), t + Duration::from_secs(60));
+        assert!(!matches!(a, Action::Click { .. }), "{a:?}");
+    }
+
+    #[test]
+    fn steps_past_pieces_it_cant_afford_and_closes_kinds_it_doesnt_want() {
+        // Too dear (over 10% of the gold): on to the next piece of the kind.
+        let t0 = Instant::now();
+        let mut b = build_brain(upgrades_only());
+        let t = to_upgrade_dialog(&mut b, t0);
+        let (at, why) = clicked(b.decide(&upgrade_dialog(Furniture::Rack, 100_000, 500_000), t));
+        assert_eq!(at, (243, 171), "{why}");
+        // A kind it doesn't want at all: closed.
+        let mut b = build_brain(Settings {
+            build_prefer: vec![Furniture::Bin],
+            ..upgrades_only()
+        });
+        let t = to_upgrade_dialog(&mut b, t0);
+        let (at, why) = clicked(b.decide(&upgrade_dialog(Furniture::Rack, 500, 30_000_000), t));
+        assert_eq!(at, (571, 58), "{why}");
+        // Keeping a reserve: nothing that would dip under it.
+        let mut b = build_brain(Settings {
+            build_keep_gold: 29_950_000,
+            ..upgrades_only()
+        });
+        let t = to_upgrade_dialog(&mut b, t0);
+        let (at, _) = clicked(b.decide(&upgrade_dialog(Furniture::Rack, 100_000, 30_000_000), t));
+        assert_ne!(at, (371, 282));
+    }
+
+    #[test]
+    fn an_upgrade_already_going_is_left_to_finish() {
+        let t0 = Instant::now();
+        let mut b = build_brain(upgrades_only());
+        let t = to_upgrade_dialog(&mut b, t0);
+        act(&mut b, &upgrade_dialog(Furniture::Rack, 500, 30_000_000), t);
+        // "Already being upgraded" pops up over the dialog: refused, closed, not counted.
+        let busy = Reading {
+            size: (600, 338),
+            upgrade_busy: true,
+            buttons: vec![(Button::Close, (429, 108))],
+            ..Reading::default()
+        };
+        let (at, _) = clicked(b.decide(&busy, t + Duration::from_secs(1)));
+        assert_eq!(at, (429, 108));
+        assert_eq!(b.take_done(), None);
+        assert_eq!(b.take_spent(), None);
+        // No more looking for a good while.
+        let a = b.decide(&build_shop(30_000_000), t + Duration::from_secs(20 * 60));
+        assert!(!matches!(a, Action::Click { .. }), "{a:?}");
+    }
+
+    #[test]
+    fn expands_the_shop_through_design_and_edit_shop() {
+        let t0 = Instant::now();
+        let design = Reading {
+            size: (600, 338),
+            buttons: vec![
+                (Button::EditShop, (566, 313)),
+                (Button::DesignDone, (301, 304)),
+            ],
+            ..Reading::default()
+        };
+        let edit = Reading {
+            size: (600, 338),
+            buttons: vec![
+                (Button::ExpandPlot, (203, 120)),
+                (Button::GoBack, (300, 304)),
+            ],
+            ..Reading::default()
+        };
+        let dialog = Reading {
+            size: (600, 338),
+            gold: Some(30_000_000),
+            expand_price: Some(1_000_000),
+            buttons: vec![(Button::ExpandGold, (231, 258)), (Button::Close, (429, 85))],
+            ..Reading::default()
+        };
+        // Design, Edit Shop, a "+" plot, then the gold Expand (or, over the limit, the X).
+        let expand = |s: Settings| {
+            let mut b = build_brain(s);
+            let mut t = t0;
+            for (r, want) in [
+                (&build_shop(30_000_000), (250, 312)),
+                (&design, (566, 313)),
+                (&edit, (203, 120)),
+            ] {
+                let (at, why) = clicked(b.decide(r, t));
+                assert_eq!(at, want, "{why}");
+                t += Duration::from_secs(2);
+            }
+            act(&mut b, &dialog, t)
+        };
+        assert_eq!(expand(Settings::default()), ((231, 258), Intent::Expand));
+        let dear = Settings {
+            build_max_pct: 2,
+            ..Settings::default()
+        };
+        assert_eq!(expand(dear), ((429, 85), Intent::Close));
+        // Turned off: never goes to look.
+        let mut b = build_brain(Settings {
+            build_expand: false,
+            build_upgrades: false,
+            ..Settings::default()
+        });
+        let a = b.decide(&build_shop(30_000_000), t0);
+        assert!(!matches!(a, Action::Click { .. }), "{a:?}");
+        // An "Expand Shop" it didn't come for is closed.
+        let (at, _) = clicked(build_brain(Settings::default()).decide(&dialog, t0));
+        assert_eq!(at, (429, 85));
     }
 
     #[test]
