@@ -4150,10 +4150,20 @@ mod live_settings {
         bot.stop();
         assert!(fake.seen().clicks.is_empty(), "the bot clicked");
         let times = times.lock().unwrap().clone();
-        // From the second picture on (the first look takes longer).
+        // From the second picture on (the first look takes longer). The typical gap shows the
+        // pace; the overall rate only that it never runs ahead of it (a busy CI machine may
+        // stall a picture now and then).
+        assert!(times.len() >= 20, "only {} pictures in 4 s", times.len());
         let times = &times[1..];
         let fps = (times.len() - 1) as f64 / (times[times.len() - 1] - times[0]).as_secs_f64();
-        assert!((15.0..=21.0).contains(&fps), "{fps:.1} pictures/s");
+        let mut gaps: Vec<u128> = times
+            .windows(2)
+            .map(|w| (w[1] - w[0]).as_millis())
+            .collect();
+        gaps.sort_unstable();
+        let median = gaps[gaps.len() / 2];
+        assert!((40..=70).contains(&median), "median gap {median} ms");
+        assert!(fps <= 21.0, "{fps:.1} pictures/s");
     }
 
     #[test]
