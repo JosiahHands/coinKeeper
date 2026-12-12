@@ -656,12 +656,13 @@ dependencies = [
 
 [[package]]
 name = "coinkeeper"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "core-foundation 0.9.4",
  "core-graphics",
  "dirs",
  "eframe",
+ "egui-winit",
  "foreign-types",
  "global-hotkey",
  "image",

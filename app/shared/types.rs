@@ -23,6 +23,53 @@ impl PlayMode {
     }
 }
 
+/// Who sets the play settings: the user, or Auto (see `stats::History`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Tuning {
+    /// The settings stay as the user set them.
+    #[default]
+    Manual,
+    /// Auto tries one small change at a time and keeps it only when the numbers show it earns
+    /// more gold per hour.
+    Auto,
+}
+
+/// What Auto may change. All on is "Full access". Nothing it may change spends gems.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoScope {
+    /// When to surcharge and discount customers.
+    pub selling: bool,
+    /// Whether to visit the market.
+    pub market: bool,
+    /// The wait after each click.
+    pub timing: bool,
+    /// Furniture and shop additions.
+    pub building: bool,
+}
+
+impl Default for AutoScope {
+    fn default() -> Self {
+        Self::FULL
+    }
+}
+
+impl AutoScope {
+    pub const FULL: Self = Self {
+        selling: true,
+        market: true,
+        timing: true,
+        building: true,
+    };
+
+    pub fn is_full(&self) -> bool {
+        *self == Self::FULL
+    }
+}
+
+/// How often Auto may correct the settings (minutes per test), as offered in the GUI.
+pub const AUTO_EVERY_MINS: &[u32] = &[30, 60, 120, 240, 480, 1440];
+
 /// Everything the user can change in the GUI. Saved as TOML in the OS config dir.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -59,6 +106,211 @@ pub struct Settings {
     pub pixel_tolerance: u8,
     /// Restart the game if the screen hasn't changed for this many seconds (0 = never).
     pub stuck_restart_secs: u64,
+
+    // ---- Auto ----
+    /// Who sets the play settings (Manual or Auto).
+    pub tuning: Tuning,
+    /// Auto: how long each test of one change runs, in minutes (so at most one correction per
+    /// this long). One of [`AUTO_EVERY_MINS`].
+    pub auto_every_mins: u32,
+    /// Auto: which settings it may change.
+    pub auto_scope: AutoScope,
+
+    // ---- Building (furniture upgrades and shop expansions, gold only) ----
+    /// How the bot decides what to build.
+    pub build_mode: BuildMode,
+    /// [`BuildMode::Settings`]: upgrade furniture, and expand the shop.
+    pub build_upgrades: bool,
+    pub build_expand: bool,
+    /// [`BuildMode::Settings`]: only upgrade these kinds of furniture (empty = every kind).
+    pub build_prefer: Vec<Furniture>,
+    /// Every mode: never spend more than this % of the gold on hand on one thing...
+    pub build_max_pct: u8,
+    /// ...nor go below this much gold.
+    pub build_keep_gold: u64,
+    /// [`BuildMode::List`]: the things to build, and nothing else.
+    pub build_list: Vec<BuildTask>,
+    /// [`BuildMode::Auto`]: how much each kind of build is worth (0 = never).
+    pub build_weights: BuildWeights,
+}
+
+/// How the bot decides what to build. Whatever the mode, it pays in gold only (never gems)
+/// and keeps to [`Settings::build_max_pct`] and [`Settings::build_keep_gold`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum BuildMode {
+    /// Build nothing.
+    Off,
+    /// Only what is on [`Settings::build_list`].
+    List,
+    /// Upgrades and expansions as the Building settings say.
+    #[default]
+    Settings,
+    /// Whatever [`Settings::build_score`] rates high enough ([`BuildWeights`]).
+    Auto,
+}
+
+impl BuildMode {
+    pub const ALL: [BuildMode; 4] = [
+        BuildMode::Off,
+        BuildMode::Settings,
+        BuildMode::List,
+        BuildMode::Auto,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            BuildMode::Off => "Off",
+            BuildMode::List => "My list",
+            BuildMode::Settings => "Follow settings",
+            BuildMode::Auto => "Let Auto decide",
+        }
+    }
+}
+
+/// Kinds of furniture, as the game's upgrade dialog labels them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Furniture {
+    /// Displays (tables, shelves, racks, mannequins): more max energy and item capacity.
+    Rack,
+    /// Trunks: a bigger inventory.
+    Storage,
+    /// Resource bins: more of a resource kept.
+    Bin,
+}
+
+impl Furniture {
+    pub const ALL: [Furniture; 3] = [Furniture::Rack, Furniture::Storage, Furniture::Bin];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Furniture::Rack => "Displays (racks, tables, shelves)",
+            Furniture::Storage => "Storage (trunks)",
+            Furniture::Bin => "Resource bins",
+        }
+    }
+}
+
+/// One thing the bot can build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BuildTask {
+    /// Upgrade a piece of furniture of this kind.
+    Upgrade(Furniture),
+    /// Expand the shop (more furniture space).
+    Expand,
+}
+
+impl BuildTask {
+    /// Every task, for the GUI's list editor.
+    pub fn all() -> impl Iterator<Item = BuildTask> {
+        Furniture::ALL
+            .into_iter()
+            .map(BuildTask::Upgrade)
+            .chain([BuildTask::Expand])
+    }
+
+    pub fn name(self) -> String {
+        match self {
+            BuildTask::Upgrade(k) => format!("Upgrade {}", k.name().to_lowercase()),
+            BuildTask::Expand => "Expand the shop".into(),
+        }
+    }
+}
+
+/// What each kind of build is worth to [`BuildMode::Auto`] (see [`Settings::build_score`]).
+/// 0 means never. (Auto itself tunes [`Settings::build_max_pct`]: see `stats::Knob`.)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BuildWeights {
+    pub rack: f32,
+    pub storage: f32,
+    pub bin: f32,
+    pub expand: f32,
+    /// Build only what scores at least this.
+    pub min_score: f32,
+}
+
+impl Default for BuildWeights {
+    fn default() -> Self {
+        Self {
+            rack: 1.2,
+            storage: 1.0,
+            bin: 0.8,
+            expand: 1.0,
+            min_score: 3.0,
+        }
+    }
+}
+
+impl BuildWeights {
+    pub fn of(&self, task: BuildTask) -> f32 {
+        match task {
+            BuildTask::Upgrade(Furniture::Rack) => self.rack,
+            BuildTask::Upgrade(Furniture::Storage) => self.storage,
+            BuildTask::Upgrade(Furniture::Bin) => self.bin,
+            BuildTask::Expand => self.expand,
+        }
+    }
+}
+
+impl Settings {
+    /// Spending `price` keeps to the limits every build mode keeps.
+    pub fn build_affordable(&self, price: u64, gold: u64) -> bool {
+        price > 0
+            && price <= gold.saturating_mul(self.build_max_pct as u64) / 100
+            && gold - price >= self.build_keep_gold
+    }
+
+    /// [`BuildMode::Auto`]'s rating of `task` at `price` with `gold` on hand: its weight times
+    /// how many times over the gold covers the price (on a log scale), so cheap builds of
+    /// valued kinds come first. With the default weights a display upgrade scores 3 (the
+    /// default [`BuildWeights::min_score`]) at about 8% of the gold.
+    pub fn build_score(&self, task: BuildTask, price: u64, gold: u64) -> f32 {
+        if price == 0 || gold <= price {
+            return 0.0;
+        }
+        self.build_weights.of(task) * (gold as f32 / price as f32).ln()
+    }
+
+    /// Would the bot spend `price` of its `gold` on `task`? The mode's own choice, within
+    /// [`Self::build_affordable`].
+    pub fn build_wants(&self, task: BuildTask, price: u64, gold: u64) -> bool {
+        self.build_affordable(price, gold) && self.build_considers(task, price, gold)
+    }
+
+    /// The mode's choice alone, before the spending limits.
+    fn build_considers(&self, task: BuildTask, price: u64, gold: u64) -> bool {
+        match self.build_mode {
+            BuildMode::Off => false,
+            BuildMode::List => self.build_list.contains(&task),
+            BuildMode::Settings => match task {
+                BuildTask::Upgrade(k) => {
+                    self.build_upgrades
+                        && (self.build_prefer.is_empty() || self.build_prefer.contains(&k))
+                }
+                BuildTask::Expand => self.build_expand,
+            },
+            BuildMode::Auto => {
+                self.build_weights.of(task) > 0.0
+                    && self.build_score(task, price, gold) >= self.build_weights.min_score
+            }
+        }
+    }
+
+    /// Could the mode want `task` at all, whatever the price? Decides whether the bot goes
+    /// looking.
+    pub fn build_may(&self, task: BuildTask) -> bool {
+        match self.build_mode {
+            BuildMode::Auto => self.build_weights.of(task) > 0.0,
+            _ => self.build_considers(task, 1, u64::MAX),
+        }
+    }
+
+    /// [`Self::build_may`] for upgrading some kind of furniture.
+    pub fn build_may_upgrade(&self) -> bool {
+        Furniture::ALL
+            .into_iter()
+            .any(|k| self.build_may(BuildTask::Upgrade(k)))
+    }
 }
 
 impl Default for Settings {
@@ -67,8 +319,11 @@ impl Default for Settings {
             mode: PlayMode::Background,
             use_market: true,
             market_level: 10,
-            surcharge_at_energy_pct: 80,
-            discount_below_energy_pct: 25,
+            // Energy keeps coming in while the bot plays (it rose while the bot only waited, and
+            // sat full at 290/290), and whatever arrives on a full bar is lost: surcharging from
+            // 40% spends it before it fills. Discounts trade gold for energy, so only as a floor.
+            surcharge_at_energy_pct: 40,
+            discount_below_energy_pct: 10,
             auto_update: false,
             idle_after_secs: 120,
             stop_hotkey: STOP_HOTKEYS[0].into(),
@@ -80,6 +335,20 @@ impl Default for Settings {
             launch_timeout_secs: 120,
             pixel_tolerance: 16,
             stuck_restart_secs: 300,
+            build_mode: BuildMode::Settings,
+            build_upgrades: true,
+            build_expand: true,
+            build_prefer: Vec::new(),
+            build_max_pct: 10,
+            build_keep_gold: 0,
+            build_list: vec![
+                BuildTask::Upgrade(Furniture::Rack),
+                BuildTask::Upgrade(Furniture::Storage),
+            ],
+            build_weights: BuildWeights::default(),
+            tuning: Tuning::Manual,
+            auto_every_mins: 60,
+            auto_scope: AutoScope::FULL,
         }
     }
 }
@@ -100,13 +369,36 @@ impl Settings {
         self.pixel_tolerance = d.pixel_tolerance;
         self.stuck_restart_secs = d.stuck_restart_secs;
     }
+
+    /// Every play setting back to its default ("Reset to default"). Kept: the game location, the
+    /// play mode (Background or Idle, which depends on the PC), the first-run card, the update
+    /// choice, and Manual or Auto with Auto's own choices.
+    pub fn reset_to_default(&mut self) {
+        *self = Self {
+            mode: self.mode,
+            game_path: self.game_path.take(),
+            setup_done: self.setup_done,
+            auto_update: self.auto_update,
+            tuning: self.tuning,
+            auto_every_mins: self.auto_every_mins,
+            auto_scope: self.auto_scope,
+            ..Self::default()
+        };
+    }
 }
 
 impl Settings {
+    /// `settings.toml` in the OS config dir's `coinKeeper` folder (the history, activity log and
+    /// screen pictures go next to it), or in `COINKEEPER_DIR` when that is set (to try the app
+    /// without touching a real setup).
     pub fn path() -> PathBuf {
-        dirs::config_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("coinKeeper")
+        std::env::var_os("COINKEEPER_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                dirs::config_dir()
+                    .unwrap_or_else(|| PathBuf::from("."))
+                    .join("coinKeeper")
+            })
             .join("settings.toml")
     }
 
@@ -179,16 +471,50 @@ pub struct BotStats {
     pub quests_collected: u32,
     /// Free goal, achievement and title rewards claimed.
     pub rewards_claimed: u32,
+    /// Furniture upgrades and shop expansions started, and the gold they cost.
+    pub furniture_upgrades: u32,
+    pub shop_expansions: u32,
+    pub build_gold_spent: u64,
     pub clicks: u32,
     /// Last values read off the HUD, if visible.
     pub energy_pct: Option<u8>,
     pub shop_level: Option<u32>,
     pub gold: Option<u64>,
     pub gems: Option<u64>,
+    /// Gold that came in this session: every rise of the gold counter (see [`BotStats::see_gold`]).
+    pub gold_earned: u64,
+    /// The last gold reading trusted, and one that jumped too far to trust yet.
+    pub gold_last: Option<u64>,
+    pub gold_odd: Option<u64>,
     /// Capture -> decision time of the last frame, and frames handled per second.
     pub frame_ms: f32,
     pub fps: f32,
     pub session_secs: u64,
+}
+
+impl BotStats {
+    /// Take a reading of the gold counter: rises count as gold earned, drops (gold spent) don't.
+    /// A reading that jumps more than 5% at once is a misread until the next reading agrees;
+    /// then the whole jump counts, once.
+    pub fn see_gold(&mut self, gold: Option<u64>) {
+        let Some(g) = gold else {
+            return;
+        };
+        self.gold = Some(g);
+        let Some(last) = self.gold_last else {
+            self.gold_last = Some(g);
+            return;
+        };
+        let small = g.abs_diff(last) <= last / 20 + 1_000;
+        let confirmed = self.gold_odd == Some(g);
+        if small || confirmed {
+            self.gold_earned += g.saturating_sub(last);
+            self.gold_last = Some(g);
+            self.gold_odd = None;
+        } else {
+            self.gold_odd = Some(g);
+        }
+    }
 }
 
 /// What the bot saw last, for the GUI's live view: a downscaled RGBA picture of the game

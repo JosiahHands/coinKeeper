@@ -25,7 +25,7 @@
 
 use crate::game;
 use crate::game::screen::{self, Frame, Screen};
-use crate::types::{BotStats, BotStatus, PlayMode, Preview, Settings};
+use crate::types::{BotStats, BotStatus, BuildTask, Furniture, PlayMode, Preview, Settings};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -332,12 +332,14 @@ impl Ctl {
     /// Wait out the click delay since `last_click` plus `jitter` (per mille of the random
     /// extra wait). Re-reads both settings while waiting, so a new value applies at once.
     /// Gives up when stopping, or when the user wants a play mode other than `mode` (the
-    /// click decided on is then dropped, and the window re-attached first).
+    /// click decided on is then dropped, and the window re-attached first). Calls `meanwhile`
+    /// between naps (to keep the live view moving).
     fn click_gap(
         &self,
         last_click: Option<Instant>,
         jitter: u64,
         mode: PlayMode,
+        mut meanwhile: impl FnMut(),
     ) -> Result<(), Press> {
         let start = Instant::now();
         loop {
@@ -357,7 +359,11 @@ impl Ctl {
             if now >= due {
                 return Ok(());
             }
-            std::thread::sleep((due - now).min(Duration::from_millis(20)));
+            meanwhile();
+            let now = Instant::now();
+            if now < due {
+                std::thread::sleep((due - now).min(Duration::from_millis(20)));
+            }
         }
     }
 
@@ -568,12 +574,39 @@ pub const MAX_POLL: Duration = Duration::from_millis(100);
 const REACT_TIMEOUT: Duration = Duration::from_millis(2500);
 /// After a click Windows refused (not the user being busy), wait this long before the next.
 const CLICK_RETRY: Duration = Duration::from_secs(1);
-/// Act on a screen whose buttons keep moving after this many frames anyway.
-const MAX_UNSTABLE_FRAMES: u32 = 6;
+/// Buttons must hold still this long before one is clicked: a dialog that just appeared
+/// ignores taps until its opening animation ends (a Sell pressed too soon did nothing, and
+/// the sale then waited [`OUTCOME_WAIT`] for a second press).
+const UI_SETTLE: Duration = Duration::from_millis(250);
+/// Act on a screen whose buttons keep moving after this long anyway.
+const MAX_UNSTABLE: Duration = Duration::from_millis(600);
+/// An energy reading stands in for a frame whose counter didn't read for this long.
+pub const ENERGY_FRESH: Duration = Duration::from_secs(3);
+
+/// The energy to act on: `read` (this frame's own reading, which also becomes `seen`, the last
+/// real one), else the last real one while still [`ENERGY_FRESH`]. A stand-in is never taken
+/// for a reading, so it runs out.
+pub fn recent_energy(
+    read: Option<u8>,
+    seen: &mut Option<(u8, Instant)>,
+    now: Instant,
+) -> Option<u8> {
+    match read {
+        Some(e) => {
+            *seen = Some((e, now));
+            Some(e)
+        }
+        None => seen
+            .filter(|&(_, t)| now.duration_since(t) < ENERGY_FRESH)
+            .map(|(e, _)| e),
+    }
+}
 
 /// A click sent, waiting for the game to show it noticed.
 struct Pending {
     before: Thumb,
+    /// (A price click:) the pixels around it before, see [`Patch`].
+    patch: Option<Patch>,
     /// Where it was clicked, as a fraction of the window.
     at: (f32, f32),
     work_at: (u32, u32),
@@ -598,13 +631,14 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
     let mut stuck = Stuck::new(&settings);
     let mut capture_errors = 0;
     let mut last: Option<(Thumb, Reading)> = None;
-    let mut unstable = 0;
+    // When the buttons on screen last moved or changed, and since when they have kept doing so
+    // (see `UI_SETTLE`).
+    let mut ui_since = Instant::now();
+    let mut moving_since: Option<Instant> = None;
     let mut pending: Option<Pending> = None;
     let mut last_click: Option<Instant> = None;
     let mut rate = Rate::default();
-    let mut frame_id = 0u64;
-    // The last frame read, waiting to be shown once the bot acts on it (see `publish_preview`).
-    let mut staged: Option<Preview> = None;
+    let mut live = Live::default();
     let mut retry: Option<SwitchRetry> = None;
     // How big the game draws its HUD (see `vision::HUD_SIZES`); found from what reads.
     let mut hud = 1.0;
@@ -614,6 +648,8 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
     let mut hud_sure = false;
     let mut last_record: Option<Instant> = None;
     let mut circles = Circles::new();
+    // The last energy read, and when (see `ENERGY_FRESH`).
+    let mut energy_seen: Option<(u8, Instant)> = None;
 
     while !ctl.stopped() {
         // Settings changed in the GUI take effect now, mid-session.
@@ -748,7 +784,11 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
         // A click is in flight: look again (capture waits for the next frame) until the game
         // reacts to it, then read the new screen straight away.
         if let Some(p) = &pending {
-            if thumb.reacted(&p.before, p.at) {
+            let greyed = p
+                .patch
+                .as_ref()
+                .is_some_and(|b| Patch::new(&frame, p.at).change(b) >= Patch::REACTED);
+            if greyed || thumb.reacted(&p.before, p.at) {
                 brain.reacted(p.work_at);
                 // A sale or collect counts only once the brain saw it go through (a popup
                 // saying no is a reaction too); see `Brain::take_done`.
@@ -763,6 +803,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                 ctl.log(format!("No reaction to: {}", p.why));
                 pending = None;
             } else {
+                live.offer(ctl, &frame);
                 // (A short breather in case capture hands back the same frame at once.)
                 ctl.sleep(Duration::from_millis(5));
                 continue;
@@ -773,14 +814,16 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
         // (Also again when a frame made sense only at another HUD size: a still screen gets its
         // second look.)
         let changed = last.as_ref().is_none_or(|(t, _)| *t != thumb) || hud_votes == 1;
-        let reading = if changed {
-            let mut canvas = Canvas::from_frame_hud(&frame, hud);
-            let mut reading = lib.read(&canvas);
-            let other = if reading.shop {
-                None
-            } else {
-                other_hud(lib, &frame, hud, &reading)
-            };
+        let mut reading = if changed {
+            let (mut reading, other) = live.while_busy(ctl, &mut screen, || {
+                let reading = lib.read(&Canvas::from_frame_hud(&frame, hud));
+                let other = if reading.shop {
+                    None
+                } else {
+                    other_hud(lib, &frame, hud, &reading, hud_sure)
+                };
+                (reading, other)
+            });
             // The shop at another size settles it at once. Anything else (a dialog) counts only
             // until the shop has been seen at this size (e.g. starting on a dialog), and only on
             // a second frame in a row, so a stray match while the screen animates never does.
@@ -789,7 +832,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                 Some((_, r, _)) if !r.shop && !hud_sure => hud_votes + 1,
                 _ => 0,
             };
-            if let Some((c, r, size)) = other
+            if let Some((_, r, size)) = other
                 && (r.shop || hud_votes >= 2)
             {
                 hud_votes = 0;
@@ -804,27 +847,36 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                         "back to the usual size"
                     }
                 ));
-                (hud, canvas, reading) = (size, c, r);
+                (hud, reading) = (size, r);
             }
-            frame_id += 1;
-            staged = Some(preview_of(frame_id, &canvas, &reading));
+            live.read(&reading);
             let stable = last.as_ref().is_some_and(|(_, r)| r.same_ui(&reading));
-            unstable = if stable { 0 } else { unstable + 1 };
+            if !stable {
+                ui_since = seen_at;
+                moving_since.get_or_insert(seen_at);
+            }
             reading
         } else {
             // Nothing moved at all: the UI is as still as it gets.
-            unstable = 0;
             last.take().map(|(_, r)| r).unwrap_or_default()
         };
-        brain.observe(&reading);
+        // Kept as read: a still frame reuses it, and only a real reading of the energy counter
+        // may count as a fresh one below.
         last = Some((thumb.clone(), reading.clone()));
-        if unstable > 0 && unstable < MAX_UNSTABLE_FRAMES {
-            // Buttons still moving (a dialog sliding in): look again before acting.
+        // A counter that didn't read on this frame (mid-animation, a misread): the one read a
+        // moment ago, so a sale isn't priced as if energy were unknown.
+        reading.energy_pct = recent_energy(reading.energy_pct, &mut energy_seen, seen_at);
+        brain.observe(&reading);
+        live.offer(ctl, &frame);
+        let settled = seen_at.duration_since(ui_since) >= UI_SETTLE;
+        let restless = moving_since.is_some_and(|t| seen_at.duration_since(t) >= MAX_UNSTABLE);
+        if !settled && !restless {
+            // Buttons just appeared or still moving (a dialog sliding in): look again before
+            // acting.
+            ctl.sleep(Duration::from_millis(10));
             continue;
         }
-        if let Some(p) = staged.take() {
-            publish_preview(ctl, p);
-        }
+        moving_since = None;
 
         // decide
         let action = brain.decide(&reading, seen_at);
@@ -839,6 +891,10 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
         }
         if let Some(intent) = brain.take_done() {
             report(ctl, intent, "");
+            if let Some(gold) = brain.take_spent() {
+                ctl.stats(|s| s.build_gold_spent += gold);
+                ctl.log(format!("Spent {gold} gold on it"));
+            }
             if counts(intent) {
                 circles.progress();
             }
@@ -850,7 +906,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
             s.fps = rate.per_sec();
             s.energy_pct = reading.energy_pct.or(s.energy_pct);
             s.shop_level = reading.shop_level.or(s.shop_level);
-            s.gold = reading.gold.or(s.gold);
+            s.see_gold(reading.gold);
             s.gems = reading.gems.or(s.gems);
         });
 
@@ -866,7 +922,15 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                 }
                 ctl.set(BotStatus::Running(why.clone()));
                 // Click no faster than a person would, with a little randomness.
-                match ctl.click_gap(last_click, rng.below(1001), screen.mode()) {
+                let mode = screen.mode();
+                let mut meanwhile = || {
+                    if live.due()
+                        && let Ok(f) = screen.capture()
+                    {
+                        live.offer(ctl, &f);
+                    }
+                };
+                match ctl.click_gap(last_click, rng.below(1001), mode, &mut meanwhile) {
                     Ok(()) => {}
                     Err(Press::Stopped) => break,
                     Err(_) => {
@@ -878,8 +942,17 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                     }
                 }
                 let (x, y) = to_window(at, reading.size, &frame, &mut rng);
-                let recheck = Recheck::new(&frame, &reading, hud, at);
-                match press(&mut screen, ctl, (x, y), &recheck) {
+                // A build is paid for only if the settings, as they are at the press (they may
+                // have changed during the wait), still want it, and a fresh frame reads the same.
+                let spend = brain.spending();
+                let recheck = Recheck::new(&frame, &reading, hud, at).spending(spend);
+                let still_wanted = || match spend {
+                    Some(sp) if !ctl.settings().1.build_wants(sp.task, sp.price, sp.gold) => {
+                        Err("the building settings changed".to_string())
+                    }
+                    _ => Ok(()),
+                };
+                match press(&mut screen, ctl, (x, y), &recheck, &still_wanted) {
                     Err(Press::Stopped) => break,
                     Err(Press::ModeChanged) => {
                         // Nothing was pressed; the next step re-attaches in the new mode and
@@ -891,7 +964,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                         // Something else is at the spot now: read the screen again, leave the
                         // spot alone for a moment and drop any errand that led here. (Routine
                         // while the screen animates; only gems there are worth a log line.)
-                        if e == COSTLY_HELD {
+                        if e == COSTLY_HELD || spend.is_some() {
                             brain.held(at, Instant::now());
                             ctl.log(format!("Held back a click ({why}): {e}"));
                         } else {
@@ -905,12 +978,15 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                         ctl.stats(|s| s.clicks += 1);
                         circles.clicks += 1;
                         last_click = Some(now);
+                        let at_frac = (
+                            x as f32 / frame.width.max(1) as f32,
+                            y as f32 / frame.height.max(1) as f32,
+                        );
                         pending = Some(Pending {
                             before: thumb,
-                            at: (
-                                x as f32 / frame.width.max(1) as f32,
-                                y as f32 / frame.height.max(1) as f32,
-                            ),
+                            patch: matches!(intent, Intent::Surcharge | Intent::Discount)
+                                .then(|| Patch::new(&frame, at_frac)),
+                            at: at_frac,
                             work_at: at,
                             why,
                             intent,
@@ -947,11 +1023,15 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
 /// Nothing on the frame makes sense when read with the HUD at size `hud` (`reading`): if
 /// something does at another of the game's HUD sizes, that canvas, its reading and the size.
 /// (The caller switches at once for the shop, else only when it happens twice in a row.)
+/// `sure`: the shop has been seen at `hud`, so only the shop counts at another size; a quick
+/// look for its bottom bar then saves reading the whole frame again (every unknown frame, and
+/// every frame of a dialog sliding in, comes here).
 fn other_hud(
     lib: &vision::Library,
     frame: &Frame,
     hud: f32,
     reading: &Reading,
+    sure: bool,
 ) -> Option<(Canvas, Reading, f32)> {
     // Something else that makes sense at this size (a dialog, the city): keep it.
     if reading.recognized() && !reading.hud_too_big {
@@ -960,12 +1040,15 @@ fn other_hud(
     vision::HUD_SIZES
         .into_iter()
         .filter(|&s| s != hud)
-        .map(|s| {
+        .filter_map(|s| {
             let c = Canvas::from_frame_hud(frame, s);
+            if sure && !lib.shop_bar(&c) {
+                return None;
+            }
             let r = lib.read(&c);
-            (c, r, s)
+            (if sure { r.shop } else { r.recognized() }).then_some((c, r, s))
         })
-        .find(|(_, r, _)| r.recognized())
+        .next()
 }
 
 /// Why [`press`] didn't click.
@@ -985,18 +1068,19 @@ enum Press {
 /// costly there. Every click goes through here.
 ///
 /// [`Screen::click_checked`] asks whether to call the click off until the press (also while it
-/// waits for the user's mouse to be still) and runs `recheck` on a frame captured right before
-/// pressing.
+/// waits for the user's mouse to be still) and runs `still_wanted`, then `recheck` on a frame
+/// captured, right before pressing.
 fn press<W: GameWindow>(
     screen: &mut W,
     ctl: &Ctl,
     xy: (u32, u32),
     recheck: &Recheck,
+    still_wanted: &dyn Fn() -> Result<(), String>,
 ) -> Result<(), Press> {
     let mode = screen.mode();
     let cancel = || ctl.stopped() || ctl.mode_changed(mode);
     let mut held = None;
-    let mut check = |fresh: &Frame| match recheck.check(fresh) {
+    let mut check = |fresh: &Frame| match still_wanted().and_then(|()| recheck.check(fresh)) {
         Ok(()) => true,
         Err(why) => {
             held = Some(why);
@@ -1063,6 +1147,8 @@ fn counts(intent: Intent) -> bool {
             | Intent::Building
             | Intent::QuestStart
             | Intent::QuestCollect
+            | Intent::Upgrade
+            | Intent::Expand
     )
 }
 
@@ -1082,6 +1168,8 @@ fn report(ctl: &Ctl, intent: Intent, why: &str) {
         Intent::Building => s.buildings_completed += 1,
         Intent::QuestStart => s.quests_started += 1,
         Intent::QuestCollect => s.quests_collected += 1,
+        Intent::Upgrade => s.furniture_upgrades += 1,
+        Intent::Expand => s.shop_expansions += 1,
         _ => {}
     });
     let line = match intent {
@@ -1099,6 +1187,8 @@ fn report(ctl: &Ctl, intent: Intent, why: &str) {
         Intent::Building => "Collected a finished building upgrade".to_string(),
         Intent::QuestStart => "Sent heroes on a quest".to_string(),
         Intent::QuestCollect => "Collected a quest's loot".to_string(),
+        Intent::Upgrade => "Started a furniture upgrade".to_string(),
+        Intent::Expand => "Started expanding the shop".to_string(),
         Intent::Customer | Intent::Navigate | Intent::Read | Intent::Refuse => return,
         _ => why.to_string(),
     };
@@ -1118,13 +1208,31 @@ pub fn preview_of(frame_id: u64, canvas: &Canvas, r: &Reading) -> Preview {
         .iter()
         .flat_map(|p| [p[0], p[1], p[2], 255])
         .collect();
-    let s = |v: u32, max: u32| ((v as f32 / k).round() as u32).min(max);
-    let boxes = r
-        .seen
-        .iter()
+    Preview {
+        frame_id,
+        width: w,
+        height: h,
+        rgba,
+        boxes: preview_boxes(&r.seen, (work.w, work.h), (w, h)),
+    }
+}
+
+/// `seen` (rectangles in a `from`-sized picture) as boxes in a `to`-sized one: edges scaled,
+/// then kept inside it.
+fn preview_boxes(
+    seen: &[(String, vision::Rect)],
+    from: (u32, u32),
+    (w, h): (u32, u32),
+) -> Vec<(String, [u32; 4])> {
+    let (kx, ky) = (
+        from.0.max(1) as f32 / w as f32,
+        from.1.max(1) as f32 / h as f32,
+    );
+    let s = |v: u32, k: f32, max: u32| ((v as f32 / k).round() as u32).min(max);
+    seen.iter()
         .map(|(label, b)| {
-            let (x, y) = (s(b.x, w - 1), s(b.y, h - 1));
-            let (x1, y1) = (s(b.x + b.w, w), s(b.y + b.h, h));
+            let (x, y) = (s(b.x, kx, w - 1), s(b.y, ky, h - 1));
+            let (x1, y1) = (s(b.x + b.w, kx, w), s(b.y + b.h, ky, h));
             (
                 label.clone(),
                 [
@@ -1135,20 +1243,126 @@ pub fn preview_of(frame_id: u64, canvas: &Canvas, r: &Reading) -> Preview {
                 ],
             )
         })
-        .collect();
+        .collect()
+}
+
+/// A new live-view picture at most this often (15 a second).
+const PREVIEW_EVERY: Duration = Duration::from_millis(66);
+
+/// The live view, on the bot thread. Every captured frame is offered (while a click waits for
+/// the game, while a dialog slides in, between looks), so the picture moves with the game
+/// instead of only when the bot settles on a decision; the boxes are what the latest look
+/// found.
+#[derive(Default)]
+struct Live {
+    /// What the latest look recognized, in its work-space picture of this size.
+    seen: Vec<(String, vision::Rect)>,
+    size: (u32, u32),
+    id: u64,
+    sent: Option<Instant>,
+}
+
+impl Live {
+    fn read(&mut self, r: &Reading) {
+        self.seen.clone_from(&r.seen);
+        self.size = r.size;
+    }
+
+    /// Run `work` (a look at the screen: tens of milliseconds) on a helper thread, meanwhile
+    /// publishing fresh frames from `screen`, so the picture doesn't freeze while the bot reads.
+    fn while_busy<T: Send>(
+        &mut self,
+        ctl: &Ctl,
+        screen: &mut impl GameWindow,
+        work: impl FnOnce() -> T + Send,
+    ) -> T {
+        std::thread::scope(|s| {
+            let job = s.spawn(work);
+            while !job.is_finished() {
+                if self.due()
+                    && let Ok(f) = screen.capture()
+                {
+                    self.offer(ctl, &f);
+                }
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            match job.join() {
+                Ok(v) => v,
+                Err(e) => std::panic::resume_unwind(e),
+            }
+        })
+    }
+
+    /// Time for another picture.
+    fn due(&self) -> bool {
+        self.sent.is_none_or(|t| t.elapsed() >= PREVIEW_EVERY)
+    }
+
+    /// Publish `frame` unless one went out less than [`PREVIEW_EVERY`] ago.
+    fn offer(&mut self, ctl: &Ctl, frame: &Frame) {
+        if !self.due() {
+            return;
+        }
+        self.sent = Some(Instant::now());
+        self.id += 1;
+        publish_preview(ctl, frame_preview(self.id, frame, &self.seen, self.size));
+    }
+}
+
+/// The live-view picture of a captured `frame` at [`PREVIEW_W`] wide, with `seen` (what a look
+/// recognized, in its work-space picture of `size`) boxed in the picture's pixels.
+pub fn frame_preview(
+    frame_id: u64,
+    frame: &Frame,
+    seen: &[(String, vision::Rect)],
+    size: (u32, u32),
+) -> Preview {
+    let (w, h, rgba) = preview_image(frame);
     Preview {
         frame_id,
         width: w,
         height: h,
         rgba,
-        boxes,
+        boxes: preview_boxes(seen, size, (w, h)),
     }
 }
 
-/// Hand `p` to the GUI and wake it. Only frames the bot acts on are published: a frame read
-/// while the UI is still moving (a dialog fading or sliding in) waits in `play` until the bot
-/// settles on it, and is dropped if a newer one replaces it first. So the live view steps from
-/// one settled picture to the next, with the boxes that were found in that very picture.
+/// `frame` at [`PREVIEW_W`] wide (RGBA), each pixel the average of four spread over the area it
+/// covers: about 1 ms for a 1600x900 frame.
+fn preview_image(frame: &Frame) -> (u32, u32, Vec<u8>) {
+    let (fw, fh) = (frame.width.max(1), frame.height.max(1));
+    let w = PREVIEW_W.min(fw);
+    let h = ((u64::from(fh) * u64::from(w) / u64::from(fw)) as u32).max(1);
+    // Sample at 1/4 and 3/4 across each output pixel's area.
+    let at = |i: u32, q: u64, n: u32, total: u32| {
+        ((u64::from(i) * 4 + q) * u64::from(total) / (u64::from(n) * 4)) as usize
+    };
+    let xs: Vec<[usize; 2]> = (0..w)
+        .map(|x| [at(x, 1, w, fw) * 4, at(x, 3, w, fw) * 4])
+        .collect();
+    let row = fw as usize * 4;
+    let mut out = Vec::with_capacity((w * h * 4) as usize);
+    if frame.rgba.len() < row * fh as usize {
+        out.resize((w * h * 4) as usize, 0);
+        return (w, h, out);
+    }
+    for y in 0..h {
+        let rows = [at(y, 1, h, fh) * row, at(y, 3, h, fh) * row];
+        for [x0, x1] in &xs {
+            for c in 0..3 {
+                let sum: u32 = [rows[0] + x0, rows[0] + x1, rows[1] + x0, rows[1] + x1]
+                    .iter()
+                    .map(|&i| u32::from(frame.rgba[i + c]))
+                    .sum();
+                out.push((sum / 4) as u8);
+            }
+            out.push(255);
+        }
+    }
+    (w, h, out)
+}
+
+/// Hand `p` to the GUI and wake it.
 fn publish_preview(ctl: &Ctl, p: Preview) {
     *lock(&ctl.shared.preview) = Some(Arc::new(p));
     if let Some(wake) = &*lock(&ctl.shared.preview_wake) {
@@ -1244,9 +1458,18 @@ pub struct Recheck {
     /// What vision saw at the spot, and where.
     target: Option<(String, vision::Rect)>,
     patch: vision::Image,
+    /// A build being paid for: the fresh frame must show the same price, and gold that agrees.
+    spend: Option<Spend>,
 }
 
 impl Recheck {
+    /// The click pays for `spend` (see [`Brain::spending`]): also held back unless the fresh
+    /// frame reads the same price and about the same gold (a second, independent reading of
+    /// both, so a misread on the frame decided on is never paid for).
+    pub fn spending(self, spend: Option<Spend>) -> Self {
+        Self { spend, ..self }
+    }
+
     /// `at` in the work space of `frame`, the frame the click was decided on, as `reading`
     /// (read with the HUD at size `hud`) saw it.
     pub fn new(frame: &Frame, reading: &Reading, hud: f32, at: (u32, u32)) -> Self {
@@ -1263,6 +1486,7 @@ impl Recheck {
             hud,
             target,
             patch: work_crop(frame, size, Self::area(at, RECHECK_HALF)),
+            spend: None,
         }
     }
 
@@ -1279,11 +1503,21 @@ impl Recheck {
         if vision::costly_at(&piece, (self.at.0 - around.x, self.at.1 - around.y)) {
             return Err(COSTLY_HELD.into());
         }
-        if let Some((label, rect)) = &self.target {
-            let r = vision::Library::get().read(&Canvas::from_frame_hud(frame, self.hud));
-            if r.size != self.size {
-                return Err("the window changed size".into());
+        let fresh = (self.target.is_some() || self.spend.is_some())
+            .then(|| vision::Library::get().read(&Canvas::from_frame_hud(frame, self.hud)));
+        if fresh.as_ref().is_some_and(|r| r.size != self.size) {
+            return Err("the window changed size".into());
+        }
+        if let (Some(spend), Some(r)) = (self.spend, &fresh) {
+            let price = r.upgrade.and_then(|u| u.1).or(r.expand_price);
+            if price != Some(spend.price) {
+                return Err(format!("the price no longer reads {} gold", spend.price));
             }
+            if !r.gold.is_some_and(|g| gold_agrees(g, spend.gold)) {
+                return Err("the gold on hand no longer reads the same".into());
+            }
+        }
+        if let (Some((label, rect)), Some(r)) = (&self.target, &fresh) {
             let (cx, cy) = rect.center();
             let still = r.seen.iter().any(|(l, q)| {
                 let (qx, qy) = q.center();
@@ -1368,6 +1602,55 @@ impl Thumb {
     pub fn reacted(&self, before: &Thumb, at: (f32, f32)) -> bool {
         let (all, near) = self.change(before, at);
         all >= 0.12 || near >= 0.2
+    }
+}
+
+/// The pixels right around a click, at full resolution: Surcharge and Discount grey out with
+/// too little change for a [`Thumb`] (a faded coin icon, a badge gone: about 17% of these
+/// pixels, against 0% beside an untouched button).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Patch {
+    px: Vec<[u8; 3]>,
+}
+
+impl Patch {
+    /// The patch is this fraction of the window each side of the click.
+    const HALF: f32 = 0.04;
+    /// Share of its pixels that must change for a reaction.
+    pub const REACTED: f32 = 0.08;
+
+    /// Around `at` (fractions of the window), every other pixel.
+    pub fn new(frame: &Frame, at: (f32, f32)) -> Self {
+        let (w, h) = (frame.width as f32, frame.height as f32);
+        let span = |c: f32, n: f32| {
+            let lo = ((c - Self::HALF) * n).max(0.0) as u32;
+            let hi = ((c + Self::HALF) * n).min(n - 1.0).max(0.0) as u32;
+            (lo, hi)
+        };
+        let ((x0, x1), (y0, y1)) = (span(at.0, w), span(at.1, h));
+        let px = (y0..y1)
+            .step_by(2)
+            .flat_map(|y| (x0..x1).step_by(2).map(move |x| (x, y)))
+            .map(|(x, y)| {
+                let p = frame.pixel(x, y).unwrap_or_default();
+                [p[0], p[1], p[2]]
+            })
+            .collect();
+        Self { px }
+    }
+
+    /// Share of the pixels that changed since `before` (all of them if the window resized).
+    pub fn change(&self, before: &Patch) -> f32 {
+        if self.px.len() != before.px.len() || self.px.is_empty() {
+            return 1.0;
+        }
+        let changed = self
+            .px
+            .iter()
+            .zip(&before.px)
+            .filter(|(a, b)| Thumb::differs(**a, **b))
+            .count();
+        changed as f32 / self.px.len() as f32
     }
 }
 
@@ -1487,6 +1770,9 @@ pub enum Intent {
     Read,
     /// Tap a harmless spot to get off a screen nothing else recognizes.
     Recover,
+    /// Start a furniture upgrade, or a shop expansion, for gold (see [`Brain::build`]).
+    Upgrade,
+    Expand,
 }
 
 impl Intent {
@@ -1503,6 +1789,8 @@ impl Intent {
                     | Intent::Claim
                     | Intent::Building
                     | Intent::QuestCollect
+                    | Intent::Upgrade
+                    | Intent::Expand
             )
     }
 
@@ -1517,7 +1805,7 @@ impl Intent {
 }
 
 /// Default for [`Settings::discount_below_energy_pct`]: discount while energy is below this %.
-pub const DISCOUNT_BELOW_PCT: u8 = 25;
+pub const DISCOUNT_BELOW_PCT: u8 = 10;
 /// Don't click the same spot again for this long unless the game reacted to the last click
 /// there (see [`Brain::reacted`]).
 const CLICK_COOLDOWN: Duration = Duration::from_secs(6);
@@ -1680,6 +1968,93 @@ const CHECK_GOALS: &[Step] = &[
     step(Button::Close, Intent::Close),
 ];
 
+// ---- Building: furniture upgrades and shop expansions (see `Brain::build`) ----
+
+/// Look for furniture to upgrade this often, and this long after starting an upgrade (the
+/// game upgrades one piece at a time; one still going says so and is left to finish).
+const UPGRADE_EVERY: Duration = Duration::from_secs(10 * 60);
+/// After a look that found nothing to upgrade, or an upgrade still going.
+const UPGRADE_RETRY: Duration = Duration::from_secs(30 * 60);
+/// Look into expanding the shop this often (an expansion takes most of a day).
+const EXPAND_EVERY: Duration = Duration::from_secs(2 * 60 * 60);
+/// A look for something to build gives up after this long.
+const BUILD_TRIP_MAX: Duration = Duration::from_secs(2 * 60);
+/// Taps on the shop floor to find a piece of furniture, and the wait after each for its bar.
+const PROBES_MAX: u32 = 6;
+const PROBE_WAIT: Duration = Duration::from_millis(1500);
+/// Pieces looked at in one upgrade dialog (its arrow goes round the pieces of one kind).
+const UPGRADE_LOOKS_MAX: u32 = 30;
+/// Where furniture usually stands in the shop view, as fractions of the window (the walls'
+/// shelves, tables and trunks, away from the HUD), tried after spots that worked before.
+const PROBE_SPOTS: [(f32, f32); 8] = [
+    (0.41, 0.33),
+    (0.68, 0.59),
+    (0.62, 0.57),
+    (0.27, 0.39),
+    (0.50, 0.25),
+    (0.33, 0.22),
+    (0.80, 0.45),
+    (0.56, 0.42),
+];
+
+/// Into Edit Shop and onto an expansion plot (its dialog then shows the price; see
+/// [`Brain::build`]).
+const EXPAND_SHOP: &[Step] = &[
+    step(Button::Design, Intent::Navigate),
+    step(Button::EditShop, Intent::Navigate),
+    step(Button::ExpandPlot, Intent::Navigate),
+];
+
+/// A look for something to build under way.
+#[derive(Clone, Copy, Debug)]
+struct BuildTrip {
+    /// Expanding the shop (else upgrading furniture).
+    expand: bool,
+    since: Instant,
+    /// Upgrade: taps on the shop floor so far, and the last one (where and when).
+    probes: u32,
+    probe: Option<((u32, u32), Instant)>,
+    /// Pieces looked at in the upgrade dialog.
+    looked: u32,
+}
+
+/// A build the brain decided to pay for: what, its price, and the gold it saw on hand. The
+/// main loop checks it again right before the press (see [`Brain::spending`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spend {
+    pub task: BuildTask,
+    pub price: u64,
+    pub gold: u64,
+}
+
+/// The gold counter as far as building trusts it: a reading counts once the one before it
+/// agrees (within [`GOLD_AGREE_PCT`]), so a misread digit ("2.98M" read as "29.8M") on one
+/// frame is never spent from.
+#[derive(Clone, Copy, Debug, Default)]
+struct GoldWatch {
+    last: Option<u64>,
+    sure: Option<u64>,
+}
+
+const GOLD_AGREE_PCT: u64 = 5;
+
+/// Readings `a` and `b` of the gold counter agree.
+pub fn gold_agrees(a: u64, b: u64) -> bool {
+    a.abs_diff(b) <= a.max(b) * GOLD_AGREE_PCT / 100
+}
+
+impl GoldWatch {
+    fn see(&mut self, gold: Option<u64>) {
+        let Some(g) = gold else {
+            return;
+        };
+        if self.last.is_some_and(|l| gold_agrees(l, g)) {
+            self.sure = Some(g);
+        }
+        self.last = Some(g);
+    }
+}
+
 /// The brain's "not before" timers (and when the market was last visited).
 #[derive(Clone, Copy, Debug)]
 enum Timer {
@@ -1689,6 +2064,8 @@ enum Timer {
     Quest,
     Offer,
     Market,
+    Upgrade,
+    Expand,
 }
 
 /// A click decided on, and the close button (X) showing when it was: once the game reacts,
@@ -1722,6 +2099,15 @@ impl Try {
 
 fn near(a: (u32, u32), b: (u32, u32)) -> bool {
     a.0.abs_diff(b.0) < 25 && a.1.abs_diff(b.1) < 25
+}
+
+/// A kind of furniture as the activity log names it.
+fn kind_name(k: Furniture) -> &'static str {
+    match k {
+        Furniture::Rack => "a display",
+        Furniture::Storage => "a trunk",
+        Furniture::Bin => "a resource bin",
+    }
 }
 
 /// The decision maker. Holds just enough memory to avoid hammering one spot and to
@@ -1775,6 +2161,16 @@ pub struct Brain {
     sale_tries: u32,
     /// Surcharge or Discount didn't change the open dialog's price: just Sell.
     plain_price: bool,
+    /// Building (see [`Brain::build`]): the look under way, not before these, spots on the
+    /// shop floor that opened a piece of furniture (and its kind), the build the last click
+    /// is to pay for, the gold it then did spend ([`Brain::take_spent`]), and the gold on hand.
+    build: Option<BuildTrip>,
+    upgrade_next: Option<Instant>,
+    expand_next: Option<Instant>,
+    furniture_at: Vec<((u32, u32), Furniture)>,
+    spending: Option<Spend>,
+    spent: Option<u64>,
+    gold: GoldWatch,
 }
 
 impl Brain {
@@ -1809,7 +2205,28 @@ impl Brain {
             unsellable: false,
             sale_tries: 0,
             plain_price: false,
+            build: None,
+            upgrade_next: None,
+            expand_next: None,
+            furniture_at: Vec::new(),
+            spending: None,
+            spent: None,
+            gold: GoldWatch::default(),
         }
+    }
+
+    /// Gold a furniture upgrade or shop expansion just spent (with [`Brain::take_done`]'s
+    /// `Upgrade` / `Expand`). Taken once.
+    pub fn take_spent(&mut self) -> Option<u64> {
+        self.spent.take()
+    }
+
+    /// The build the click just decided on is to pay for (an `Upgrade` or `Expand` click):
+    /// right before pressing, the caller checks it still holds (the settings may have changed
+    /// while the click waited, see [`Settings::build_wants`]) and that a fresh frame shows the
+    /// same price and gold ([`Recheck::spending`]).
+    pub fn spending(&self) -> Option<Spend> {
+        self.spending
     }
 
     /// A click the game reacted to that got its thing done (a sale, a collect...), to count;
@@ -1837,6 +2254,7 @@ impl Brain {
         }
         self.tapped_bubble = None;
         self.decided = None;
+        self.spending = None;
     }
 
     /// The click decided on for `at` was held back (the spot changed, or something costly is
@@ -1855,6 +2273,7 @@ impl Brain {
         self.errand_undo = None;
         self.tapped_bubble = None;
         self.decided = None;
+        self.spending = None;
         self.recent.push((at, now));
     }
 
@@ -1906,6 +2325,7 @@ impl Brain {
     /// [`Brain::decide`] doesn't see): note a customer's dialog going away after Sell, however
     /// briefly, before the next customer's opens.
     pub fn observe(&mut self, r: &Reading) {
+        self.gold.see(r.gold);
         if let Some(a) = &mut self.attempt
             && (!r.selling() || a.paid(r))
         {
@@ -2020,6 +2440,9 @@ impl Brain {
                 Intent::Sell | Intent::Gift => !a.gone,
                 Intent::Surcharge => r.button(Button::Surcharge).is_some(),
                 Intent::Discount => r.button(Button::Discount).is_some(),
+                // Paid for once its dialog went away (a "busy" popup over it is refused above).
+                Intent::Upgrade => r.button(Button::UpgradeGold).is_some(),
+                Intent::Expand => r.button(Button::ExpandGold).is_some(),
                 _ => false,
             };
         if unsettled {
@@ -2033,6 +2456,9 @@ impl Brain {
         }
         if matches!(a.intent, Intent::Sell | Intent::Gift) {
             self.next_customer();
+        }
+        if matches!(a.intent, Intent::Upgrade | Intent::Expand) {
+            self.spent = self.spending.take().map(|s| s.price);
         }
         self.done = Some(a.intent);
     }
@@ -2053,6 +2479,8 @@ impl Brain {
             Timer::Quest => &mut self.quest_next,
             Timer::Offer => &mut self.offer_next,
             Timer::Market => &mut self.last_market,
+            Timer::Upgrade => &mut self.upgrade_next,
+            Timer::Expand => &mut self.expand_next,
         }
     }
 
@@ -2233,6 +2661,11 @@ impl Brain {
             ),
             (Button::Continue, "Collecting a reward", Intent::Close),
             (
+                Button::FurnitureComplete,
+                "Collecting a finished furniture upgrade",
+                Intent::Navigate,
+            ),
+            (
                 Button::CollectMarket,
                 "Collecting a finished market trade",
                 Intent::Collect,
@@ -2343,6 +2776,11 @@ impl Brain {
         if let Some(a) = self.in_market(r, now) {
             return a;
         }
+        // 7d. Building: upgrade furniture and expand the shop with gold (and leave the screens
+        //     that takes).
+        if let Some(a) = self.build(r, now) {
+            return a;
+        }
 
         // 8. A dialog we don't otherwise handle: close it.
         if let Some(at) = r.button(Button::Close)
@@ -2358,6 +2796,12 @@ impl Brain {
         {
             self.not_a_customer(now);
             return click(at, "Leaving the furniture menu", Intent::Close);
+        }
+        if let Some(at) = r.button(Button::MenuClose)
+            && !self.cooling(at, now)
+        {
+            self.not_a_customer(now);
+            return click(at, "Closing the game's menu", Intent::Close);
         }
 
         // 8c. In the city with nothing to do there: back to the shop, where the work is.
@@ -2466,6 +2910,228 @@ impl Brain {
         self.arm(Timer::Offer, Some(now + MARKET_EVERY));
         self.start("Putting an item up for sale", LIST_OFFER, now);
         self.errand_step(r, now)
+    }
+
+    /// Building, with gold only and as [`Settings::build_wants`] decides (it also keeps to the
+    /// spending limits): upgrade furniture and expand the shop.
+    ///
+    /// - Upgrades: the game upgrades one piece at a time, from the piece's own menu. Every
+    ///   [`UPGRADE_EVERY`] the bot taps the shop floor where furniture stands (spots that
+    ///   worked before first, then [`PROBE_SPOTS`]) until a piece's bar shows, opens its
+    ///   Upgrade, and reads the kind and gold price there. It upgrades a piece it wants, or
+    ///   steps on with the dialog's arrow (round the pieces of that kind); a kind it doesn't
+    ///   want at all is closed at once, and its spot skipped from then on.
+    /// - Expansions: every [`EXPAND_EVERY`], Design, Edit Shop and a "+" plot ([`EXPAND_SHOP`]);
+    ///   the "Expand Shop" dialog's gold Expand if the price is right.
+    ///
+    /// Gem buttons ("Instant upgrade", "Expand instantly", "Finish now") are never pressed:
+    /// only the gold ones are ever reported, a dialog that isn't wanted is closed with its X,
+    /// and an upgrade already going ("Furniture Upgrade") is closed and tried again later.
+    fn build(&mut self, r: &Reading, now: Instant) -> Option<Action> {
+        let click = |at, why: String, intent| Some(Action::Click { at, why, intent });
+        if self
+            .build
+            .is_some_and(|t| now.duration_since(t.since) >= BUILD_TRIP_MAX)
+        {
+            self.build = None;
+        }
+        // An upgrade still going: closed (step 8), tried again later.
+        if r.upgrade_busy {
+            self.build = None;
+            self.upgrade_next = Some(now + UPGRADE_RETRY);
+            return None;
+        }
+
+        // The upgrade dialog (one the bot didn't open is just closed).
+        if let Some((kind, price)) = r.upgrade {
+            let mut trip = self.build.filter(|t| !t.expand)?;
+            let task = BuildTask::Upgrade(kind);
+            if let Some((spot, _)) = trip.probe.take() {
+                self.furniture_at.retain(|&(p, _)| !near(p, spot));
+                self.furniture_at.insert(0, (spot, kind));
+            }
+            if let (Some(price), Some(gold), Some(at)) =
+                (price, self.gold_on_hand(r), r.button(Button::UpgradeGold))
+                && self.settings.build_wants(task, price, gold)
+                && !self.cooling(at, now)
+            {
+                self.build = None;
+                self.arm(Timer::Upgrade, Some(now + UPGRADE_EVERY));
+                self.spending = Some(Spend { task, price, gold });
+                return click(
+                    at,
+                    format!("Upgrading {} for {price} gold", kind_name(kind)),
+                    Intent::Upgrade,
+                );
+            }
+            // Not this one: on round the pieces of this kind, if the kind is wanted at all.
+            if self.settings.build_may(task)
+                && trip.looked < UPGRADE_LOOKS_MAX
+                && let Some(at) = r.button(Button::UpgradeNext)
+            {
+                if self.cooling(at, now) {
+                    self.build = Some(trip);
+                    return Some(Action::Wait(
+                        "Looking at the next piece of furniture".into(),
+                    ));
+                }
+                trip.looked += 1;
+                self.build = Some(trip);
+                return click(
+                    at,
+                    "Looking at the next piece of furniture".into(),
+                    Intent::Navigate,
+                );
+            }
+            self.build = None;
+            self.upgrade_next = Some(now + UPGRADE_RETRY);
+            return None;
+        }
+
+        // The "Expand Shop" dialog (closed unless the bot came for it and the price is right).
+        if let Some(price) = r.expand_price {
+            let ours = self.build.take().is_some_and(|t| t.expand);
+            self.errand = None;
+            if ours
+                && let (Some(gold), Some(at)) = (self.gold_on_hand(r), r.button(Button::ExpandGold))
+                && self.settings.build_wants(BuildTask::Expand, price, gold)
+                && !self.cooling(at, now)
+            {
+                self.spending = Some(Spend {
+                    task: BuildTask::Expand,
+                    price,
+                    gold,
+                });
+                return click(
+                    at,
+                    format!("Expanding the shop for {price} gold"),
+                    Intent::Expand,
+                );
+            }
+            return None;
+        }
+
+        // A piece of furniture's bar: open its upgrades (on a look for one; else Back, step 8b).
+        if let Some(at) = r.button(Button::FurnitureUpgrade)
+            && self.build.is_some_and(|t| !t.expand)
+            && !self.cooling(at, now)
+        {
+            return click(
+                at,
+                "Opening the furniture's upgrades".into(),
+                Intent::Navigate,
+            );
+        }
+
+        // Edit Shop and design mode, with nothing more to do there: leave.
+        if self.errand.is_none() {
+            for (b, why) in [
+                (Button::GoBack, "Leaving Edit Shop"),
+                (Button::DesignDone, "Leaving design mode"),
+            ] {
+                if let Some(at) = r.button(b)
+                    && !self.cooling(at, now)
+                {
+                    self.build = None;
+                    return click(at, why.into(), Intent::Close);
+                }
+            }
+        }
+
+        if !r.shop || r.gold.is_none() {
+            return None;
+        }
+        // In the shop: start a look when one is due.
+        if self.build.is_none() && self.errand.is_none() {
+            let expand_due = self.expand_next.is_none_or(|t| now >= t);
+            let upgrade_due = self.upgrade_next.is_none_or(|t| now >= t);
+            if expand_due && self.settings.build_may(BuildTask::Expand) && self.can(EXPAND_SHOP) {
+                self.arm(Timer::Expand, Some(now + EXPAND_EVERY));
+                self.build = Some(BuildTrip {
+                    expand: true,
+                    since: now,
+                    probes: 0,
+                    probe: None,
+                    looked: 0,
+                });
+                self.start("Looking into expanding the shop", EXPAND_SHOP, now);
+                return self.errand_step(r, now);
+            }
+            if upgrade_due && self.settings.build_may_upgrade() {
+                self.upgrade_next = Some(now + UPGRADE_RETRY);
+                self.build = Some(BuildTrip {
+                    expand: false,
+                    since: now,
+                    probes: 0,
+                    probe: None,
+                    looked: 0,
+                });
+            }
+        }
+        // Looking for a piece of furniture: tap the next spot (after the last tap had its
+        // moment to open something).
+        let mut trip = self.build.filter(|t| !t.expand)?;
+        if trip
+            .probe
+            .is_some_and(|(_, t)| now.duration_since(t) < PROBE_WAIT)
+        {
+            return Some(Action::Wait("Looking for furniture to upgrade".into()));
+        }
+        if let Some((spot, _)) = trip.probe {
+            // That tap opened nothing: not a spot to try again.
+            self.furniture_at.retain(|&(p, _)| !near(p, spot));
+        }
+        let Some(spot) = self.probe_spot(r, trip.probes) else {
+            self.build = None;
+            return None;
+        };
+        trip.probes += 1;
+        trip.probe = Some((spot, now));
+        self.build = Some(trip);
+        click(
+            spot,
+            "Looking for furniture to upgrade".into(),
+            Intent::Navigate,
+        )
+    }
+
+    /// The gold to build with: this frame's reading, when it agrees with the trusted one
+    /// ([`GoldWatch`]), and the lower of the two.
+    fn gold_on_hand(&self, r: &Reading) -> Option<u64> {
+        let (now, sure) = (r.gold?, self.gold.sure?);
+        gold_agrees(now, sure).then_some(now.min(sure))
+    }
+
+    /// The `n`th place to tap to find a piece of furniture: spots that opened one of a kind
+    /// still wanted, then the usual places, never on a customer's bubble. None after
+    /// [`PROBES_MAX`] taps.
+    fn probe_spot(&self, r: &Reading, n: u32) -> Option<(u32, u32)> {
+        if n >= PROBES_MAX {
+            return None;
+        }
+        let (w, h) = r.size;
+        let usual = PROBE_SPOTS
+            .iter()
+            .map(|&(x, y)| ((x * w as f32) as u32, (y * h as f32) as u32));
+        let free = |p: &(u32, u32)| {
+            !r.bubbles.iter().any(|b| {
+                let reach = (40.0 * b.scale) as u32 + 10;
+                b.center.0.abs_diff(p.0) < reach && b.center.1.abs_diff(p.1) < reach
+            })
+        };
+        let skip: Vec<(u32, u32)> = self
+            .furniture_at
+            .iter()
+            .filter(|&&(_, k)| !self.settings.build_may(BuildTask::Upgrade(k)))
+            .map(|&(p, _)| p)
+            .collect();
+        self.furniture_at
+            .iter()
+            .filter(|&&(_, k)| self.settings.build_may(BuildTask::Upgrade(k)))
+            .map(|&(p, _)| p)
+            .chain(usual.filter(|p| !skip.iter().any(|&s| near(s, *p))))
+            .filter(free)
+            .nth(n as usize)
     }
 
     /// Choose how to sell to the customer in the open sell dialog.
@@ -2656,6 +3322,7 @@ pub mod vision {
     //! work-space captures of the real game.
 
     use crate::game::screen::Frame;
+    use crate::types::Furniture;
 
     /// Work space for a 16:9 window. Other aspect ratios keep the shorter side scaled to match.
     pub const WORK_W: u32 = 960;
@@ -2741,25 +3408,45 @@ pub mod vision {
                 (a.min(src - 1), b)
             };
             let cols: Vec<(usize, usize)> = (0..w).map(|x| span(x, w, sw)).collect();
-            let mut px = Vec::with_capacity(w * h);
-            let mut acc = vec![[0u32; 3]; w];
-            for y in 0..h {
-                let (y0, y1) = span(y, h, sh);
-                acc.fill([0; 3]);
-                for sy in y0..y1 {
-                    let row = &self.px[sy * sw..][..sw];
-                    for (a, &(x0, x1)) in acc.iter_mut().zip(&cols) {
-                        for p in &row[x0..x1] {
-                            a[0] += p[0] as u32;
-                            a[1] += p[1] as u32;
-                            a[2] += p[2] as u32;
+            let mut px = vec![[0u8; 3]; w * h];
+            // Output rows `first..` into `out` (whole rows).
+            let rows = |first: usize, out: &mut [[u8; 3]]| {
+                let mut acc = vec![[0u32; 3]; w];
+                for (i, line) in out.chunks_mut(w).enumerate() {
+                    let (y0, y1) = span(first + i, h, sh);
+                    acc.fill([0; 3]);
+                    for sy in y0..y1 {
+                        let row = &self.px[sy * sw..][..sw];
+                        for (a, &(x0, x1)) in acc.iter_mut().zip(&cols) {
+                            for p in &row[x0..x1] {
+                                a[0] += p[0] as u32;
+                                a[1] += p[1] as u32;
+                                a[2] += p[2] as u32;
+                            }
                         }
                     }
+                    for ((o, a), &(x0, x1)) in line.iter_mut().zip(&acc).zip(&cols) {
+                        let n = ((y1 - y0) * (x1 - x0)) as u32;
+                        *o = a.map(|v| ((v + n / 2) / n) as u8);
+                    }
                 }
-                for (a, &(x0, x1)) in acc.iter().zip(&cols) {
-                    let n = ((y1 - y0) * (x1 - x0)) as u32;
-                    px.push(a.map(|v| ((v + n / 2) / n) as u8));
-                }
+            };
+            // A whole frame is worth a few threads (templates and crops are not).
+            let threads = if sw * sh >= 200_000 && h >= 64 {
+                std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+            } else {
+                1
+            };
+            if threads <= 1 || w == 0 {
+                rows(0, &mut px);
+            } else {
+                let per = h.div_ceil(threads);
+                std::thread::scope(|s| {
+                    for (i, chunk) in px.chunks_mut(per * w).enumerate() {
+                        let rows = &rows;
+                        s.spawn(move || rows(i * per, chunk));
+                    }
+                });
             }
             Self {
                 w: w as u32,
@@ -3600,6 +4287,34 @@ pub mod vision {
         Next,
         /// Green "Confirm" on the new offer's summary (gold price, no fee).
         Confirm,
+
+        // ---- Building (see `Brain::build`) ----
+        /// A selected piece of furniture's "Upgrade" (green arrow, in the bar along the
+        /// bottom with Back, Skins, Content and Edit).
+        FurnitureUpgrade,
+        /// The furniture upgrade dialog's gold "Upgrade" (its price under it). Only reported
+        /// with the dialog's arrow to the next piece beside it; the gem "Instant upgrade" next to
+        /// it is never pressed.
+        UpgradeGold,
+        /// That dialog's arrow on to the next piece of the same kind.
+        UpgradeNext,
+        /// "COMPLETE" over a piece of furniture whose upgrade is done.
+        FurnitureComplete,
+        /// "Design" in the shop's bottom bar (furniture and the shop's layout).
+        Design,
+        /// Design mode's "Edit Shop" (bottom right), where the shop is expanded.
+        EditShop,
+        /// A green "+" plot in Edit Shop: expand the shop there.
+        ExpandPlot,
+        /// The "Expand Shop" dialog's gold "Expand" (its price under it). Only reported with
+        /// that title; "Expand instantly" for gems beside it is never pressed.
+        ExpandGold,
+        /// Leave design mode ("Done") and Edit Shop ("Go back").
+        DesignDone,
+        GoBack,
+        /// The game's side "MENU" (Store, Mailbox...): found by its title, clicked on the
+        /// "≡" that closes it.
+        MenuClose,
     }
 
     /// Everything the bot can tell from one frame. Coordinates are work-space pixels.
@@ -3631,6 +4346,16 @@ pub mod vision {
         pub hud_too_big: bool,
         /// The crafting menu is open (its row of item cards is showing).
         pub craft_menu: bool,
+        /// The furniture upgrade dialog (only with a kind label the bot knows): the piece's
+        /// kind and the gold price of its next level.
+        pub upgrade: Option<(Furniture, Option<u64>)>,
+        /// The "Expand Shop" dialog's gold price.
+        pub expand_price: Option<u64>,
+        /// "Furniture Upgrade": an upgrade is already under way (its timer, or "already being
+        /// upgraded. Spend gems to finish instantly?"). Only closed.
+        pub upgrade_busy: bool,
+        /// "UPGRADE FINISHED!" (its OK collects it).
+        pub upgrade_finished: bool,
         /// Everything recognized, labelled, for the GUI's live view.
         pub seen: Vec<(String, Rect)>,
     }
@@ -3768,6 +4493,27 @@ pub mod vision {
         ("gift_finish", 0, 684, 100, 30),
         ("masterpiece_title", 0, 714, 170, 26),
         ("masterpiece_collect", 0, 740, 94, 24),
+        // Building: furniture upgrades and shop expansions (see `Brain::build`).
+        ("up_gold", 0, 764, 82, 14),
+        ("up_next", 0, 778, 26, 30),
+        ("cat_rack", 0, 808, 32, 12),
+        ("cat_storage", 0, 820, 45, 12),
+        ("cat_bin", 0, 832, 27, 12),
+        ("furn_upgrade", 0, 844, 44, 42),
+        ("furn_back", 0, 886, 44, 42),
+        ("expand_title", 0, 928, 88, 20),
+        ("expand_gold", 0, 948, 92, 15),
+        ("design_done", 0, 963, 50, 22),
+        ("design_editshop", 0, 985, 52, 22),
+        ("design_box", 0, 1007, 26, 18),
+        ("expand_plus", 0, 1025, 24, 24),
+        ("edit_goback", 0, 1049, 52, 18),
+        ("furn_busy", 0, 1067, 124, 18),
+        ("upgrade_finished", 0, 1085, 200, 22),
+        ("furn_complete", 0, 1107, 86, 19),
+        ("shop_design", 0, 1126, 48, 32),
+        ("furn_busy2", 0, 1158, 135, 19),
+        ("menu_title", 0, 1177, 42, 20),
         ("warn_yes", 73, 242, 108, 32),
         ("shop_goals", 0, 424, 40, 38),
         ("city_quest", 41, 424, 46, 36),
@@ -3933,6 +4679,14 @@ pub mod vision {
         gift_title: Ui,
         /// "MASTERPIECE!" over a craft that came out better.
         masterpiece_title: Ui,
+        /// Building: the kind labels under a piece's name in its upgrade dialog, the "Expand
+        /// Shop" and "Furniture Upgrade" titles, "UPGRADE FINISHED!", and "COMPLETE" over a
+        /// finished piece (world-sized, so looked for in the world plane).
+        furniture_kinds: Vec<(Furniture, Ui)>,
+        expand_title: Ui,
+        upgrade_busy: Ui,
+        upgrade_finished: Ui,
+        furniture_complete: Ui,
         /// The item picker of a new market offer, showing equipment (its tab selected).
         offer_tab_on: Ui,
         /// The shop's City button with the game's HUD size set larger than usual.
@@ -4091,6 +4845,50 @@ pub mod vision {
                         Button::Masterpiece,
                         Ui::new(&["masterpiece_collect"], true, Zone::Whole, 0.85),
                     ),
+                    // Building (see `Brain::build`). The gold Upgrade / Expand are matched in
+                    // colour (the gem buttons beside them are blue) and kept only with their
+                    // dialog's arrow / title (see `read`); the click goes to the button's middle,
+                    // below its label.
+                    (
+                        Button::FurnitureUpgrade,
+                        Ui::new(&["furn_upgrade"], true, Zone::Bottom, 0.85),
+                    ),
+                    (
+                        Button::UpgradeGold,
+                        Ui::new(&["up_gold"], false, Zone::Center, 0.85).aim(0, 9),
+                    ),
+                    (
+                        Button::UpgradeNext,
+                        Ui::new(&["up_next"], true, Zone::Center, 0.85),
+                    ),
+                    (
+                        Button::Design,
+                        Ui::new(&["shop_design"], true, Zone::Bottom, 0.85),
+                    ),
+                    (
+                        Button::EditShop,
+                        Ui::new(&["design_editshop"], true, Zone::BottomRight, 0.85),
+                    ),
+                    (
+                        Button::ExpandPlot,
+                        Ui::new(&["expand_plus"], true, Zone::AboveBar, 0.85),
+                    ),
+                    (
+                        Button::ExpandGold,
+                        Ui::new(&["expand_gold"], false, Zone::Center, 0.85).aim(0, 9),
+                    ),
+                    (
+                        Button::DesignDone,
+                        Ui::new(&["design_done"], true, Zone::Bottom, 0.85),
+                    ),
+                    (
+                        Button::GoBack,
+                        Ui::new(&["edit_goback"], true, Zone::Bottom, 0.85),
+                    ),
+                    (
+                        Button::MenuClose,
+                        Ui::new(&["menu_title"], true, Zone::TopRight, 0.85).aim(96, 0),
+                    ),
                     // The red X on dialogs and menus (crafting menu, achievements, market...).
                     (
                         Button::Close,
@@ -4108,7 +4906,7 @@ pub mod vision {
                     ),
                     (
                         Button::Back,
-                        Ui::new(&["edit_back"], true, Zone::BottomRight, 0.85),
+                        Ui::new(&["edit_back", "furn_back"], true, Zone::Bottom, 0.85),
                     ),
                     // A finished craft: the "Ready" label under its slot next to Craft. Click
                     // the slot's middle, above the label.
@@ -4178,7 +4976,7 @@ pub mod vision {
                     ),
                     (
                         Button::Explore,
-                        Ui::new(&["quest_explore"], true, Zone::Center, 0.85),
+                        Ui::new(&["quest_explore"], true, Zone::Whole, 0.85),
                     ),
                     (
                         Button::SkipBattle,
@@ -4233,6 +5031,18 @@ pub mod vision {
                 warn_title: Ui::new(&["warn_title"], true, Zone::Middle, 0.85),
                 gift_title: Ui::new(&["gift_choose"], false, Zone::Center, 0.85),
                 masterpiece_title: Ui::new(&["masterpiece_title"], true, Zone::AboveBar, 0.85),
+                furniture_kinds: [
+                    (Furniture::Rack, "cat_rack"),
+                    (Furniture::Storage, "cat_storage"),
+                    (Furniture::Bin, "cat_bin"),
+                ]
+                .into_iter()
+                .map(|(k, f)| (k, Ui::new(&[f], true, Zone::AboveBar, 0.85)))
+                .collect(),
+                expand_title: Ui::new(&["expand_title"], true, Zone::AboveBar, 0.85),
+                upgrade_busy: Ui::new(&["furn_busy", "furn_busy2"], true, Zone::AboveBar, 0.85),
+                upgrade_finished: Ui::new(&["upgrade_finished"], true, Zone::AboveBar, 0.85),
+                furniture_complete: Ui::new(&["furn_complete"], true, Zone::AboveBar, 0.8),
                 offer_tab_on: Ui::new(&["offer_tab_on"], false, Zone::Bottom, 0.9),
                 big_hud: Ui::new(&["shop_city_big"], true, Zone::Bottom, 0.85),
                 glyphs: Glyphs::build(&[
@@ -4264,6 +5074,16 @@ pub mod vision {
         }
 
         /// Read everything the bot cares about from a canvas.
+        /// The shop's bottom bar (City and Craft) is on `c`: a quick look (a few ms) for what
+        /// [`Self::read`] calls the shop.
+        pub fn shop_bar(&self, c: &Canvas) -> bool {
+            [Button::City, Button::Craft].into_iter().all(|b| {
+                self.buttons
+                    .iter()
+                    .any(|(k, ui)| *k == b && ui.find(c).is_some())
+            })
+        }
+
         pub fn read(&self, c: &Canvas) -> Reading {
             use std::sync::OnceLock;
             let mut r = Reading {
@@ -4272,9 +5092,15 @@ pub mod vision {
             };
             // Bubbles (and the city's upgrade bars) hang over the world, whose size the HUD
             // setting doesn't change: with a bigger HUD, look for them in a usual-size copy
-            // and scale what is found into this canvas.
-            let world_canvas = (c.hud != 1.0).then(|| Canvas::new(c.orig.clone()));
-            let world = world_canvas.as_ref().unwrap_or(c);
+            // (made by the first search that needs it) and scale what is found into this canvas.
+            let world_canvas = OnceLock::new();
+            let world = || -> &Canvas {
+                if c.hud == 1.0 {
+                    c
+                } else {
+                    world_canvas.get_or_init(|| Canvas::new(c.orig.clone()))
+                }
+            };
             let k = c.hud;
             let to_hud = |(x, y): (u32, u32)| {
                 (
@@ -4290,26 +5116,49 @@ pub mod vision {
             let (tbox, more, arrow) = (OnceLock::new(), OnceLock::new(), OnceLock::new());
             let (title, warning, picker) = (OnceLock::new(), OnceLock::new(), OnceLock::new());
             let (gift, masterpiece) = (OnceLock::new(), OnceLock::new());
+            let (expand, busy, finished) = (OnceLock::new(), OnceLock::new(), OnceLock::new());
+            let (kind, complete) = (OnceLock::new(), OnceLock::new());
             let (energy, level) = (OnceLock::new(), OnceLock::new());
             let (gold, gems) = (OnceLock::new(), OnceLock::new());
             let mut jobs: Vec<Box<dyn Fn() + Sync + '_>> = Vec::new();
-            // First the gray and colour pyramids, side by side (the searches wait for them).
+            // First the gray and colour pyramids, side by side (the searches wait for them),
+            // and the world's copy.
             jobs.push(Box::new(|| {
                 c.plane(true, LEVELS - 1);
             }));
             jobs.push(Box::new(|| {
                 c.plane(false, LEVELS - 1);
             }));
-            if world_canvas.is_some() {
+            if c.hud != 1.0 {
                 jobs.push(Box::new(|| {
-                    world.plane(true, LEVELS - 1);
+                    world().plane(true, LEVELS - 1);
                 }));
             }
+            // Then the slowest searches, so none of them is left running alone at the end.
             for (i, slot) in tails.iter().enumerate() {
                 jobs.push(Box::new(move || {
-                    let _ = slot.set(self.tails(world, k, i));
+                    let _ = slot.set(self.tails(world(), k, i));
                 }));
             }
+            let flags = [
+                (&self.tutorial_box, &tbox),
+                (&self.craft_title, &title),
+                (&self.warn_title, &warning),
+                (&self.gift_title, &gift),
+                (&self.masterpiece_title, &masterpiece),
+                (&self.offer_tab_on, &picker),
+                (&self.expand_title, &expand),
+                (&self.upgrade_busy, &busy),
+                (&self.upgrade_finished, &finished),
+            ];
+            for (ui, slot) in flags {
+                jobs.push(Box::new(move || {
+                    let _ = slot.set(ui.find(c).is_some());
+                }));
+            }
+            jobs.push(Box::new(|| {
+                let _ = more.set(self.more.find(c).map(|m| m.rect.center()));
+            }));
             for ((_, ui), slot) in self.buttons.iter().zip(&buttons) {
                 jobs.push(Box::new(move || {
                     let _ = slot.set(ui.click(c));
@@ -4326,17 +5175,21 @@ pub mod vision {
                 let _ = gold.set(self.counter(c, &self.gold_icon));
                 let _ = gems.set(self.counter(c, &self.gem_icon));
             }));
+            // Building: the kind label in the upgrade dialog, a finished upgrade's "COMPLETE".
             jobs.push(Box::new(|| {
-                let _ = tbox.set(self.tutorial_box.find(c).is_some());
-                let _ = title.set(self.craft_title.find(c).is_some());
-                let _ = warning.set(self.warn_title.find(c).is_some());
-                let _ = gift.set(self.gift_title.find(c).is_some());
-                let _ = masterpiece.set(self.masterpiece_title.find(c).is_some());
-                let _ = picker.set(self.offer_tab_on.find(c).is_some());
-                let _ = more.set(self.more.find(c).map(|m| m.rect.center()));
+                let _ = kind.set(
+                    self.furniture_kinds
+                        .iter()
+                        .find(|(_, ui)| ui.find(c).is_some())
+                        .map(|&(k, _)| k),
+                );
+            }));
+            jobs.push(Box::new(|| {
+                let _ = complete.set(self.furniture_complete.find(world()).map(|m| m.rect));
             }));
             run_parallel(&jobs);
             drop(jobs);
+            let world = world();
 
             // A green Yes counts only as the refusal's confirmation under the "Warning!" title
             // (a Yes elsewhere could spend gems). That warning covers the sell dialog, whose
@@ -4354,11 +5207,38 @@ pub mod vision {
                         | Button::Accept
                 )
             };
-            for ((b, _), slot) in self.buttons.iter().zip(buttons) {
-                if let Some((at, rect)) = slot.into_inner().flatten() {
+            let found: Vec<(Button, Found)> = self
+                .buttons
+                .iter()
+                .zip(buttons)
+                .filter_map(|((b, _), slot)| slot.into_inner().flatten().map(|f| (*b, f)))
+                .collect();
+            let has = |b: Button| found.iter().any(|(k, _)| *k == b);
+            // Building: the gold Upgrade only in its dialog (its arrow beside it, the piece's
+            // kind under its name), the gold Expand only under its title, and the furniture
+            // bar's Back only with that bar's Upgrade (or where the design screens' Back sits,
+            // bottom right). The sell dialog's arrows look like the upgrade dialog's: never
+            // with its buttons.
+            let expand = expand.into_inner().unwrap_or(false);
+            let kind = kind.into_inner().flatten();
+            let customer = found.iter().any(|(k, _)| covered(*k));
+            let (upgrade_dialog, furniture_bar) = (
+                has(Button::UpgradeNext) && kind.is_some() && !customer,
+                has(Button::FurnitureUpgrade),
+            );
+            let bottom_right = Zone::BottomRight.rect(c.size());
+            for (b, (at, rect)) in &found {
+                let (b, at, rect) = (b, *at, *rect);
+                {
                     if (*b == Button::ConfirmRefuse && !warning)
                         || (*b == Button::GiftConfirm && !gift)
                         || (*b == Button::Masterpiece && !masterpiece)
+                        || (matches!(b, Button::UpgradeGold | Button::UpgradeNext)
+                            && !upgrade_dialog)
+                        || (*b == Button::ExpandGold && !expand)
+                        || (*b == Button::Back
+                            && !furniture_bar
+                            && !bottom_right.contains(at.0, at.1))
                         || (warning && covered(*b))
                     {
                         continue;
@@ -4395,6 +5275,38 @@ pub mod vision {
                 r.buttons.push((Button::Complete, bar.center()));
                 r.seen.push(("Complete".into(), bar));
             }
+            // Building: a finished furniture upgrade's "COMPLETE" (in the shop), the upgrade
+            // and expansion dialogs' prices (the number under the gold button's label).
+            if r.button(Button::City).is_some()
+                && let Some(bar) = complete.into_inner().flatten()
+            {
+                let (x, y) = to_hud((bar.x, bar.y));
+                let bar = Rect::new(x, y, (bar.w as f32 / k) as u32, (bar.h as f32 / k) as u32);
+                r.buttons.push((Button::FurnitureComplete, bar.center()));
+                r.seen.push(("FurnitureComplete".into(), bar));
+            }
+            let price = |b: Button| {
+                // The row under the label, a third wider on each side (a long price is wider
+                // than its label; the gem button's price sits well clear of that).
+                let (_, label) = found.iter().find(|(k, _)| *k == b)?.1;
+                let row = Rect::new(
+                    label.x.saturating_sub(label.w / 3),
+                    label.y + label.h,
+                    label.w * 5 / 3,
+                    label.h + 8,
+                );
+                parse_price(&self.text(c, row.clamp(c.size().0, c.size().1)))
+            };
+            if let Some(kind) = kind
+                && r.button(Button::UpgradeGold).is_some()
+            {
+                r.upgrade = Some((kind, price(Button::UpgradeGold)));
+            }
+            if r.button(Button::ExpandGold).is_some() {
+                r.expand_price = price(Button::ExpandGold);
+            }
+            r.upgrade_busy = busy.into_inner().unwrap_or(false);
+            r.upgrade_finished = finished.into_inner().unwrap_or(false);
             r.shop = r.button(Button::City).is_some() && r.button(Button::Craft).is_some();
             r.tutorial_text = tbox.into_inner().unwrap_or(false);
             r.craft_menu = title.into_inner().unwrap_or(false);
@@ -4730,7 +5642,8 @@ pub mod vision {
     /// A story dialog: the game letterboxes the screen (black bars along the top and bottom)
     /// and shows its cream text box along the bottom. Its "more" marker blinks, so the dialog
     /// is recognized by this layout instead. Returns a spot in the box (a tap there shows the
-    /// next line).
+    /// next line). Letterboxed without the box is a scene waiting for a tap on what it shows
+    /// ("Click to open the gift!" over a guildmate's gift): its middle.
     pub fn story_box(img: &Image) -> Option<(u32, u32)> {
         let (w, h) = (img.w, img.h);
         if w < 64 || h < 64 {
@@ -4741,10 +5654,20 @@ pub mod vision {
         };
         let black = |[r, g, b]: [u8; 3]| r.max(g).max(b) < 12;
         let cream = |[r, g, b]: [u8; 3]| r > 220 && g > 210 && b > 185 && r >= b + 15;
+        // (A screen fading to black is black all over: the scene shows between the bars.)
+        let letterboxed = across(1, &black) == 15
+            && across(h - 2, &black) == 15
+            && across(h / 2, &|p| !black(p)) >= 8;
+        if !letterboxed {
+            return None;
+        }
         // Below the text lines, above the box's bottom edge.
         let y = h * 94 / 100;
-        (across(1, &black) == 15 && across(h - 2, &black) == 15 && across(y, &cream) >= 13)
-            .then_some((w / 2, y))
+        Some(if across(y, &cream) >= 13 {
+            (w / 2, y)
+        } else {
+            (w / 2, h / 2)
+        })
     }
 
     /// The yellow count badge at the top right of the shop's Craft button: a crafting slot is
@@ -5056,8 +5979,32 @@ pub mod vision {
         (v >= 0.0).then(|| (v * mult).round() as u64)
     }
 
+    /// A gold price as the game writes it under a buy button: "500", "2,500", "1,250,000". Only
+    /// well-formed and plausible ones: a price cut short or with a digit lost ("1,250,0",
+    /// "1,25,000") reads as nothing rather than as a smaller price.
+    pub fn parse_price(s: &str) -> Option<u64> {
+        let mut groups = s.split(',');
+        let first = groups.next()?;
+        let ok = |g: &str, len: std::ops::RangeInclusive<usize>| {
+            len.contains(&g.len()) && g.bytes().all(|b| b.is_ascii_digit())
+        };
+        // Up to 4 digits ungrouped ("2500" with its comma missed); else groups of 3.
+        let rest: Vec<&str> = groups.collect();
+        let well_formed = if rest.is_empty() {
+            ok(first, 1..=4)
+        } else {
+            ok(first, 1..=3) && !first.starts_with('0') && rest.iter().all(|g| ok(g, 3..=3))
+        };
+        let v: u64 = s.replace(',', "").parse().ok().filter(|_| well_formed)?;
+        (PRICE_MIN..=PRICE_MAX).contains(&v).then_some(v)
+    }
+
+    /// No furniture upgrade or expansion costs less, or more, than this much gold.
+    const PRICE_MIN: u64 = 100;
+    const PRICE_MAX: u64 = 1_000_000_000;
+
     /// Threads used to read one frame (the game itself needs CPU too).
-    const WORKERS: usize = 4;
+    const WORKERS: usize = 8;
 
     /// Run every job, on up to [`WORKERS`] threads (this one included).
     fn run_parallel(jobs: &[Box<dyn Fn() + Sync + '_>]) {
