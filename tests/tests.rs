@@ -1023,6 +1023,11 @@ mod bot {
     //! - quest_explore_big_hud_960x540: a quest area (Aurora Caves) with Explore Area.
     //! - sell_arrows_big_hud_960x540: an out-of-stock sell dialog, whose ‹ › item arrows look
     //!   like the upgrade dialog's.
+    //! - pet_view_big_hud_960x540: the shop's pet (Back, Customize, Pedigree, Feed), with a
+    //!   building's green upgrade arrow in the scenery. Overnight in December 2026 nothing on
+    //!   it was recognized and the bot restarted the game every two minutes for hours.
+    //! - hero_level_up_big_hud_960x540: a hero's "LEVEL UP!" (stats, Continue low on the
+    //!   screen), letterboxed like a story scene; tapped in the middle for five minutes.
     //!
     //! Kept in pieces (see `PIECES`), captured at 1600x900 in Background mode:
     //! - sell_hero_960x540: a hero's sell dialog (Refuse, Sell, Wait) for a Warrior Helmet the
@@ -1084,6 +1089,8 @@ mod bot {
         ("game_menu_big_hud_960x540", 28873, 960, 540),
         ("quest_explore_big_hud_960x540", 29413, 960, 540),
         ("sell_arrows_big_hud_960x540", 29953, 960, 540),
+        ("pet_view_big_hud_960x540", 30493, 960, 540),
+        ("hero_level_up_big_hud_960x540", 31033, 960, 540),
         ("tutorial_1280x720", 9403, 1280, 720),
     ];
 
@@ -3212,6 +3219,145 @@ mod bot {
         let instant = (1330 * r.size.0 / 1600, 750 * r.size.1 / 900);
         let check = coinkeeper::bot::Recheck::new(&frame, &r, big, instant);
         assert!(check.check(&frame).unwrap_err().contains("gems"));
+    }
+
+    // ---- Screens it once got stuck on all night ----
+
+    fn at_big(name: &str) -> Reading {
+        Library::get().read(&Canvas::with_hud(fixture(name), vision::HUD_SIZES[1]))
+    }
+
+    /// Work-space point `p` of `r` in 1600x900 window pixels.
+    fn px_of(r: &Reading, p: (u32, u32)) -> (u32, u32) {
+        (p.0 * 1600 / r.size.0, p.1 * 900 / r.size.1)
+    }
+
+    #[test]
+    fn leaves_the_pet_screen_by_its_back_button() {
+        let r = at_big("pet_view_big_hud_960x540");
+        assert!(r.pet, "{:?}", r.seen);
+        // The building's green upgrade arrow behind the pet is no tutorial arrow to follow.
+        assert!(r.arrow.is_none(), "{:?}", r.arrow);
+        let back = r.button(Button::Back).expect("Back");
+        assert!(
+            near(px_of(&r, back), (1040, 805), 30),
+            "{:?}",
+            px_of(&r, back)
+        );
+        let (at, why) = clicked(real_brain(Settings::default()).decide(&r, Instant::now()));
+        assert!(why.contains("pet"), "{why}");
+        assert_eq!(at, back);
+    }
+
+    #[test]
+    fn leaves_the_pet_alone_once_a_customer_bubble_turned_out_to_be_it() {
+        let shop = read("shop_958x1000.png");
+        let pet = at_big("pet_view_big_hud_960x540");
+        let t0 = Instant::now();
+        let mut b = real_brain(Settings::default());
+        let (first, why) = clicked(b.decide(&shop, t0));
+        assert!(why.contains("customer"), "{why}");
+        let (_, why) = clicked(b.decide(&pet, t0 + Duration::from_secs(2)));
+        assert!(why.contains("pet"), "{why}");
+        b.reacted(first);
+        // Not five minutes, as for other bubbles that open something else: an hour.
+        for mins in [1, 10, 50] {
+            let a = b.decide(&shop, t0 + Duration::from_secs(mins * 60));
+            if let Action::Click { at, .. } = a {
+                assert!(!near(at, first, 30), "tapped it again after {mins} min");
+            }
+        }
+    }
+
+    #[test]
+    fn continues_past_a_heros_level_up() {
+        // Its Continue sits low (below the middle two thirds), under a letterboxed scene that
+        // was taken for a story to tap through.
+        let r = at_big("hero_level_up_big_hud_960x540");
+        let go = r.button(Button::Continue).expect("Continue");
+        assert!(near(px_of(&r, go), (1142, 788), 30), "{:?}", px_of(&r, go));
+        let (at, why) = clicked(real_brain(Settings::default()).decide(&r, Instant::now()));
+        assert_eq!(at, go, "{why}");
+        assert!(why.contains("reward"), "{why}");
+    }
+
+    #[test]
+    fn backs_out_of_a_screen_where_only_a_back_button_is_known() {
+        // The pet screen with its Feed button painted over: nothing on it is known but Back,
+        // which is pressed instead of tapping the top of the screen in vain.
+        let mut img = fixture("pet_view_big_hud_960x540");
+        for y in 420..540 {
+            for x in 850..960 {
+                img.px[y * 960 + x] = [120, 60, 30];
+            }
+        }
+        let r = Library::get().read(&Canvas::with_hud(img, vision::HUD_SIZES[1]));
+        assert!(!r.pet);
+        let back = r.button(Button::Back).expect("Back");
+        assert_eq!(r.buttons.len(), 1, "{:?}", r.buttons);
+        assert!(
+            near(px_of(&r, back), (1040, 805), 30),
+            "{:?}",
+            px_of(&r, back)
+        );
+        let (at, why) = clicked(real_brain(Settings::default()).decide(&r, Instant::now()));
+        assert_eq!(at, back);
+        assert!(why.contains("Back"), "{why}");
+    }
+
+    #[test]
+    fn the_pet_screen_is_only_the_pet_screen() {
+        // No other screenshot reads as the pet's, nor gets a Back the bot didn't press before
+        // (the shop, dialogs and the city have their own ways out).
+        let names = SCREENS
+            .iter()
+            .map(|s| s.0)
+            .chain(PIECES.iter().map(|p| p.0));
+        for name in names.filter(|n| !n.starts_with("pet_view")) {
+            for hud in vision::HUD_SIZES {
+                let r = Library::get().read(&Canvas::with_hud(fixture(name), hud));
+                assert!(!r.pet, "{name} at {hud}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_restart_back_to_the_same_screen_waits_longer_each_time() {
+        use coinkeeper::bot::{RESTART_HOLD_FIRST, RESTART_HOLD_MAX, Restarts};
+        let thumb = |name: &str| {
+            let img = fixture(name);
+            Thumb::new(&Frame {
+                width: img.w,
+                height: img.h,
+                rgba: img
+                    .px
+                    .iter()
+                    .flat_map(|p| [p[0], p[1], p[2], 255])
+                    .collect(),
+            })
+        };
+        let (pet, shop) = (
+            thumb("pet_view_big_hud_960x540"),
+            thumb("shop_big_hud_960x540"),
+        );
+        let t0 = Instant::now();
+        let m = |n: u64| t0 + Duration::from_secs(n * 60);
+        let mut r = Restarts::default();
+        assert_eq!(r.allow(&pet, m(0)), Ok(()));
+        // The game came back to the same screen: no restart every two minutes all night.
+        assert_eq!(r.allow(&pet, m(2)), Err(Some(RESTART_HOLD_FIRST)));
+        assert_eq!(r.allow(&pet, m(5)), Err(None));
+        assert_eq!(r.allow(&pet, m(12)), Ok(()));
+        assert_eq!(r.allow(&pet, m(14)), Err(Some(RESTART_HOLD_FIRST * 2)));
+        assert_eq!(r.allow(&pet, m(33)), Err(None));
+        assert_eq!(r.allow(&pet, m(34)), Ok(()));
+        assert_eq!(r.allow(&pet, m(36)), Err(Some(RESTART_HOLD_FIRST * 4)));
+        assert_eq!(r.allow(&pet, m(76)), Ok(()));
+        assert_eq!(r.allow(&pet, m(78)), Err(Some(RESTART_HOLD_MAX)));
+        // Another screen is another problem: restarted straight away.
+        let mut r = Restarts::default();
+        assert_eq!(r.allow(&pet, m(0)), Ok(()));
+        assert_eq!(r.allow(&shop, m(2)), Ok(()));
     }
 
     #[test]

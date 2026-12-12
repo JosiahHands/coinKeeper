@@ -648,6 +648,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
     let mut hud_sure = false;
     let mut last_record: Option<Instant> = None;
     let mut circles = Circles::new();
+    let mut restarts = Restarts::default();
     // The last energy read, and when (see `ENERGY_FRESH`).
     let mut energy_seen: Option<(u8, Instant)> = None;
 
@@ -753,7 +754,22 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
         let seen_at = Instant::now();
         let thumb = Thumb::new(&frame);
         let circling = circles.going(seen_at, &settings);
-        if circling || stuck.frozen(&thumb, seen_at) || brain.wants_restart(seen_at) {
+        let due = circling || stuck.frozen(&thumb, seen_at) || brain.wants_restart(seen_at);
+        let restart = due
+            && match restarts.allow(&thumb, seen_at) {
+                Ok(()) => true,
+                Err(Some(hold)) => {
+                    ctl.log(format!(
+                        "Restarting the game came back to this same screen; trying again in {} \
+                         min (meanwhile looking for a way out)",
+                        hold.as_secs() / 60
+                    ));
+                    ctl.record_screen(&frame, "stuck-again");
+                    false
+                }
+                Err(None) => false,
+            };
+        if restart {
             // Nothing on screen has moved (or made sense) for a long time, or the bot keeps
             // clicking without getting anywhere: close the game and start it again (connect()
             // relaunches it once it's gone).
@@ -796,6 +812,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                     report(ctl, p.intent, &p.why);
                     if counts(p.intent) {
                         circles.progress();
+                        restarts = Restarts::default();
                     }
                 }
                 pending = None;
@@ -897,6 +914,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
             }
             if counts(intent) {
                 circles.progress();
+                restarts = Restarts::default();
             }
         }
         let took = seen_at.elapsed();
@@ -1126,6 +1144,50 @@ impl Circles {
         settings.stuck_restart_secs > 0
             && self.clicks >= CIRCLE_CLICKS
             && now.duration_since(self.since) >= CIRCLE_TIME
+    }
+}
+
+/// Game restarts that came back to the screen they were meant to get past (one the bot can't
+/// leave and the game reopens on). Restarting again straight away would loop: one night it
+/// restarted every two minutes for hours. Each such repeat waits twice as long before the next
+/// restart, from [`RESTART_HOLD_FIRST`] up to [`RESTART_HOLD_MAX`]; meanwhile the bot keeps
+/// looking for a way out. Getting something done starts over.
+#[derive(Default)]
+pub struct Restarts {
+    /// The screen the last restart was meant to get past.
+    last: Option<Thumb>,
+    hold: Duration,
+    until: Option<Instant>,
+}
+
+pub const RESTART_HOLD_FIRST: Duration = Duration::from_secs(10 * 60);
+pub const RESTART_HOLD_MAX: Duration = Duration::from_secs(60 * 60);
+
+impl Restarts {
+    /// A restart is due on `screen`: `Ok` to restart now. Else not yet: `Err(Some(wait))` as
+    /// a hold of `wait` begins, `Err(None)` while it lasts.
+    pub fn allow(&mut self, screen: &Thumb, now: Instant) -> Result<(), Option<Duration>> {
+        if let Some(until) = self.until {
+            if now < until {
+                return Err(None);
+            }
+            // Held long enough: restart again (and hold longer if that comes back here too).
+            self.until = None;
+        } else if self
+            .last
+            .as_ref()
+            .is_some_and(|last| !screen.reacted(last, (0.5, 0.5)))
+        {
+            self.hold = if self.hold.is_zero() {
+                RESTART_HOLD_FIRST
+            } else {
+                (self.hold * 2).min(RESTART_HOLD_MAX)
+            };
+            self.until = Some(now + self.hold);
+            return Err(Some(self.hold));
+        }
+        self.last = Some(screen.clone());
+        Ok(())
     }
 }
 
@@ -1843,6 +1905,8 @@ const UNKNOWN_RESTART_AFTER: Duration = Duration::from_secs(2 * 60);
 /// A bubble tapped as a customer that opened something the bot only closes (the shopkeeper's
 /// achievement medal opens Achievements) is not a customer: skip that spot for this long.
 const NOT_A_CUSTOMER_FOR: Duration = Duration::from_secs(5 * 60);
+/// ...or this long when it was the shop's pet (its screen only ever has to be left).
+const PET_NOT_A_CUSTOMER_FOR: Duration = Duration::from_secs(60 * 60);
 /// ...when that close comes this soon after the tap.
 const NOT_A_CUSTOMER_WITHIN: Duration = Duration::from_secs(6);
 /// A click meant to get something done ([`Intent::finishes`]) whose screen after it doesn't
@@ -2127,7 +2191,7 @@ pub struct Brain {
     errand_undo: Option<usize>,
     /// The bubble last tapped as a customer, and when.
     tapped_bubble: Option<((u32, u32), Instant)>,
-    /// Bubbles that turned out not to be customers, and when that was found.
+    /// Bubbles that turned out not to be customers, and until when to leave them alone.
     not_customers: Vec<((u32, u32), Instant)>,
     /// Since when nothing on screen has been recognized.
     unknown_since: Option<Instant>,
@@ -2383,10 +2447,15 @@ impl Brain {
 
     /// [`Brain::not_a_customer`] for something opened up to `within` after the bubble tap.
     fn not_a_customer_within(&mut self, now: Instant, within: Duration) {
+        self.not_a_customer_for(now, within, NOT_A_CUSTOMER_FOR);
+    }
+
+    /// ...and leave that bubble alone for `for_`.
+    fn not_a_customer_for(&mut self, now: Instant, within: Duration, for_: Duration) {
         if let Some((at, t)) = self.tapped_bubble.take()
             && now.duration_since(t) < within
         {
-            self.not_customers.push((at, now));
+            self.not_customers.push((at, now + for_));
         }
     }
 
@@ -2628,6 +2697,22 @@ impl Brain {
             return click(at, "Collecting a masterpiece", Intent::Close);
         }
 
+        // 1d. The pet's screen (the shop's pet, tapped as if it were a customer): back out, and
+        //     leave that spot alone for a long while. Before the tutorial's arrows: the scenery
+        //     behind the pet has green arrows of its own.
+        if r.pet
+            && let Some(at) = r.button(Button::Back)
+            && !self.cooling(at, now)
+        {
+            self.errand = None;
+            self.not_a_customer_for(
+                now,
+                NOT_A_CUSTOMER_WITHIN + UNKNOWN_TAP_AFTER,
+                PET_NOT_A_CUSTOMER_FOR,
+            );
+            return click(at, "Leaving the pet's screen", Intent::Close);
+        }
+
         // 2. A customer is at the counter: sell, surcharge or discount (or turn them away
         //    when what they want is out of stock).
         if r.selling() {
@@ -2715,8 +2800,7 @@ impl Brain {
                     waiting.len()
                 ));
             }
-            self.not_customers
-                .retain(|&(_, t)| now.duration_since(t) < NOT_A_CUSTOMER_FOR);
+            self.not_customers.retain(|&(_, until)| now < until);
             let customer = |b: &Bubble| {
                 !self
                     .not_customers
@@ -2790,12 +2874,18 @@ impl Brain {
             return click(at, "Closing a dialog", Intent::Close);
         }
 
-        // 8b. A piece of furniture got selected (its Back / Edit bar shows): back out.
+        // 8b. A piece of furniture got selected (its Back / Edit bar shows), or a screen with
+        //     only a Back the bot knows: back out.
         if let Some(at) = r.button(Button::Back)
             && !self.cooling(at, now)
         {
             self.not_a_customer(now);
-            return click(at, "Leaving the furniture menu", Intent::Close);
+            let why = if r.button(Button::FurnitureUpgrade).is_some() {
+                "Leaving the furniture menu"
+            } else {
+                "Backing out of a screen (its Back button)"
+            };
+            return click(at, why, Intent::Close);
         }
         if let Some(at) = r.button(Button::MenuClose)
             && !self.cooling(at, now)
@@ -4356,6 +4446,8 @@ pub mod vision {
         pub upgrade_busy: bool,
         /// "UPGRADE FINISHED!" (its OK collects it).
         pub upgrade_finished: bool,
+        /// The pet's screen (Back, Customize, Pedigree, Feed along the bottom): only left.
+        pub pet: bool,
         /// Everything recognized, labelled, for the GUI's live view.
         pub seen: Vec<(String, Rect)>,
     }
@@ -4534,6 +4626,9 @@ pub mod vision {
         ("shop_city_big", 0, 575, 84, 64),
         ("continue_small", 85, 575, 124, 38),
         ("market_collect", 210, 575, 58, 18),
+        // The pet's screen (tapping the shop's pet opens it): its Back and Feed buttons.
+        ("pet_back", 0, 1197, 50, 53),
+        ("pet_feed", 51, 1197, 46, 46),
     ];
 
     /// A UI element: one or more looks (e.g. greyed out in the tutorial, coloured normally),
@@ -4691,6 +4786,8 @@ pub mod vision {
         offer_tab_on: Ui,
         /// The shop's City button with the game's HUD size set larger than usual.
         big_hud: Ui,
+        /// The pet screen's Feed button (its Back then counts, wherever it sits).
+        pet_feed: Ui,
         glyphs: Glyphs,
     }
 
@@ -4908,6 +5005,11 @@ pub mod vision {
                         Button::Back,
                         Ui::new(&["edit_back", "furn_back"], true, Zone::Bottom, 0.85),
                     ),
+                    // The pet screen's Back: the same button, drawn bigger.
+                    (
+                        Button::Back,
+                        Ui::new(&["pet_back"], true, Zone::Bottom, 0.85),
+                    ),
                     // A finished craft: the "Ready" label under its slot next to Craft. Click
                     // the slot's middle, above the label.
                     (
@@ -4939,10 +5041,11 @@ pub mod vision {
                             0.85,
                         ),
                     ),
-                    // The big green Continue under "TITLE ACQUIRED!" and a building's "LEVEL UP!".
+                    // The big green Continue under "TITLE ACQUIRED!", a building's "LEVEL UP!"
+                    // and a hero's (whose Continue sits low, below the middle two thirds).
                     (
                         Button::Continue,
-                        Ui::new(&["continue_big", "continue_big2"], true, Zone::Center, 0.85)
+                        Ui::new(&["continue_big", "continue_big2"], true, Zone::Whole, 0.85)
                             .hint(is_bar_green),
                     ),
                     // A worker's "LEVEL UP!": the same button with smaller text. (Its picture is
@@ -5045,6 +5148,7 @@ pub mod vision {
                 furniture_complete: Ui::new(&["furn_complete"], true, Zone::AboveBar, 0.8),
                 offer_tab_on: Ui::new(&["offer_tab_on"], false, Zone::Bottom, 0.9),
                 big_hud: Ui::new(&["shop_city_big"], true, Zone::Bottom, 0.85),
+                pet_feed: Ui::new(&["pet_feed"], false, Zone::Bottom, 0.85),
                 glyphs: Glyphs::build(&[
                     ("text_energy", "93/290"),
                     ("text_gold", "86"),
@@ -5115,7 +5219,7 @@ pub mod vision {
                 self.buttons.iter().map(|_| OnceLock::new()).collect();
             let (tbox, more, arrow) = (OnceLock::new(), OnceLock::new(), OnceLock::new());
             let (title, warning, picker) = (OnceLock::new(), OnceLock::new(), OnceLock::new());
-            let (gift, masterpiece) = (OnceLock::new(), OnceLock::new());
+            let (gift, masterpiece, pet) = (OnceLock::new(), OnceLock::new(), OnceLock::new());
             let (expand, busy, finished) = (OnceLock::new(), OnceLock::new(), OnceLock::new());
             let (kind, complete) = (OnceLock::new(), OnceLock::new());
             let (energy, level) = (OnceLock::new(), OnceLock::new());
@@ -5150,6 +5254,7 @@ pub mod vision {
                 (&self.expand_title, &expand),
                 (&self.upgrade_busy, &busy),
                 (&self.upgrade_finished, &finished),
+                (&self.pet_feed, &pet),
             ];
             for (ui, slot) in flags {
                 jobs.push(Box::new(move || {
@@ -5227,18 +5332,27 @@ pub mod vision {
                 has(Button::FurnitureUpgrade),
             );
             let bottom_right = Zone::BottomRight.rect(c.size());
+            // The pet's screen: its Back counts wherever it sits, and its arrows aren't the
+            // tutorial's (see below).
+            r.pet = pet.into_inner().unwrap_or(false) && has(Button::Back);
+            // A Back that doesn't count here, kept for a screen nothing else is known on.
+            let mut loose_back: Option<Found> = None;
             for (b, (at, rect)) in &found {
                 let (b, at, rect) = (b, *at, *rect);
                 {
+                    if *b == Button::Back
+                        && (r.button(Button::Back).is_some()
+                            || !(furniture_bar || r.pet || bottom_right.contains(at.0, at.1)))
+                    {
+                        loose_back = loose_back.or(Some((at, rect)));
+                        continue;
+                    }
                     if (*b == Button::ConfirmRefuse && !warning)
                         || (*b == Button::GiftConfirm && !gift)
                         || (*b == Button::Masterpiece && !masterpiece)
                         || (matches!(b, Button::UpgradeGold | Button::UpgradeNext)
                             && !upgrade_dialog)
                         || (*b == Button::ExpandGold && !expand)
-                        || (*b == Button::Back
-                            && !furniture_bar
-                            && !bottom_right.contains(at.0, at.1))
                         || (warning && covered(*b))
                     {
                         continue;
@@ -5322,7 +5436,11 @@ pub mod vision {
             if r.more.is_none() && r.buttons.is_empty() {
                 r.more = story_box(c.image());
             }
-            if let Some((a, rect)) = arrow.into_inner().flatten() {
+            // (On the pet's screen a building's upgrade timer, a green up arrow, hangs in the
+            // scenery.)
+            if let Some((a, rect)) = arrow.into_inner().flatten()
+                && !r.pet
+            {
                 r.arrow = Some(a);
                 r.seen.push(("Tutorial arrow".into(), rect));
             }
@@ -5371,6 +5489,15 @@ pub mod vision {
             }
             // Only when nothing else made sense: the shop with a bigger HUD than ours.
             r.hud_too_big = r.buttons.is_empty() && !r.shop && self.big_hud.find(c).is_some();
+            // Else a Back along the bottom of a screen nothing else is known on is the way out
+            // (always safe to press: it only ever leaves a screen).
+            if !r.hud_too_big
+                && !r.recognized()
+                && let Some((at, rect)) = loose_back
+            {
+                r.buttons.push((Button::Back, at));
+                r.seen.push(("Back".into(), rect));
+            }
             r
         }
 
