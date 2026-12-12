@@ -54,6 +54,51 @@ struct Shared {
     settings: Mutex<Settings>,
     /// Bumped (with `settings` locked) on every change, so the thread notices cheaply.
     settings_rev: AtomicU64,
+    /// Where to keep the activity log and pictures of screens the bot got stuck on (see
+    /// [`record_dir`]); none for stand-in games.
+    record: Option<std::path::PathBuf>,
+}
+
+/// The folder with `activity.log` (every log line, with the time) and `screens/` (the last
+/// few screens the bot didn't recognize), next to the settings file.
+pub fn record_dir() -> std::path::PathBuf {
+    Settings::path()
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| ".".into())
+}
+
+/// The activity log is started over (the old one kept as `activity.old.log`) past this size.
+const RECORD_LOG_MAX: u64 = 2_000_000;
+/// Pictures of unrecognized screens kept, and at most one saved per this long.
+const RECORD_SCREENS: usize = 30;
+const RECORD_SCREEN_EVERY: Duration = Duration::from_secs(60);
+
+/// Seconds since 1970 as "YYYY-MM-DD HH:MM:SS" (UTC).
+fn utc_stamp(secs: u64) -> String {
+    let (days, s) = ((secs / 86_400) as i64, secs % 86_400);
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}",
+        s / 3600,
+        s / 60 % 60,
+        s % 60
+    )
+}
+
+fn unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// Lock `m` even if a panic on the bot thread poisoned it (the data is plain values, still
@@ -70,14 +115,25 @@ const PREVIEW_W: u32 = 480;
 impl Bot {
     /// Launch the game if needed and start playing with `settings`.
     pub fn start(settings: Settings) -> Self {
-        Self::start_with(settings, ShopTitans)
+        Self::start_recording(settings, ShopTitans, Some(record_dir()))
     }
 
-    /// [`Bot::start`] on another [`Game`] (tests play a stand-in).
+    /// [`Bot::start`] on another [`Game`] (tests play a stand-in). Nothing is written to disk.
     pub fn start_with(settings: Settings, game: impl Game) -> Self {
+        Self::start_recording(settings, game, None)
+    }
+
+    /// [`Bot::start_with`], keeping the activity log and pictures of unrecognized screens in
+    /// `record` (see [`record_dir`]).
+    pub fn start_recording(
+        settings: Settings,
+        game: impl Game,
+        record: Option<std::path::PathBuf>,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(Shared {
             settings: Mutex::new(settings),
+            record,
             ..Shared::default()
         });
         *lock(&shared.status) = BotStatus::LaunchingGame;
@@ -182,6 +238,7 @@ impl Ctl {
     /// Add a line to the log; a repeat of the last line becomes "line (x2)".
     fn log(&self, line: impl Into<String>) {
         let line = line.into();
+        self.write_record(&line);
         let mut log = lock(&self.shared.log);
         if let Some(last) = log.back_mut() {
             let (base, n) = match last.rsplit_once(" (x") {
@@ -197,6 +254,60 @@ impl Ctl {
             log.pop_front();
         }
         log.push_back(line);
+    }
+
+    /// Append `line` to `activity.log`, with the time. Best effort: a full disk never stops the
+    /// bot.
+    fn write_record(&self, line: &str) {
+        use std::io::Write;
+        let Some(dir) = &self.shared.record else {
+            return;
+        };
+        let path = dir.join("activity.log");
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > RECORD_LOG_MAX) {
+            let _ = std::fs::rename(&path, dir.join("activity.old.log"));
+        }
+        let _ = std::fs::create_dir_all(dir);
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let _ = writeln!(f, "{} {line}", utc_stamp(unix_secs()));
+        }
+    }
+
+    /// Keep a picture of `frame` (a screen the bot didn't recognize, or the game looking
+    /// stuck) in `screens/`, the newest [`RECORD_SCREENS`] only; logged by name.
+    fn record_screen(&self, frame: &Frame, why: &str) {
+        let Some(dir) = &self.shared.record else {
+            return;
+        };
+        let dir = dir.join("screens");
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let name = format!(
+            "{}-{why}.png",
+            utc_stamp(unix_secs()).replace([' ', ':'], "-")
+        );
+        let img = vision::Image::from_rgba(frame.width, frame.height, &frame.rgba);
+        if img.save_png(&dir.join(&name)).is_err() {
+            return;
+        }
+        self.write_record(&format!("Saved a picture of the screen: screens/{name}"));
+        let mut old: Vec<_> = std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "png"))
+            .collect();
+        old.sort();
+        let extra = old.len().saturating_sub(RECORD_SCREENS);
+        for p in &old[..extra] {
+            let _ = std::fs::remove_file(p);
+        }
     }
 
     fn stats(&self, f: impl FnOnce(&mut BotStats)) {
@@ -495,6 +606,14 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
     // The last frame read, waiting to be shown once the bot acts on it (see `publish_preview`).
     let mut staged: Option<Preview> = None;
     let mut retry: Option<SwitchRetry> = None;
+    // How big the game draws its HUD (see `vision::HUD_SIZES`); found from what reads.
+    let mut hud = 1.0;
+    // Frames in a row that made sense only at another HUD size.
+    let mut hud_votes = 0;
+    // The shop has been seen at that size (only the shop at another size switches then).
+    let mut hud_sure = false;
+    let mut last_record: Option<Instant> = None;
+    let mut circles = Circles::new();
 
     while !ctl.stopped() {
         // Settings changed in the GUI take effect now, mid-session.
@@ -565,6 +684,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
             // clocks over, so resuming never restarts a healthy game.
             stuck = Stuck::new(&settings);
             brain.paused();
+            circles = Circles::new();
             ctl.sleep(Duration::from_millis(250));
             continue;
         }
@@ -596,14 +716,27 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
         };
         let seen_at = Instant::now();
         let thumb = Thumb::new(&frame);
-        if stuck.frozen(&thumb, seen_at) || brain.wants_restart(seen_at) {
-            // Nothing on screen has moved (or made sense) for a long time: close the game and
-            // start it again (connect() relaunches it once it's gone).
+        let circling = circles.going(seen_at, &settings);
+        if circling || stuck.frozen(&thumb, seen_at) || brain.wants_restart(seen_at) {
+            // Nothing on screen has moved (or made sense) for a long time, or the bot keeps
+            // clicking without getting anywhere: close the game and start it again (connect()
+            // relaunches it once it's gone).
             ctl.set(BotStatus::Running("Restarting the game".into()));
-            ctl.log("The game looks stuck; restarting it");
+            if circling {
+                ctl.log(format!(
+                    "{} clicks in {} min without getting anything done; restarting the game",
+                    circles.clicks,
+                    seen_at.duration_since(circles.since).as_secs() / 60
+                ));
+                ctl.record_screen(&frame, "circles");
+            } else {
+                ctl.log("The game looks stuck; restarting it");
+                ctl.record_screen(&frame, "stuck");
+            }
             game.close().map_err(BotStatus::Error)?;
             screen = connect(game, ctl)?;
             stuck = Stuck::new(&settings);
+            circles = Circles::new();
             brain.restarted(Instant::now());
             (pending, last) = (None, None);
             continue;
@@ -621,6 +754,9 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                 // saying no is a reaction too); see `Brain::take_done`.
                 if !p.intent.finishes() {
                     report(ctl, p.intent, &p.why);
+                    if counts(p.intent) {
+                        circles.progress();
+                    }
                 }
                 pending = None;
             } else if seen_at.duration_since(p.sent) >= REACT_TIMEOUT {
@@ -634,10 +770,42 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
         }
 
         // read (only when the picture changed)
-        let changed = last.as_ref().is_none_or(|(t, _)| *t != thumb);
+        // (Also again when a frame made sense only at another HUD size: a still screen gets its
+        // second look.)
+        let changed = last.as_ref().is_none_or(|(t, _)| *t != thumb) || hud_votes == 1;
         let reading = if changed {
-            let canvas = Canvas::from_frame(&frame);
-            let reading = lib.read(&canvas);
+            let mut canvas = Canvas::from_frame_hud(&frame, hud);
+            let mut reading = lib.read(&canvas);
+            let other = if reading.shop {
+                None
+            } else {
+                other_hud(lib, &frame, hud, &reading)
+            };
+            // The shop at another size settles it at once. Anything else (a dialog) counts only
+            // until the shop has been seen at this size (e.g. starting on a dialog), and only on
+            // a second frame in a row, so a stray match while the screen animates never does.
+            hud_sure |= reading.shop;
+            hud_votes = match &other {
+                Some((_, r, _)) if !r.shop && !hud_sure => hud_votes + 1,
+                _ => 0,
+            };
+            if let Some((c, r, size)) = other
+                && (r.shop || hud_votes >= 2)
+            {
+                hud_votes = 0;
+                hud_sure = r.shop;
+                // The game's HUD Size setting changed (or isn't the one assumed): read it at
+                // that size from now on.
+                ctl.log(format!(
+                    "The game's HUD is {}; reading it at that size",
+                    if size > 1.0 {
+                        "set bigger than usual"
+                    } else {
+                        "back to the usual size"
+                    }
+                ));
+                (hud, canvas, reading) = (size, c, r);
+            }
             frame_id += 1;
             staged = Some(preview_of(frame_id, &canvas, &reading));
             let stable = last.as_ref().is_some_and(|(_, r)| r.same_ui(&reading));
@@ -648,6 +816,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
             unstable = 0;
             last.take().map(|(_, r)| r).unwrap_or_default()
         };
+        brain.observe(&reading);
         last = Some((thumb.clone(), reading.clone()));
         if unstable > 0 && unstable < MAX_UNSTABLE_FRAMES {
             // Buttons still moving (a dialog sliding in): look again before acting.
@@ -659,11 +828,20 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
 
         // decide
         let action = brain.decide(&reading, seen_at);
-        for note in brain.take_notes() {
+        let notes = brain.take_notes();
+        if !notes.is_empty() && last_record.is_none_or(|t| t.elapsed() >= RECORD_SCREEN_EVERY) {
+            // The bot gave up on something (a sale, a button): keep a picture of why.
+            last_record = Some(Instant::now());
+            ctl.record_screen(&frame, "gave-up");
+        }
+        for note in notes {
             ctl.log(note);
         }
         if let Some(intent) = brain.take_done() {
             report(ctl, intent, "");
+            if counts(intent) {
+                circles.progress();
+            }
         }
         let took = seen_at.elapsed();
         rate.tick(seen_at);
@@ -679,6 +857,13 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
         // act
         match action {
             Action::Click { at, why, intent } => {
+                if intent == Intent::Recover
+                    && last_record.is_none_or(|t| t.elapsed() >= RECORD_SCREEN_EVERY)
+                {
+                    // A screen nothing is known on: keep a picture, to teach the bot it later.
+                    last_record = Some(Instant::now());
+                    ctl.record_screen(&frame, "unknown");
+                }
                 ctl.set(BotStatus::Running(why.clone()));
                 // Click no faster than a person would, with a little randomness.
                 match ctl.click_gap(last_click, rng.below(1001), screen.mode()) {
@@ -693,7 +878,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                     }
                 }
                 let (x, y) = to_window(at, reading.size, &frame, &mut rng);
-                let recheck = Recheck::new(&frame, reading.size, at);
+                let recheck = Recheck::new(&frame, &reading, hud, at);
                 match press(&mut screen, ctl, (x, y), &recheck) {
                     Err(Press::Stopped) => break,
                     Err(Press::ModeChanged) => {
@@ -704,15 +889,21 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                     }
                     Err(Press::Held(e)) => {
                         // Something else is at the spot now: read the screen again, leave the
-                        // spot alone for a moment and drop any errand that led here.
-                        brain.held(at, Instant::now());
-                        ctl.log(format!("Held back a click ({why}): {e}"));
+                        // spot alone for a moment and drop any errand that led here. (Routine
+                        // while the screen animates; only gems there are worth a log line.)
+                        if e == COSTLY_HELD {
+                            brain.held(at, Instant::now());
+                            ctl.log(format!("Held back a click ({why}): {e}"));
+                        } else {
+                            brain.held_briefly(at, Instant::now());
+                        }
                         last = None;
                     }
                     Ok(()) => {
                         let now = Instant::now();
                         brain.clicked(at, now);
                         ctl.stats(|s| s.clicks += 1);
+                        circles.clicks += 1;
                         last_click = Some(now);
                         pending = Some(Pending {
                             before: thumb,
@@ -751,6 +942,30 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
         }
     }
     Ok(())
+}
+
+/// Nothing on the frame makes sense when read with the HUD at size `hud` (`reading`): if
+/// something does at another of the game's HUD sizes, that canvas, its reading and the size.
+/// (The caller switches at once for the shop, else only when it happens twice in a row.)
+fn other_hud(
+    lib: &vision::Library,
+    frame: &Frame,
+    hud: f32,
+    reading: &Reading,
+) -> Option<(Canvas, Reading, f32)> {
+    // Something else that makes sense at this size (a dialog, the city): keep it.
+    if reading.recognized() && !reading.hud_too_big {
+        return None;
+    }
+    vision::HUD_SIZES
+        .into_iter()
+        .filter(|&s| s != hud)
+        .map(|s| {
+            let c = Canvas::from_frame_hud(frame, s);
+            let r = lib.read(&c);
+            (c, r, s)
+        })
+        .find(|(_, r, _)| r.recognized())
 }
 
 /// Why [`press`] didn't click.
@@ -796,6 +1011,59 @@ fn press<W: GameWindow>(
         Err(e) if e == screen::CLICK_STALE_ERR => Err(Press::Held(held.unwrap_or(e))),
         Err(e) => Err(Press::Failed(e)),
     }
+}
+
+/// Clicks the bot keeps sending without getting anything done: a popup it closes and that
+/// comes straight back, a customer it can neither serve nor turn away. Past
+/// [`CIRCLE_CLICKS`] such clicks over [`CIRCLE_TIME`], the game is restarted (like a frozen
+/// game, and only when the "restart the game" setting is on).
+struct Circles {
+    since: Instant,
+    clicks: u32,
+}
+
+const CIRCLE_CLICKS: u32 = 30;
+const CIRCLE_TIME: Duration = Duration::from_secs(5 * 60);
+
+impl Circles {
+    fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            clicks: 0,
+        }
+    }
+
+    /// Something got done (see [`counts`]): start over.
+    fn progress(&mut self) {
+        *self = Self::new();
+    }
+
+    fn going(&self, now: Instant, settings: &Settings) -> bool {
+        settings.stuck_restart_secs > 0
+            && self.clicks >= CIRCLE_CLICKS
+            && now.duration_since(self.since) >= CIRCLE_TIME
+    }
+}
+
+/// A click the game reacted to that got something done (counted on the dashboard).
+fn counts(intent: Intent) -> bool {
+    matches!(
+        intent,
+        Intent::Sell
+            | Intent::Surcharge
+            | Intent::Discount
+            | Intent::ConfirmRefuse
+            | Intent::Gift
+            | Intent::CollectCraft
+            | Intent::StartCraft
+            | Intent::Market
+            | Intent::Collect
+            | Intent::ListOffer
+            | Intent::Claim
+            | Intent::Building
+            | Intent::QuestStart
+            | Intent::QuestCollect
+    )
 }
 
 /// Count and log a click the game reacted to.
@@ -955,22 +1223,45 @@ const RECHECK_HALF: (u32, u32) = (24, 16);
 /// label, a customer stepping by) before the click is held back.
 const RECHECK_MAX_CHANGE: f32 = 0.4;
 
+/// How far (work-space pixels) a recognized click target may have moved by the time the click
+/// is sent (a bubble bobbing, a button settling) and still be clicked.
+const RECHECK_MOVE: u32 = 12;
+/// Why a click was held back when something that spends gems is at the spot.
+const COSTLY_HELD: &str = "something priced in gems is at the click spot";
+
 /// A click target as it looked when the click was decided on. Right before the click is sent,
-/// [`Recheck::check`] looks at a fresh frame: if something else slid in at that spot (a popup,
-/// an offer) or something that spends gems is there ([`vision::costly_at`]), the click is held
-/// back and the bot reads the screen again.
+/// [`Recheck::check`] looks at a fresh frame: if what was to be clicked is no longer there (a
+/// popup slid over it, the customer left) or something that spends gems is there
+/// ([`vision::costly_at`]), the click is held back and the bot reads the screen again.
+///
+/// A recognized target (a button, a customer) is looked for again by name, so animation around
+/// it (a pulsing label, a customer walking by, the bubble bobbing) doesn't hold the click back.
+/// A spot with nothing recognized there (tapping past a screen) is compared pixel by pixel.
 pub struct Recheck {
     at: (u32, u32),
     size: (u32, u32),
+    hud: f32,
+    /// What vision saw at the spot, and where.
+    target: Option<(String, vision::Rect)>,
     patch: vision::Image,
 }
 
 impl Recheck {
-    /// `at` in the work space (`size`) of `frame`, the frame the click was decided on.
-    pub fn new(frame: &Frame, size: (u32, u32), at: (u32, u32)) -> Self {
+    /// `at` in the work space of `frame`, the frame the click was decided on, as `reading`
+    /// (read with the HUD at size `hud`) saw it.
+    pub fn new(frame: &Frame, reading: &Reading, hud: f32, at: (u32, u32)) -> Self {
+        let size = reading.size;
+        let target = reading
+            .seen
+            .iter()
+            .filter(|(_, r)| r.pad(2).contains(at.0, at.1))
+            .min_by_key(|(_, r)| r.w * r.h)
+            .cloned();
         Self {
             at,
             size,
+            hud,
+            target,
             patch: work_crop(frame, size, Self::area(at, RECHECK_HALF)),
         }
     }
@@ -986,7 +1277,23 @@ impl Recheck {
         let around = Self::area(self.at, vision::COSTLY_REACH);
         let piece = work_crop(frame, self.size, around);
         if vision::costly_at(&piece, (self.at.0 - around.x, self.at.1 - around.y)) {
-            return Err("something priced in gems is at the click spot".into());
+            return Err(COSTLY_HELD.into());
+        }
+        if let Some((label, rect)) = &self.target {
+            let r = vision::Library::get().read(&Canvas::from_frame_hud(frame, self.hud));
+            if r.size != self.size {
+                return Err("the window changed size".into());
+            }
+            let (cx, cy) = rect.center();
+            let still = r.seen.iter().any(|(l, q)| {
+                let (qx, qy) = q.center();
+                l == label && qx.abs_diff(cx) <= RECHECK_MOVE && qy.abs_diff(cy) <= RECHECK_MOVE
+            });
+            return if still {
+                Ok(())
+            } else {
+                Err(format!("{label} is no longer at the click spot"))
+            };
         }
         let now = work_crop(frame, self.size, Self::area(self.at, RECHECK_HALF));
         if (now.w, now.h) != (self.patch.w, self.patch.h) {
@@ -1214,6 +1521,9 @@ pub const DISCOUNT_BELOW_PCT: u8 = 25;
 /// Don't click the same spot again for this long unless the game reacted to the last click
 /// there (see [`Brain::reacted`]).
 const CLICK_COOLDOWN: Duration = Duration::from_secs(6);
+/// A click held back right before it was sent (the target moved away, a popup slid over it):
+/// leave that spot alone this long, enough for the screen to settle.
+const HELD_COOLDOWN: Duration = Duration::from_secs(1);
 /// Advance a tutorial text box that has no arrow after it has sat this long.
 const TEXT_ADVANCE_AFTER: Duration = Duration::from_secs(6);
 /// A customer dialog without Sell (the item is out of stock; it offers Restock instead) is
@@ -1390,6 +1700,24 @@ struct Try {
     close: Option<(u32, u32)>,
     /// When the screen after it was first looked at.
     since: Option<Instant>,
+    /// (A Sell or Accept:) the customer's dialog has been seen gone since.
+    gone: bool,
+    /// Gold showing when it was decided on: more since means a sale went through (the next
+    /// customer's dialog can take the place of the last one's with nothing in between).
+    gold: Option<u64>,
+    /// The price buttons (Surcharge, Discount) were greyed out when it was decided on: lit ones
+    /// since belong to the next customer.
+    priced: bool,
+}
+
+impl Try {
+    /// A Sell that went through though a customer's dialog still shows: the gold went up, or
+    /// the price buttons, greyed out on the customer sold to, are lit again (the next one's).
+    fn paid(&self, r: &Reading) -> bool {
+        let lit = r.button(Button::Surcharge).is_some() || r.button(Button::Discount).is_some();
+        self.intent == Intent::Sell
+            && (matches!((self.gold, r.gold), (Some(a), Some(b)) if b > a) || (self.priced && lit))
+    }
 }
 
 fn near(a: (u32, u32), b: (u32, u32)) -> bool {
@@ -1530,6 +1858,17 @@ impl Brain {
         self.recent.push((at, now));
     }
 
+    /// Like [`Brain::held`], when the target merely moved or got covered for a moment: the spot
+    /// is left alone only for [`HELD_COOLDOWN`].
+    pub fn held_briefly(&mut self, at: (u32, u32), now: Instant) {
+        self.held(at, now);
+        if let Some(last) = self.recent.last_mut() {
+            last.1 = now
+                .checked_sub(CLICK_COOLDOWN - HELD_COOLDOWN)
+                .unwrap_or(now);
+        }
+    }
+
     /// Record a click that was sent.
     pub fn clicked(&mut self, at: (u32, u32), now: Instant) {
         self.recent.push((at, now));
@@ -1553,9 +1892,34 @@ impl Brain {
                 ));
             }
         }
+        if d.intent == Intent::ConfirmRefuse {
+            // That customer is leaving; the next one (whose dialog may open straight away,
+            // without the shop showing in between) starts afresh.
+            self.next_customer();
+        }
         if d.intent.finishes() {
             self.attempt = Some(d);
         }
+    }
+
+    /// Every screen read, also the ones passed by while the screen still moves (which
+    /// [`Brain::decide`] doesn't see): note a customer's dialog going away after Sell, however
+    /// briefly, before the next customer's opens.
+    pub fn observe(&mut self, r: &Reading) {
+        if let Some(a) = &mut self.attempt
+            && (!r.selling() || a.paid(r))
+        {
+            a.gone = true;
+        }
+    }
+
+    /// The customer at the counter left (sold to, or turned away): forget what was learned
+    /// about them.
+    fn next_customer(&mut self) {
+        self.unsellable = false;
+        self.plain_price = false;
+        self.sale_tries = 0;
+        self.no_sell_since = None;
     }
 
     /// Nothing has made sense on screen for so long that the game should be restarted.
@@ -1594,8 +1958,13 @@ impl Brain {
     /// The bot is about to close something: if a bubble tap just opened it, that bubble
     /// wasn't a customer.
     fn not_a_customer(&mut self, now: Instant) {
+        self.not_a_customer_within(now, NOT_A_CUSTOMER_WITHIN);
+    }
+
+    /// [`Brain::not_a_customer`] for something opened up to `within` after the bubble tap.
+    fn not_a_customer_within(&mut self, now: Instant, within: Duration) {
         if let Some((at, t)) = self.tapped_bubble.take()
-            && now.duration_since(t) < NOT_A_CUSTOMER_WITHIN
+            && now.duration_since(t) < within
         {
             self.not_customers.push((at, now));
         }
@@ -1617,15 +1986,18 @@ impl Brain {
     fn judge(&mut self, r: &Reading, now: Instant) {
         if r.shop {
             // Back in the shop: whoever couldn't be sold to has left.
-            self.unsellable = false;
-            self.plain_price = false;
-            self.sale_tries = 0;
+            self.next_customer();
         }
         let Some(mut a) = self.attempt.take() else {
             return;
         };
         let since = *a.since.get_or_insert(now);
         let late = now.duration_since(since) >= OUTCOME_WAIT;
+        if !r.selling() || a.paid(r) {
+            // The dialog went away (a sale, or a popup over it), or the gold went up. The next
+            // customer's dialog may open right after, without the shop in between.
+            a.gone = true;
+        }
         let popup = !r.selling()
             && r.button(Button::Close)
                 .is_some_and(|x| a.close.is_none_or(|c| !near(c, x)));
@@ -1641,10 +2013,11 @@ impl Brain {
             }
             return;
         }
-        // A sale is done once its dialog is gone; a new price once its button greyed out.
+        // A sale is done once its dialog went away (whatever shows next: the shop, or the next
+        // customer's dialog); a new price once its button greyed out.
         let unsettled = !r.recognized()
             || match a.intent {
-                Intent::Sell | Intent::Gift => r.selling(),
+                Intent::Sell | Intent::Gift => !a.gone,
                 Intent::Surcharge => r.button(Button::Surcharge).is_some(),
                 Intent::Discount => r.button(Button::Discount).is_some(),
                 _ => false,
@@ -1657,6 +2030,9 @@ impl Brain {
                 self.plain_price = true;
             }
             return;
+        }
+        if matches!(a.intent, Intent::Sell | Intent::Gift) {
+            self.next_customer();
         }
         self.done = Some(a.intent);
     }
@@ -1732,6 +2108,11 @@ impl Brain {
                 intent,
                 close: r.button(Button::Close),
                 since: None,
+                gone: false,
+                gold: r.gold,
+                priced: r.button(Button::Sell).is_some()
+                    && r.button(Button::Surcharge).is_none()
+                    && r.button(Button::Discount).is_none(),
             }),
             Action::Wait(_) => None,
         };
@@ -1794,6 +2175,29 @@ impl Brain {
                 return Action::Wait("Waiting for the warning to close".into());
             }
             return click(at, why, intent);
+        }
+
+        // 1b. The guild gift's "Choose a guildmate to receive your gift!": it has no close
+        //     button, and tapping beside it does nothing, so the gift goes to the guildmate the
+        //     game picked (it costs nothing).
+        if let Some(at) = r.button(Button::GiftConfirm)
+            && !self.cooling(at, now)
+        {
+            self.errand = None;
+            return click(
+                at,
+                "Sending the guild gift (the game's only way past it, then Finish)",
+                Intent::Close,
+            );
+        }
+
+        // 1c. "MASTERPIECE!": a craft came out better. Collect it (never the upgrade beside it,
+        //     which costs gems).
+        if let Some(at) = r.button(Button::Masterpiece)
+            && !self.cooling(at, now)
+        {
+            self.errand = None;
+            return click(at, "Collecting a masterpiece", Intent::Close);
         }
 
         // 2. A customer is at the counter: sell, surcharge or discount (or turn them away
@@ -1976,7 +2380,8 @@ impl Brain {
         self.text_since = None;
 
         if r.shop {
-            return Action::Wait(format!("Waiting for customers{}", hud(r)));
+            // (Energy and level are on the dashboard; here they would flicker with every misread.)
+            return Action::Wait("Waiting for customers".into());
         }
         if r.recognized() {
             return Action::Wait("Waiting for the game".into());
@@ -1987,6 +2392,9 @@ impl Brain {
         let since = *self.unknown_since.get_or_insert(now);
         let at = harmless_spot(r.size);
         if now.duration_since(since) >= UNKNOWN_TAP_AFTER && !self.cooling(at, now) {
+            // A bubble tap that led here (e.g. the guild gift's "Choose a guildmate", whose
+            // only button gives the gift away) wasn't a customer: leave that bubble alone.
+            self.not_a_customer_within(now, NOT_A_CUSTOMER_WITHIN + UNKNOWN_TAP_AFTER);
             return click(
                 at,
                 "Tapping past a screen I don't recognize",
@@ -2078,6 +2486,16 @@ impl Brain {
                 }
                 _ => Action::Wait("Waiting to turn away a customer I can't sell to".into()),
             };
+        }
+        // Sell (or Accept) was just pressed and the game reacted (coins fly): let the dialog
+        // close rather than press again. Only if it's still there after [`OUTCOME_WAIT`] is
+        // that a press that didn't work.
+        if self.attempt.is_some_and(|a| {
+            matches!(a.intent, Intent::Sell | Intent::Gift)
+                && a.since.is_none_or(|t| now.duration_since(t) < OUTCOME_WAIT)
+        }) {
+            self.no_sell_since = None;
+            return Action::Wait("Waiting for the sale to go through".into());
         }
         // A customer bringing a free gift: take it.
         if let Some(at) = r.button(Button::Accept) {
@@ -2222,22 +2640,6 @@ fn along(a: vision::Arrow, b: &Bubble) -> bool {
     let ahead = vx * dx + vy * dy;
     let side = (vx * dy - vy * dx).abs();
     (0..200).contains(&ahead) && (side as f32) < 60.0 * b.scale
-}
-
-/// " (energy 32%, level 30)" from whatever the HUD showed.
-fn hud(r: &Reading) -> String {
-    let parts: Vec<String> = [
-        r.energy_pct.map(|e| format!("energy {e}%")),
-        r.shop_level.map(|l| format!("level {l}")),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    if parts.is_empty() {
-        String::new()
-    } else {
-        format!(" ({})", parts.join(", "))
-    }
 }
 
 pub mod vision {
@@ -2781,6 +3183,9 @@ pub mod vision {
         /// The frame at its own resolution, for reading small text.
         orig: Image,
         work: Image,
+        /// How much bigger than usual the game draws its HUD (see [`HUD_SIZES`]); the work
+        /// space is that much smaller, so the HUD in it is the size of the templates.
+        hud: f32,
         color: [std::sync::OnceLock<Plane>; LEVELS],
         gray: [std::sync::OnceLock<Plane>; LEVELS],
     }
@@ -2788,17 +3193,39 @@ pub mod vision {
     impl Canvas {
         /// Prepare a frame (any size) for searching.
         pub fn new(orig: Image) -> Self {
-            let work = orig.to_work();
+            Self::with_hud(orig, 1.0)
+        }
+
+        /// Prepare a frame from a game whose HUD is drawn `hud` times the usual size.
+        pub fn with_hud(orig: Image, hud: f32) -> Self {
+            let (w, h) = work_size(orig.w, orig.h);
+            let (w, h) = (
+                ((w as f32 / hud).round() as u32).max(1),
+                ((h as f32 / hud).round() as u32).max(1),
+            );
+            let work = if (orig.w, orig.h) == (w, h) {
+                orig.clone()
+            } else {
+                orig.resize(w, h)
+            };
             Self {
                 orig,
                 work,
+                hud,
                 color: Default::default(),
                 gray: Default::default(),
             }
         }
 
         pub fn from_frame(frame: &Frame) -> Self {
-            Self::new(Image::from_rgba(frame.width, frame.height, &frame.rgba))
+            Self::from_frame_hud(frame, 1.0)
+        }
+
+        pub fn from_frame_hud(frame: &Frame, hud: f32) -> Self {
+            Self::with_hud(
+                Image::from_rgba(frame.width, frame.height, &frame.rgba),
+                hud,
+            )
         }
 
         /// A piece of a picture that is already in work space, searched as it is.
@@ -2806,9 +3233,15 @@ pub mod vision {
             Self {
                 orig: img.clone(),
                 work: img,
+                hud: 1.0,
                 color: Default::default(),
                 gray: Default::default(),
             }
+        }
+
+        /// How much bigger than usual the HUD is taken to be (1 = the usual size).
+        pub fn hud(&self) -> f32 {
+            self.hud
         }
 
         /// The work-space image.
@@ -3103,6 +3536,13 @@ pub mod vision {
         /// "Yes" on the "Warning! You will not earn any coins... Are you sure?" dialog that
         /// Refuse opens. Only reported while that dialog's title shows.
         ConfirmRefuse,
+        /// Green "Confirm" (then "Finish") on the guild gift dialog ("Choose a guildmate to
+        /// receive your gift!"), whose only way out it is: the gift goes to the guildmate the
+        /// game picked. Only reported while that dialog's title shows.
+        GiftConfirm,
+        /// "Collect" under "MASTERPIECE!" (a craft that came out better), beside an upgrade for
+        /// gems that is never pressed. Only reported while that title shows.
+        Masterpiece,
         /// Close a dialog or menu (an X).
         Close,
         /// Back out of a selected piece of furniture (red "Back" bottom right).
@@ -3247,6 +3687,8 @@ pub mod vision {
         AboveBar,
         /// The middle two thirds, top to bottom (dialogs and the buttons along their bottoms).
         Center,
+        /// The whole window (popups whose title and buttons reach past `Center`).
+        Whole,
     }
 
     impl Zone {
@@ -3266,6 +3708,7 @@ pub mod vision {
                     280,
                 ),
                 Zone::AboveBar => Rect::new(0, 0, w, h.saturating_sub(60)),
+                Zone::Whole => Rect::new(0, 0, w, h),
                 Zone::Center => {
                     Rect::new((w / 2).saturating_sub(340), 40, 680, h.saturating_sub(80))
                 }
@@ -3320,6 +3763,11 @@ pub mod vision {
         ("tutorial_arrow", 36, 0, 66, 62),
         ("tutorial_box", 0, 77, 38, 36),
         ("warn_title", 0, 242, 72, 24),
+        ("gift_choose", 0, 639, 108, 15),
+        ("gift_confirm", 0, 654, 100, 30),
+        ("gift_finish", 0, 684, 100, 30),
+        ("masterpiece_title", 0, 714, 170, 26),
+        ("masterpiece_collect", 0, 740, 94, 24),
         ("warn_yes", 73, 242, 108, 32),
         ("shop_goals", 0, 424, 40, 38),
         ("city_quest", 41, 424, 46, 36),
@@ -3481,6 +3929,10 @@ pub mod vision {
         craft_title: Ui,
         /// The "Warning!" title of the dialog that confirms turning a customer away.
         warn_title: Ui,
+        /// "Choose a guildmate to receive your gift!" (the guild gift dialog).
+        gift_title: Ui,
+        /// "MASTERPIECE!" over a craft that came out better.
+        masterpiece_title: Ui,
         /// The item picker of a new market offer, showing equipment (its tab selected).
         offer_tab_on: Ui,
         /// The shop's City button with the game's HUD size set larger than usual.
@@ -3490,6 +3942,10 @@ pub mod vision {
 
     /// Bubbles shrink as the camera zooms out; search these sizes (1.0 = fully zoomed in).
     const BUBBLE_SCALES: [f32; 7] = [1.0, 0.85, 0.7, 0.58, 0.48, 0.4, 0.33];
+    /// The game's HUD sizes (Settings > HUD Size) coinKeeper reads: how much bigger than the
+    /// templates the HUD is drawn. Customer bubbles hang over the shop floor and keep their
+    /// size; buttons, dialogs and counters grow.
+    pub const HUD_SIZES: [f32; 2] = [1.0, 1.6];
     /// Tail template: where, relative to its top-left at scale 1, the bubble centre and tail tip are.
     const TAIL_TO_CENTER: (f32, f32) = (22.0, -40.0);
     const TAIL_TO_TIP: (f32, f32) = (22.0, 43.0);
@@ -3623,6 +4079,17 @@ pub mod vision {
                     (
                         Button::ConfirmRefuse,
                         Ui::new(&["warn_yes"], true, Zone::Middle, 0.85),
+                    ),
+                    // Green "Confirm", then "Finish", on the guild gift dialog (kept only with its
+                    // title).
+                    (
+                        Button::GiftConfirm,
+                        Ui::new(&["gift_confirm", "gift_finish"], true, Zone::Center, 0.85),
+                    ),
+                    // Purple "Collect" under "MASTERPIECE!" (kept only with its title).
+                    (
+                        Button::Masterpiece,
+                        Ui::new(&["masterpiece_collect"], true, Zone::Whole, 0.85),
                     ),
                     // The red X on dialogs and menus (crafting menu, achievements, market...).
                     (
@@ -3764,6 +4231,8 @@ pub mod vision {
                     .collect(),
                 craft_title: Ui::new(&["craft_title"], true, Zone::Middle, 0.8),
                 warn_title: Ui::new(&["warn_title"], true, Zone::Middle, 0.85),
+                gift_title: Ui::new(&["gift_choose"], false, Zone::Center, 0.85),
+                masterpiece_title: Ui::new(&["masterpiece_title"], true, Zone::AboveBar, 0.85),
                 offer_tab_on: Ui::new(&["offer_tab_on"], false, Zone::Bottom, 0.9),
                 big_hud: Ui::new(&["shop_city_big"], true, Zone::Bottom, 0.85),
                 glyphs: Glyphs::build(&[
@@ -3801,6 +4270,18 @@ pub mod vision {
                 size: c.size(),
                 ..Reading::default()
             };
+            // Bubbles (and the city's upgrade bars) hang over the world, whose size the HUD
+            // setting doesn't change: with a bigger HUD, look for them in a usual-size copy
+            // and scale what is found into this canvas.
+            let world_canvas = (c.hud != 1.0).then(|| Canvas::new(c.orig.clone()));
+            let world = world_canvas.as_ref().unwrap_or(c);
+            let k = c.hud;
+            let to_hud = |(x, y): (u32, u32)| {
+                (
+                    ((x as f32 / k).round() as u32).min(r.size.0.saturating_sub(1)),
+                    ((y as f32 / k).round() as u32).min(r.size.1.saturating_sub(1)),
+                )
+            };
             // Every search is independent: run them on a few threads, slowest first.
             let tails: Vec<OnceLock<Vec<(usize, Match)>>> =
                 self.bubbles.iter().map(|_| OnceLock::new()).collect();
@@ -3808,6 +4289,7 @@ pub mod vision {
                 self.buttons.iter().map(|_| OnceLock::new()).collect();
             let (tbox, more, arrow) = (OnceLock::new(), OnceLock::new(), OnceLock::new());
             let (title, warning, picker) = (OnceLock::new(), OnceLock::new(), OnceLock::new());
+            let (gift, masterpiece) = (OnceLock::new(), OnceLock::new());
             let (energy, level) = (OnceLock::new(), OnceLock::new());
             let (gold, gems) = (OnceLock::new(), OnceLock::new());
             let mut jobs: Vec<Box<dyn Fn() + Sync + '_>> = Vec::new();
@@ -3818,9 +4300,14 @@ pub mod vision {
             jobs.push(Box::new(|| {
                 c.plane(false, LEVELS - 1);
             }));
+            if world_canvas.is_some() {
+                jobs.push(Box::new(|| {
+                    world.plane(true, LEVELS - 1);
+                }));
+            }
             for (i, slot) in tails.iter().enumerate() {
                 jobs.push(Box::new(move || {
-                    let _ = slot.set(self.tails(c, i));
+                    let _ = slot.set(self.tails(world, k, i));
                 }));
             }
             for ((_, ui), slot) in self.buttons.iter().zip(&buttons) {
@@ -3843,6 +4330,8 @@ pub mod vision {
                 let _ = tbox.set(self.tutorial_box.find(c).is_some());
                 let _ = title.set(self.craft_title.find(c).is_some());
                 let _ = warning.set(self.warn_title.find(c).is_some());
+                let _ = gift.set(self.gift_title.find(c).is_some());
+                let _ = masterpiece.set(self.masterpiece_title.find(c).is_some());
                 let _ = picker.set(self.offer_tab_on.find(c).is_some());
                 let _ = more.set(self.more.find(c).map(|m| m.rect.center()));
             }));
@@ -3853,6 +4342,8 @@ pub mod vision {
             // (a Yes elsewhere could spend gems). That warning covers the sell dialog, whose
             // buttons then don't count.
             let warning = warning.into_inner().unwrap_or(false);
+            let gift = gift.into_inner().unwrap_or(false);
+            let masterpiece = masterpiece.into_inner().unwrap_or(false);
             let covered = |b: Button| {
                 matches!(
                     b,
@@ -3865,7 +4356,11 @@ pub mod vision {
             };
             for ((b, _), slot) in self.buttons.iter().zip(buttons) {
                 if let Some((at, rect)) = slot.into_inner().flatten() {
-                    if (*b == Button::ConfirmRefuse && !warning) || (warning && covered(*b)) {
+                    if (*b == Button::ConfirmRefuse && !warning)
+                        || (*b == Button::GiftConfirm && !gift)
+                        || (*b == Button::Masterpiece && !masterpiece)
+                        || (warning && covered(*b))
+                    {
                         continue;
                     }
                     // Quest counts only while its badge shows free parties. (Its template is the
@@ -3894,9 +4389,11 @@ pub mod vision {
                     }
                 }
             }
-            if city && let Some(bar) = complete_bars(c.image()).first() {
+            if city && let Some(bar) = complete_bars(world.image()).first() {
+                let (x, y) = to_hud((bar.x, bar.y));
+                let bar = Rect::new(x, y, (bar.w as f32 / k) as u32, (bar.h as f32 / k) as u32);
                 r.buttons.push((Button::Complete, bar.center()));
-                r.seen.push(("Complete".into(), *bar));
+                r.seen.push(("Complete".into(), bar));
             }
             r.shop = r.button(Button::City).is_some() && r.button(Button::Craft).is_some();
             r.tutorial_text = tbox.into_inner().unwrap_or(false);
@@ -3922,7 +4419,12 @@ pub mod vision {
                 let found = tails
                     .into_iter()
                     .flat_map(|t| t.into_inner().unwrap_or_default());
-                r.bubbles = self.bubbles(c, found.collect());
+                r.bubbles = self.bubbles(world, found.collect());
+                for b in &mut r.bubbles {
+                    b.center = to_hud(b.center);
+                    b.tail = to_hud(b.tail);
+                    b.scale /= k;
+                }
                 for b in &r.bubbles {
                     let half = (44.0 * b.scale) as u32;
                     let label = match b.kind {
@@ -3961,10 +4463,11 @@ pub mod vision {
         }
 
         /// Bubble tails of size `i` (see [`BUBBLE_SCALES`]).
-        fn tails(&self, c: &Canvas, i: usize) -> Vec<(usize, Match)> {
+        /// (`hud`: how much bigger than usual the bottom bar is drawn.)
+        fn tails(&self, c: &Canvas, hud: f32, i: usize) -> Vec<(usize, Match)> {
             let (w, h) = c.size();
             // Bubbles float over the shop floor, never over the bottom bar.
-            let area = Rect::new(0, 0, w, h.saturating_sub(70));
+            let area = Rect::new(0, 0, w, h.saturating_sub((70.0 * hud) as u32));
             c.find_all(&self.bubbles[i].1, area, TAIL_THRESHOLD)
                 .into_iter()
                 .map(|m| (i, m))
@@ -4531,7 +5034,9 @@ pub mod vision {
         let cur: u32 = cur[tail..].parse().ok()?;
         let max: String = max.chars().take_while(char::is_ascii_digit).collect();
         let max: u32 = max.parse().ok()?;
-        (max > 0).then(|| (cur.min(max) * 100 / max) as u8)
+        // More than the max is a misread (a stray digit, "1422/290"), not full energy: taking
+        // it for 100% would surcharge on a guess.
+        (max > 0 && cur <= max).then(|| (cur * 100 / max) as u8)
     }
 
     /// A HUD amount as the game prints it: "347", "5,697", "29.86M" (also K and B).

@@ -296,6 +296,20 @@ mod bot {
     //! - item_received_960x540: "ITEM RECEIVED!" (a gift's content) with OK at the bottom.
     //! - crafts_ready_960x540: the shop with all four crafting slots "Ready" (green slots;
     //!   the Craft badge shows "+", buying a slot with gems, which is never tapped).
+    //! - shop_big_hud_960x540: the shop with the game's HUD Size turned up (its HUD drawn 1.6
+    //!   times the usual size; bubbles keep theirs): level 30, energy 214/290, gold 30.24M, gems
+    //!   347, three customers waiting and one talking.
+    //! - offer_warning_big_hud_960x540: the same HUD size, "Warning! Katarina will return to the
+    //!   city. Are you sure?" (No, Yes) after Refuse on a customer's "special offer" to sell to the
+    //!   shop.
+    //! - offer_big_hud_960x540: that customer's offer itself ("Katarina has a special offer!",
+    //!   8 Alloy Loops for 3,600 gold) with Refuse, Buy (never pressed) and Wait.
+    //! - guild_gift_big_hud_960x540: the same HUD size, "Choose a guildmate to receive your gift!"
+    //!   (three guildmates, the first picked) with Confirm, after tapping a gift bubble.
+    //! - guild_gift_finish_big_hud_960x540: the same dialog after Confirm, with Finish.
+    //! - masterpiece_big_hud_960x540: the same HUD size, "MASTERPIECE! You've crafted an
+    //!   outstanding item!" (a Superior Black Robe) with Collect and "Upgrade to FLAWLESS" for 22
+    //!   gems (never pressed).
     //!
     //! Kept in pieces (see `PIECES`), captured at 1600x900 in Background mode:
     //! - sell_hero_960x540: a hero's sell dialog (Refuse, Sell, Wait) for a Warrior Helmet the
@@ -338,6 +352,12 @@ mod bot {
         ("sell_discounted_1280x673", 7057, 1280, 673),
         ("sell_out_of_stock_1280x673", 7730, 1280, 673),
         ("shop_958x1000", 8403, 958, 1000),
+        ("shop_big_hud_960x540", 20233, 960, 540),
+        ("offer_warning_big_hud_960x540", 20773, 960, 540),
+        ("offer_big_hud_960x540", 21313, 960, 540),
+        ("guild_gift_big_hud_960x540", 21853, 960, 540),
+        ("guild_gift_finish_big_hud_960x540", 22393, 960, 540),
+        ("masterpiece_big_hud_960x540", 22933, 960, 540),
         ("tutorial_1280x720", 9403, 1280, 720),
     ];
 
@@ -1398,8 +1418,18 @@ mod bot {
         let t0 = Instant::now();
         let mut intents = vec![];
         for n in 0..4 {
-            let now = t0 + Duration::from_secs(n);
+            let now = t0 + Duration::from_secs(6 * n);
             intents.push(act(&mut b, &dialog, now).1);
+            // Right after a Sell the game reacted to, the bot lets the dialog close rather than
+            // press again (after the third, it turns the customer away instead).
+            if n < 2 {
+                let soon = now + Duration::from_secs(1);
+                assert!(
+                    matches!(b.decide(&dialog, soon), Action::Wait(ref w) if w.contains("sale")),
+                    "pressed again at once: {:?}",
+                    b.decide(&dialog, soon)
+                );
+            }
         }
         assert_eq!(
             intents,
@@ -1407,6 +1437,48 @@ mod bot {
         );
         assert_eq!(b.take_done(), None);
         assert!(!b.take_notes().is_empty());
+    }
+
+    #[test]
+    fn a_queue_whose_dialogs_follow_each_other_is_sold_to() {
+        // Each sale's dialog makes way straight for the next customer's, with no shop seen in
+        // between; the gold going up tells the sales apart from Sell doing nothing.
+        let mut dialog = read("sell_hero_960x540.png");
+        let gold = 30_240_000;
+        let mut b = real_brain(Settings::default());
+        let t0 = Instant::now();
+        for n in 0..5u64 {
+            let now = t0 + Duration::from_secs(6 * n);
+            dialog.gold = Some(gold + 1_000 * n);
+            if n > 0 {
+                b.observe(&dialog);
+            }
+            let (_, intent) = act(&mut b, &dialog, now);
+            assert_eq!(intent, Intent::Sell, "customer {n}");
+            if n > 0 {
+                assert_eq!(b.take_done(), Some(Intent::Sell), "customer {n}");
+            }
+        }
+        assert!(b.take_notes().is_empty(), "{:?}", b.take_notes());
+
+        // Gold too rounded to show a sale (30.24M), but the price buttons: greyed out on the
+        // customer just discounted, lit on the next one's dialog.
+        let spent = read("sell_discounted_1280x673.png");
+        let mut fresh = read("sell_1280x673.png");
+        fresh.gold = spent.gold;
+        assert!(fresh.button(Button::Surcharge).is_some());
+        assert!(fresh.button(Button::Surcharge).is_some());
+        let mut b = real_brain(Settings::default());
+        let t0 = Instant::now();
+        assert_eq!(act(&mut b, &spent, t0).1, Intent::Sell);
+        let soon = t0 + Duration::from_secs(1);
+        b.observe(&fresh);
+        let next = b.decide(&fresh, soon);
+        assert_eq!(b.take_done(), Some(Intent::Sell));
+        assert!(
+            !matches!(next, Action::Wait(ref w) if w.contains("sale")),
+            "{next:?}"
+        );
     }
 
     #[test]
@@ -1538,6 +1610,8 @@ mod bot {
         assert_eq!(parse_energy("290/290"), Some(100));
         assert_eq!(parse_energy("1?8/290"), None);
         assert_eq!(parse_energy("118"), None);
+        // A stray digit read into the number is a misread, not full energy.
+        assert_eq!(parse_energy("1422/290"), None);
     }
 
     #[test]
@@ -2045,7 +2119,7 @@ mod bot {
                 .collect(),
         };
         let at = (384, 238);
-        let check = Recheck::new(&frame(&img), (960, 540), at);
+        let check = Recheck::new(&frame(&img), &read("goals_claim_960x540.png"), 1.0, at);
         assert_eq!(check.check(&frame(&img)), Ok(()));
         // A popup slid over the spot.
         let mut covered = img.clone();
@@ -2063,6 +2137,33 @@ mod bot {
             }
         }
         assert!(check.check(&frame(&gems)).is_err());
+
+        // A customer's bubble bobbing a few pixels between deciding and clicking is still that
+        // customer; the bubble gone (they walked off, a dialog opened) is not.
+        let shop = Canvas::new(fixture("shop_958x1000.png"));
+        let img = shop.image().clone();
+        let r = Library::get().read(&shop);
+        let b = r
+            .bubbles
+            .iter()
+            .find(|b| b.kind != BubbleKind::Talk)
+            .expect("a customer");
+        let check = Recheck::new(&frame(&img), &r, 1.0, b.center);
+        let mut bobbed = img.clone();
+        for y in 0..img.h {
+            for x in 0..img.w {
+                bobbed.px[(y * img.w + x) as usize] = img.get(x, y.saturating_sub(4));
+            }
+        }
+        assert_eq!(check.check(&frame(&bobbed)), Ok(()));
+        let mut gone = img.clone();
+        let half = (44.0 * b.scale) as u32 + 6;
+        for y in b.center.1.saturating_sub(half)..b.center.1 + half + 30 {
+            for x in b.center.0.saturating_sub(half)..b.center.0 + half {
+                gone.px[(y * img.w + x) as usize] = [120, 70, 40];
+            }
+        }
+        assert!(check.check(&frame(&gone)).is_err());
     }
 
     #[test]
@@ -2086,8 +2187,117 @@ mod bot {
             .iter()
             .map(|s| s.0)
             .chain(PIECES.iter().map(|p| p.0));
-        for name in names.filter(|n| *n != "big_hud_960x540") {
+        for name in names.filter(|n| !n.contains("big_hud")) {
             assert!(!read(name).hud_too_big, "{name}");
+        }
+    }
+
+    #[test]
+    fn reads_the_shop_with_a_bigger_hud() {
+        let big = vision::HUD_SIZES[1];
+        // Read as if the HUD were the usual size: nothing of ours, only the bigger-HUD sign.
+        let usual = read("shop_big_hud_960x540.png");
+        assert!(!usual.shop && usual.hud_too_big);
+        // Read at its own size: the shop, its counters, and the customers in the right places.
+        let c = Canvas::with_hud(fixture("shop_big_hud_960x540"), big);
+        assert_eq!(c.hud(), big);
+        let r = Library::get().read(&c);
+        assert!(r.shop, "{:?}", r.buttons);
+        assert!(!r.hud_too_big);
+        assert_eq!(r.size, (600, 338));
+        assert_eq!(
+            (r.shop_level, r.energy_pct, r.gold, r.gems),
+            (Some(30), Some(73), Some(30_240_000), Some(347))
+        );
+        let customers: Vec<_> = r
+            .bubbles
+            .iter()
+            .filter(|b| b.kind != BubbleKind::Talk)
+            .collect();
+        assert_eq!(customers.len(), 3, "{:?}", r.bubbles);
+        // The front customer (screen pixels 850, 380 of 1600x900) is served first.
+        let (at, why) = clicked(real_brain(Settings::default()).decide(&r, Instant::now()));
+        assert!(why.contains("customer"), "{why}");
+        let (x, y) = (at.0 * 1600 / r.size.0, at.1 * 900 / r.size.1);
+        assert!(x.abs_diff(850) < 40 && y.abs_diff(380) < 40, "{x},{y}");
+
+        // Its dialogs too: the warning after turning a customer away, with Yes (1600x900
+        // pixels 968, 632) and No (630, 632). A warning the bot didn't cause gets No.
+        let c = Canvas::with_hud(fixture("offer_warning_big_hud_960x540"), big);
+        let r = Library::get().read(&c);
+        let yes = r
+            .button(Button::ConfirmRefuse)
+            .expect("Yes under the Warning! title");
+        let px = |p: (u32, u32)| (p.0 * 1600 / r.size.0, p.1 * 900 / r.size.1);
+        assert!(near(px(yes), (968, 632), 30), "{:?}", px(yes));
+        let (at, why) = clicked(real_brain(Settings::default()).decide(&r, Instant::now()));
+        assert!(why.contains("No"), "{why}");
+        assert!(near(px(at), (630, 632), 40), "{:?}", px(at));
+
+        // The guild gift's "Choose a guildmate", which nothing but Confirm (800, 730) leaves,
+        // and then Finish in the same place.
+        for name in [
+            "guild_gift_big_hud_960x540",
+            "guild_gift_finish_big_hud_960x540",
+        ] {
+            let c = Canvas::with_hud(fixture(name), big);
+            let r = Library::get().read(&c);
+            let (at, why) = clicked(real_brain(Settings::default()).decide(&r, Instant::now()));
+            assert!(why.contains("guild gift"), "{name}: {why}");
+            assert!(near(px(at), (800, 730), 30), "{name}: {:?}", px(at));
+        }
+
+        // "MASTERPIECE!": Collect (600, 800), never the gem upgrade right of it, and the
+        // last look before clicking doesn't take Collect for something costly.
+        let img = fixture("masterpiece_big_hud_960x540");
+        let r = Library::get().read(&Canvas::with_hud(img.clone(), big));
+        let (at, why) = clicked(real_brain(Settings::default()).decide(&r, Instant::now()));
+        assert!(why.contains("masterpiece"), "{why}");
+        assert!(near(px(at), (600, 800), 30), "{:?}", px(at));
+        let frame = Frame {
+            width: img.w,
+            height: img.h,
+            rgba: img
+                .px
+                .iter()
+                .flat_map(|p| [p[0], p[1], p[2], 255])
+                .collect(),
+        };
+        let check = coinkeeper::bot::Recheck::new(&frame, &r, big, at);
+        assert_eq!(check.check(&frame), Ok(()));
+        // A click on the upgrade (1000, 800) would be held back.
+        let upgrade = (1000 * r.size.0 / 1600, 800 * r.size.1 / 900);
+        let check = coinkeeper::bot::Recheck::new(&frame, &r, big, upgrade);
+        let held = check.check(&frame).unwrap_err();
+        assert!(held.contains("gems"), "{held}");
+    }
+
+    #[test]
+    fn masterpiece_collect_counts_only_under_its_title() {
+        let names = SCREENS
+            .iter()
+            .map(|s| s.0)
+            .chain(PIECES.iter().map(|p| p.0));
+        for name in names.filter(|n| !n.starts_with("masterpiece")) {
+            for hud in vision::HUD_SIZES {
+                let r = Library::get().read(&Canvas::with_hud(fixture(name), hud));
+                assert!(r.button(Button::Masterpiece).is_none(), "{name} at {hud}");
+            }
+        }
+    }
+
+    #[test]
+    fn gift_confirm_counts_only_under_its_title() {
+        // Green buttons elsewhere are never taken for the gift's Confirm.
+        let names = SCREENS
+            .iter()
+            .map(|s| s.0)
+            .chain(PIECES.iter().map(|p| p.0));
+        for name in names.filter(|n| !n.starts_with("guild_gift")) {
+            for hud in vision::HUD_SIZES {
+                let r = Library::get().read(&Canvas::with_hud(fixture(name), hud));
+                assert!(r.button(Button::GiftConfirm).is_none(), "{name} at {hud}");
+            }
         }
     }
 
@@ -2488,6 +2698,118 @@ mod live_settings {
                 .any(|l| l.starts_with("The game won't make that sale")),
             "{log:?}"
         );
+        bot.stop();
+    }
+
+    #[test]
+    fn keeps_a_log_file_and_pictures_of_unknown_screens() {
+        let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("record");
+        let _ = std::fs::remove_dir_all(&dir);
+        // A screen nothing is known on.
+        let fake = FakeGame::script_of(vec![Frame {
+            width: 960,
+            height: 540,
+            rgba: [90u8, 60, 120, 255].repeat(960 * 540),
+        }]);
+        let bot = Bot::start_recording(quick(), fake.clone(), Some(dir.clone()));
+        let shots = || {
+            std::fs::read_dir(dir.join("screens"))
+                .map(|d| d.flatten().count())
+                .unwrap_or(0)
+        };
+        wait_for("a picture of the unknown screen", || shots() >= 1);
+        bot.stop();
+        let log = std::fs::read_to_string(dir.join("activity.log")).unwrap();
+        let first = log.lines().next().unwrap();
+        // "YYYY-MM-DD HH:MM:SS Watching Shop Titans"
+        assert_eq!(&first[4..5], "-", "{first}");
+        assert!(first.ends_with(" Watching Shop Titans"), "{first}");
+        assert!(
+            log.contains("Saved a picture of the screen: screens/"),
+            "{log}"
+        );
+        assert_eq!(shots(), 1, "at most one picture a minute");
+    }
+
+    #[test]
+    fn serves_a_queue_of_customers_without_turning_any_away() {
+        // After each Sell the next customer's dialog opens straight away (the shop never shows
+        // in between): every one is a sale, counted, and nobody is turned away.
+        let fake = FakeGame::showing("sell_1280x673");
+        let bot = Bot::start_with(quick(), fake.clone());
+        wait_for("four sales", || bot.stats().customers_served >= 4);
+        let st = bot.stats();
+        assert_eq!(st.refused, 0, "{:?}", bot.log());
+        assert!(
+            !bot.log().iter().any(|l| l.contains("turning")),
+            "{:?}",
+            bot.log()
+        );
+        bot.stop();
+    }
+
+    #[test]
+    fn the_customer_after_a_refused_sale_is_served() {
+        // A customer the game won't sell to is turned away; the next one, whose dialog opens
+        // right after, is sold to.
+        let fake = FakeGame::script(&[
+            "sell_hero_960x540",
+            "missing_requirements_960x540",
+            "sell_hero_960x540",
+            "refuse_warning_1600x900",
+            "sell_1280x673",
+            "craft_running_1280x673",
+        ]);
+        let bot = Bot::start_with(quick(), fake.clone());
+        wait_for("a sale", || bot.stats().customers_served >= 1);
+        let log = bot.log();
+        let turned = log.iter().position(|l| l == "Turned a customer away");
+        let sold = log.iter().position(|l| l == "Sold to a customer");
+        assert!(turned.is_some() && turned < sold, "{log:?}");
+        assert_eq!(bot.stats().refused, 1, "{log:?}");
+        bot.stop();
+    }
+
+    #[test]
+    fn plays_on_when_the_game_hud_is_bigger() {
+        // The game's HUD Size turned up: the bot reads it at that size and serves the customers
+        // instead of waiting for the setting to change back.
+        let fake = FakeGame::showing("shop_big_hud_960x540");
+        let bot = Bot::start_with(quick(), fake.clone());
+        wait_for("a customer tapped", || !fake.seen().clicks.is_empty());
+        let log = bot.log();
+        assert!(
+            log.iter().any(|l| l.contains("HUD is set bigger")),
+            "{log:?}"
+        );
+        assert!(
+            !matches!(bot.status(), BotStatus::Running(s) if s.contains("HUD Size")),
+            "{:?}",
+            bot.status()
+        );
+        bot.stop();
+    }
+
+    #[test]
+    fn turns_away_a_seller_with_a_bigger_hud_from_a_cold_start() {
+        // The bot starts on a customer's offer to sell to the shop, with the game's HUD turned
+        // up: it finds the HUD size from the dialog alone, turns the customer away (never Buy)
+        // and confirms its own warning, then carries on in the shop.
+        let fake = FakeGame::script(&[
+            "offer_big_hud_960x540",
+            "offer_warning_big_hud_960x540",
+            "shop_big_hud_960x540",
+        ]);
+        let bot = Bot::start_with(quick(), fake.clone());
+        wait_for("the seller turned away", || bot.stats().refused >= 1);
+        let log = bot.log();
+        assert!(
+            log.iter().any(|l| l.contains("HUD is set bigger")),
+            "{log:?}"
+        );
+        // Refuse, Yes (and perhaps already a customer in the shop): nothing in between, no taps
+        // past an unknown screen, no Buy.
+        assert!(fake.seen().clicks.len() <= 3, "{log:?}");
         bot.stop();
     }
 
