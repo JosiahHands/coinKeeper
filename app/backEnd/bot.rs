@@ -800,8 +800,8 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                 Ok(()) => true,
                 Err(Some(hold)) => {
                     ctl.log(format!(
-                        "Restarting the game came back to this same screen; trying again in {} \
-                         min (meanwhile looking for a way out)",
+                        "Restarting the game got nothing done; restarting again in {} min \
+                         (meanwhile looking for a way out)",
                         hold.as_secs() / 60
                     ));
                     ctl.record_screen(&frame, "stuck-again");
@@ -1204,15 +1204,20 @@ impl Circles {
     }
 }
 
-/// Game restarts that came back to the screen they were meant to get past (one the bot can't
-/// leave and the game reopens on). Restarting again straight away would loop: one night it
-/// restarted every two minutes for hours. Each such repeat waits twice as long before the next
-/// restart, from [`RESTART_HOLD_FIRST`] up to [`RESTART_HOLD_MAX`]; meanwhile the bot keeps
-/// looking for a way out. Getting something done starts over.
+/// Game restarts that got nothing done (the restarted game came back to the same screen, or
+/// to another one the bot can't get past either). Restarting again straight away would loop:
+/// one night it restarted every two minutes for hours on one screen. After a restart that
+/// achieved nothing, the same screen, or a second fruitless restart in a row whatever the
+/// screen, waits before the next one: from [`RESTART_HOLD_FIRST`], twice as long each time, up
+/// to [`RESTART_HOLD_MAX`]. Meanwhile the bot keeps looking for a way out. A new screen gets
+/// one restart of its own even during a hold. Getting something done starts over (the caller
+/// replaces it with a fresh one).
 #[derive(Default)]
 pub struct Restarts {
     /// The screen the last restart was meant to get past.
     last: Option<Thumb>,
+    /// Restarts since anything got done.
+    fruitless: u32,
     hold: Duration,
     until: Option<Instant>,
 }
@@ -1224,17 +1229,22 @@ impl Restarts {
     /// A restart is due on `screen`: `Ok` to restart now. Else not yet: `Err(Some(wait))` as
     /// a hold of `wait` begins, `Err(None)` while it lasts.
     pub fn allow(&mut self, screen: &Thumb, now: Instant) -> Result<(), Option<Duration>> {
-        if let Some(until) = self.until {
-            if now < until {
-                return Err(None);
-            }
-            // Held long enough: restart again (and hold longer if that comes back here too).
-            self.until = None;
-        } else if self
+        let same = self
             .last
             .as_ref()
-            .is_some_and(|last| !screen.reacted(last, (0.5, 0.5)))
-        {
+            .is_some_and(|last| !screen.reacted(last, (0.5, 0.5)));
+        let held_out = match self.until.take() {
+            Some(until) if now < until => {
+                if same || self.fruitless >= 2 {
+                    self.until = Some(until);
+                    return Err(None);
+                }
+                false
+            }
+            Some(_) => true,
+            None => false,
+        };
+        if !held_out && self.fruitless >= 1 && (same || self.fruitless >= 2) {
             self.hold = if self.hold.is_zero() {
                 RESTART_HOLD_FIRST
             } else {
@@ -1243,6 +1253,7 @@ impl Restarts {
             self.until = Some(now + self.hold);
             return Err(Some(self.hold));
         }
+        self.fruitless += 1;
         self.last = Some(screen.clone());
         Ok(())
     }
@@ -1982,8 +1993,6 @@ const RETRY_EVERY: Duration = Duration::from_secs(30);
 /// A bubble tapped as a customer that opened something the bot only closes (the shopkeeper's
 /// achievement medal opens Achievements) is not a customer: skip that spot for this long.
 const NOT_A_CUSTOMER_FOR: Duration = Duration::from_secs(5 * 60);
-/// ...or this long when it was the shop's pet (its screen only ever has to be left).
-const PET_NOT_A_CUSTOMER_FOR: Duration = Duration::from_secs(60 * 60);
 /// ...when that close comes this soon after the tap.
 const NOT_A_CUSTOMER_WITHIN: Duration = Duration::from_secs(6);
 /// A click meant to get something done ([`Intent::finishes`]) whose screen after it doesn't
@@ -2268,7 +2277,7 @@ pub struct Brain {
     errand_undo: Option<usize>,
     /// The bubble last tapped as a customer, and when.
     tapped_bubble: Option<((u32, u32), Instant)>,
-    /// Bubbles that turned out not to be customers, and until when to leave them alone.
+    /// Bubbles that turned out not to be customers, and when that was found.
     not_customers: Vec<((u32, u32), Instant)>,
     /// Since when nothing on screen has been recognized.
     unknown_since: Option<Instant>,
@@ -2527,15 +2536,10 @@ impl Brain {
 
     /// [`Brain::not_a_customer`] for something opened up to `within` after the bubble tap.
     fn not_a_customer_within(&mut self, now: Instant, within: Duration) {
-        self.not_a_customer_for(now, within, NOT_A_CUSTOMER_FOR);
-    }
-
-    /// ...and leave that bubble alone for `for_`.
-    fn not_a_customer_for(&mut self, now: Instant, within: Duration, for_: Duration) {
         if let Some((at, t)) = self.tapped_bubble.take()
             && now.duration_since(t) < within
         {
-            self.not_customers.push((at, now + for_));
+            self.not_customers.push((at, now));
         }
     }
 
@@ -2790,19 +2794,15 @@ impl Brain {
             return click(at, "Collecting a masterpiece", Intent::Close);
         }
 
-        // 1d. The pet's screen (the shop's pet, tapped as if it were a customer): back out, and
-        //     leave that spot alone for a long while. Before the tutorial's arrows: the scenery
-        //     behind the pet has green arrows of its own.
+        // 1d. The pet's screen (the shop's pet, tapped as if it were a customer): back out (that
+        //     spot is then skipped like any bubble that opened something else). Before the
+        //     tutorial's arrows: the scenery behind the pet has green arrows of its own.
         if r.pet
             && let Some(at) = r.button(Button::Back)
             && !self.cooling(at, now)
         {
             self.errand = None;
-            self.not_a_customer_for(
-                now,
-                NOT_A_CUSTOMER_WITHIN + UNKNOWN_TAP_AFTER,
-                PET_NOT_A_CUSTOMER_FOR,
-            );
+            self.not_a_customer_within(now, NOT_A_CUSTOMER_WITHIN + UNKNOWN_TAP_AFTER);
             return click(at, "Leaving the pet's screen", Intent::Close);
         }
 
@@ -2893,7 +2893,8 @@ impl Brain {
                     waiting.len()
                 ));
             }
-            self.not_customers.retain(|&(_, until)| now < until);
+            self.not_customers
+                .retain(|&(_, t)| now.duration_since(t) < NOT_A_CUSTOMER_FOR);
             let customer = |b: &Bubble| {
                 !self
                     .not_customers
@@ -2967,18 +2968,12 @@ impl Brain {
             return click(at, "Closing a dialog", Intent::Close);
         }
 
-        // 8b. A piece of furniture got selected (its Back / Edit bar shows), or a screen with
-        //     only a Back the bot knows: back out.
+        // 8b. A piece of furniture got selected (its Back / Edit bar shows): back out.
         if let Some(at) = r.button(Button::Back)
             && !self.cooling(at, now)
         {
             self.not_a_customer(now);
-            let why = if r.button(Button::FurnitureUpgrade).is_some() {
-                "Leaving the furniture menu"
-            } else {
-                "Backing out of a screen (its Back button)"
-            };
-            return click(at, why, Intent::Close);
+            return click(at, "Leaving the furniture menu", Intent::Close);
         }
         if let Some(at) = r.button(Button::MenuClose)
             && !self.cooling(at, now)
@@ -3017,6 +3012,18 @@ impl Brain {
         // 10. A screen nothing is known on (loading, a reward to tap away, a new popup): after
         //     a while tap a harmless spot; much later, restart the game.
         let since = *self.unknown_since.get_or_insert(now);
+        // Its Back first, if it shows one (and that didn't just do nothing).
+        if now.duration_since(since) >= UNKNOWN_TAP_AFTER
+            && let Some(at) = r.back_out
+            && !self.cooling(at, now)
+        {
+            self.not_a_customer_within(now, NOT_A_CUSTOMER_WITHIN + UNKNOWN_TAP_AFTER);
+            return click(
+                at,
+                "Backing out of a screen I don't recognize (its Back button)",
+                Intent::Recover,
+            );
+        }
         let at = harmless_spot(r.size);
         if now.duration_since(since) >= UNKNOWN_TAP_AFTER && !self.cooling(at, now) {
             // A bubble tap that led here (e.g. the guild gift's "Choose a guildmate", whose
@@ -4561,6 +4568,9 @@ pub mod vision {
         pub upgrade_finished: bool,
         /// The pet's screen (Back, Customize, Pedigree, Feed along the bottom): only left.
         pub pet: bool,
+        /// A Back along the bottom of a screen nothing else is recognized on (which this
+        /// doesn't make recognized): tried before tapping past it.
+        pub back_out: Option<(u32, u32)>,
         /// Everything recognized, labelled, for the GUI's live view.
         pub seen: Vec<(String, Rect)>,
     }
@@ -5627,13 +5637,14 @@ pub mod vision {
             }
             // Only when nothing else made sense: the shop with a bigger HUD than ours.
             r.hud_too_big = r.buttons.is_empty() && !r.shop && self.big_hud.find(c).is_some();
-            // Else a Back along the bottom of a screen nothing else is known on is the way out
-            // (always safe to press: it only ever leaves a screen).
+            // Else a Back along the bottom of a screen nothing else is known on: a way out to
+            // try (always safe to press: it only ever leaves a screen). Not a recognized screen:
+            // if it does nothing, the bot still taps past and restarts as on any unknown one.
             if !r.hud_too_big
                 && !r.recognized()
                 && let Some((at, rect)) = loose_back
             {
-                r.buttons.push((Button::Back, at));
+                r.back_out = Some(at);
                 r.seen.push(("Back".into(), rect));
             }
             r

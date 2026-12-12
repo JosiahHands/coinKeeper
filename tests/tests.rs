@@ -3263,12 +3263,11 @@ mod bot {
         let (_, why) = clicked(b.decide(&pet, t0 + Duration::from_secs(2)));
         assert!(why.contains("pet"), "{why}");
         b.reacted(first);
-        // Not five minutes, as for other bubbles that open something else: an hour.
-        for mins in [1, 10, 50] {
-            let a = b.decide(&shop, t0 + Duration::from_secs(mins * 60));
-            if let Action::Click { at, .. } = a {
-                assert!(!near(at, first, 30), "tapped it again after {mins} min");
-            }
+        // Like any bubble that opened something else, left alone for a while (not for long:
+        // a real customer may stand there next).
+        let a = b.decide(&shop, t0 + Duration::from_secs(60));
+        if let Action::Click { at, .. } = a {
+            assert!(!near(at, first, 30), "tapped it again at once");
         }
     }
 
@@ -3286,8 +3285,9 @@ mod bot {
 
     #[test]
     fn backs_out_of_a_screen_where_only_a_back_button_is_known() {
-        // The pet screen with its Feed button painted over: nothing on it is known but Back,
-        // which is pressed instead of tapping the top of the screen in vain.
+        // The pet screen with its Feed button painted over: nothing on it is known but Back. It
+        // stays an unknown screen (so the bot still taps past it and restarts if that fails),
+        // whose Back is tried first.
         let mut img = fixture("pet_view_big_hud_960x540");
         for y in 420..540 {
             for x in 850..960 {
@@ -3295,33 +3295,214 @@ mod bot {
             }
         }
         let r = Library::get().read(&Canvas::with_hud(img, vision::HUD_SIZES[1]));
-        assert!(!r.pet);
-        let back = r.button(Button::Back).expect("Back");
-        assert_eq!(r.buttons.len(), 1, "{:?}", r.buttons);
+        assert!(!r.pet && !r.recognized(), "{:?}", r.buttons);
+        let back = r.back_out.expect("Back");
         assert!(
             near(px_of(&r, back), (1040, 805), 30),
             "{:?}",
             px_of(&r, back)
         );
-        let (at, why) = clicked(real_brain(Settings::default()).decide(&r, Instant::now()));
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let mut b = real_brain(Settings::default());
+        assert!(matches!(b.decide(&r, t0), Action::Wait(_)));
+        let (at, why) = clicked(b.decide(&r, s(9)));
         assert_eq!(at, back);
         assert!(why.contains("Back"), "{why}");
+        // It did nothing: tap past the screen while it cools down (the two take turns), and
+        // restart the game in the end.
+        b.clicked(at, s(9));
+        let (at, why) = clicked(b.decide(&r, s(12)));
+        assert_ne!(at, back);
+        assert!(why.contains("Tapping past"), "{why}");
+        assert!(b.wants_restart(s(121)));
     }
 
+    /// What v0.3.0 read on every screenshot (`name hud | buttons`, sorted), so the new screens'
+    /// buttons can't have changed what the bot sees anywhere else.
+    const V030_BUTTONS: &str = "\
+city_958x1000 1 | Complete@385,125 Market@453,904 Quest@854,828 Shop@333,906
+city_958x1000 1.6 |
+city_market_1280x673 1 | Complete@477,113 Market@142,475 Quest@902,474 Shop@29,475
+city_market_1280x673 1.6 |
+craft_menu_1280x673 1 | Close@941,61 CraftAgain@52,364
+craft_menu_1280x673 1.6 | Close@588,38
+craft_ready_1280x673 1 | City@29,475 CollectCraft@846,477 Craft@909,476 Design@252,482 Goals@142,480
+craft_ready_1280x673 1.6 |
+craft_ready_pulse_1280x673 1 | City@29,475 CollectCraft@846,477 Craft@909,476 Design@252,482 Goals@142,480
+craft_ready_pulse_1280x673 1.6 |
+craft_running_1280x673 1 | City@29,475 Craft@909,476 Design@252,482 Goals@142,480
+craft_running_1280x673 1.6 |
+crafts_ready_960x540 1 | City@29,507 CollectCraft@840,511 Craft@902,508 Design@250,514 Goals@141,512
+crafts_ready_960x540 1.6 |
+dialog_1280x673 1 |
+dialog_1280x673 1.6 |
+furniture_960x540 1 | Back@864,507
+furniture_960x540 1.6 |
+gift_960x540 1 | Accept@611,347 Refuse@316,346
+gift_960x540 1.6 |
+inventory_1600x900 1 | Close@934,61 OfferItem@52,431
+inventory_1600x900 1.6 |
+item_received_960x540 1 | Continue@480,510
+item_received_960x540 1.6 |
+market_1280x673 1 | Close@613,150 ExpandPlot@383,248 MarketSlot@383,329
+market_1280x673 1.6 |
+pass_popup_1280x673 1 | Close@670,145
+pass_popup_1280x673 1.6 | Close@419,90
+refuse_warning_1600x900 1 | ConfirmRefuse@544,338
+refuse_warning_1600x900 1.6 |
+reward_960x540 1 | Continue@480,506
+reward_960x540 1.6 |
+story_960x540 1 |
+story_960x540 1.6 |
+sell_1280x673 1 | Discount@610,209 Refuse@318,319 Sell@605,319 Surcharge@639,263
+sell_1280x673 1.6 |
+sell_discounted_1280x673 1 | Refuse@318,319 Sell@605,319
+sell_discounted_1280x673 1.6 |
+sell_out_of_stock_1280x673 1 | Refuse@318,319
+sell_out_of_stock_1280x673 1.6 |
+shop_958x1000 1 | City@333,906 Craft@861,830 Design@571,911 Goals@452,909
+shop_958x1000 1.6 |
+shop_big_hud_960x540 1 |
+shop_big_hud_960x540 1.6 | City@29,305 Craft@542,306 Design@250,312 Goals@141,310
+offer_warning_big_hud_960x540 1 |
+offer_warning_big_hud_960x540 1.6 | ConfirmRefuse@364,237
+offer_big_hud_960x540 1 |
+offer_big_hud_960x540 1.6 | Refuse@136,245
+guild_gift_big_hud_960x540 1 |
+guild_gift_big_hud_960x540 1.6 | GiftConfirm@300,274
+guild_gift_finish_big_hud_960x540 1 |
+guild_gift_finish_big_hud_960x540 1.6 | GiftConfirm@300,274
+masterpiece_big_hud_960x540 1 |
+masterpiece_big_hud_960x540 1.6 | Masterpiece@225,301
+upgrade_rack_big_hud_960x540 1 |
+upgrade_rack_big_hud_960x540 1.6 | Close@571,58 UpgradeGold@371,282 UpgradeNext@243,171
+upgrade_bin_big_hud_960x540 1 |
+upgrade_bin_big_hud_960x540 1.6 | Close@571,58 UpgradeGold@371,282 UpgradeNext@243,171
+expand_shop_big_hud_960x540 1 |
+expand_shop_big_hud_960x540 1.6 | Close@429,85 ExpandGold@231,258 GoBack@300,304
+upgrade_busy_big_hud_960x540 1 |
+upgrade_busy_big_hud_960x540 1.6 | Close@429,108
+upgrade_running_big_hud_960x540 1 |
+upgrade_running_big_hud_960x540 1.6 | Close@449,57
+upgrade_finished_big_hud_960x540 1 |
+upgrade_finished_big_hud_960x540 1.6 | Continue@300,308
+upgrade_complete_shop_big_hud_960x540 1 |
+upgrade_complete_shop_big_hud_960x540 1.6 | City@29,305 CollectCraft@480,309 Craft@542,306 Design@250,312 FurnitureComplete@304,84 Goals@141,310
+design_big_hud_960x540 1 |
+design_big_hud_960x540 1.6 | DesignDone@301,304 EditShop@566,313
+edit_shop_big_hud_960x540 1 |
+edit_shop_big_hud_960x540 1.6 | ExpandPlot@203,120 GoBack@300,304
+furniture_bar_big_hud_960x540 1 |
+furniture_bar_big_hud_960x540 1.6 | Back@323,305 FurnitureUpgrade@444,303
+game_menu_big_hud_960x540 1 |
+game_menu_big_hud_960x540 1.6 | MenuClose@575,18
+quest_explore_big_hud_960x540 1 |
+quest_explore_big_hud_960x540 1.6 | Close@583,21 Explore@469,297
+sell_arrows_big_hud_960x540 1 |
+sell_arrows_big_hud_960x540 1.6 | Refuse@137,245
+pet_view_big_hud_960x540 1 |
+pet_view_big_hud_960x540 1.6 |
+hero_level_up_big_hud_960x540 1 |
+hero_level_up_big_hud_960x540 1.6 |
+steam_error_960x540 1 |
+steam_error_960x540 1.6 | Close@429,108
+tutorial_1280x720 1 | City@29,507 Craft@902,508 Design@250,514 Goals@141,512
+tutorial_1280x720 1.6 |
+achievements_960x540 1 | ClaimReward@379,255 Close@625,160
+achievements_960x540 1.6 |
+building_invest_960x540 1 | Close@751,163
+building_invest_960x540 1.6 |
+building_levelup_960x540 1 | Continue@594,396
+building_levelup_960x540 1.6 |
+city_quest_ready_960x540 1 | CollectQuest@840,511 Market@141,507 Shop@29,507
+city_quest_ready_960x540 1.6 |
+goals_claim_960x540 1 | ClaimReward@384,238 Close@607,156
+goals_claim_960x540 1.6 |
+market_create_960x540 1 | Close@614,163 CreateOffer@415,227
+market_create_960x540 1.6 |
+offer_confirm_960x540 1 | Close@614,163 Confirm@543,378
+offer_confirm_960x540 1.6 |
+offer_items_960x540 1 | Close@934,61 OfferItem@52,431
+offer_items_960x540 1.6 |
+offer_quantity_960x540 1 | Close@614,163 Next@543,378
+offer_quantity_960x540 1.6 |
+quest_areas_960x540 1 | Close@934,61 QuestArea@262,433
+quest_areas_960x540 1.6 |
+quest_battle_960x540 1 | SkipBattle@907,519
+quest_battle_960x540 1.6 |
+quest_loot_960x540 1 | CollectLoot@407,404
+quest_loot_960x540 1.6 |
+quest_team_960x540 1 | Close@763,123 Explore@649,398
+quest_team_960x540 1.6 |
+title_acquired_960x540 1 | Continue@550,403 Continue@552,403
+title_acquired_960x540 1.6 |
+trade_slot_purchase_960x540 1 | Close@609,209
+trade_slot_purchase_960x540 1.6 |
+big_hud_960x540 1 |
+big_hud_960x540 1.6 | City@29,305
+worker_levelup_960x540 1 | Continue@595,397
+worker_levelup_960x540 1.6 |
+market_trade_done_960x540 1 | Close@609,167 CollectMarket@455,289 ExpandPlot@380,264
+market_trade_done_960x540 1.6 |
+sell_hero_960x540 1 | Refuse@316,346 Sell@601,346
+sell_hero_960x540 1.6 |
+missing_requirements_960x540 1 | Close@609,192
+missing_requirements_960x540 1.6 |
+";
+
     #[test]
-    fn the_pet_screen_is_only_the_pet_screen() {
-        // No other screenshot reads as the pet's, nor gets a Back the bot didn't press before
-        // (the shop, dialogs and the city have their own ways out).
-        let names = SCREENS
+    fn the_new_screens_change_nothing_the_bot_saw_before() {
+        // Every screenshot reads the same buttons as in v0.3.0 at both HUD sizes, except the
+        // ones v0.3.1 learned to get out of. And none but the pet's reads as the pet's.
+        let changed = [
+            ("pet_view_big_hud_960x540 1.6", "Back@390,304"),
+            ("hero_level_up_big_hud_960x540 1.6", "Continue@429,295"),
+            ("steam_error_960x540 1", "Retry@480,378"),
+            ("steam_error_960x540 1.6", "Close@429,108 Retry@300,236"),
+        ];
+        let mut want: std::collections::BTreeMap<String, String> = V030_BUTTONS
+            .lines()
+            .map(|l| {
+                let (k, v) = l.split_once(" |").unwrap();
+                (k.to_string(), v.trim().to_string())
+            })
+            .collect();
+        for (k, v) in changed {
+            assert!(want.insert(k.to_string(), v.to_string()).is_some(), "{k}");
+        }
+        let mut names: Vec<&str> = SCREENS
             .iter()
             .map(|s| s.0)
-            .chain(PIECES.iter().map(|p| p.0));
-        for name in names.filter(|n| !n.starts_with("pet_view")) {
+            .chain(PIECES.iter().map(|p| p.0))
+            .collect();
+        names.dedup();
+        let mut got = std::collections::BTreeMap::new();
+        for name in names {
             for hud in vision::HUD_SIZES {
                 let r = Library::get().read(&Canvas::with_hud(fixture(name), hud));
-                assert!(!r.pet, "{name} at {hud}");
+                let pet = name.starts_with("pet_view") && hud > 1.0;
+                assert_eq!(r.pet, pet, "{name} at {hud}");
+                let mut buttons: Vec<String> = r
+                    .buttons
+                    .iter()
+                    .map(|(b, p)| format!("{b:?}@{},{}", p.0, p.1))
+                    .collect();
+                buttons.sort();
+                got.insert(format!("{name} {hud}"), buttons.join(" "));
             }
         }
+        let diffs: Vec<String> = want
+            .iter()
+            .filter(|(k, v)| got.get(*k) != Some(*v))
+            .map(|(k, v)| format!("{k}: was {v:?}, now {:?}", got.get(k)))
+            .chain(
+                got.keys()
+                    .filter(|k| !want.contains_key(*k))
+                    .map(|k| format!("{k}: new")),
+            )
+            .collect();
+        assert!(diffs.is_empty(), "{}", diffs.join("\n"));
     }
 
     #[test]
@@ -3368,7 +3549,7 @@ mod bot {
     }
 
     #[test]
-    fn a_restart_back_to_the_same_screen_waits_longer_each_time() {
+    fn a_restart_that_gets_nothing_done_waits_longer_each_time() {
         use coinkeeper::bot::{RESTART_HOLD_FIRST, RESTART_HOLD_MAX, Restarts};
         let thumb = |name: &str| {
             let img = fixture(name);
@@ -3400,10 +3581,22 @@ mod bot {
         assert_eq!(r.allow(&pet, m(36)), Err(Some(RESTART_HOLD_FIRST * 4)));
         assert_eq!(r.allow(&pet, m(76)), Ok(()));
         assert_eq!(r.allow(&pet, m(78)), Err(Some(RESTART_HOLD_MAX)));
-        // Another screen is another problem: restarted straight away.
+        // A new screen gets one restart of its own, even during a hold.
         let mut r = Restarts::default();
         assert_eq!(r.allow(&pet, m(0)), Ok(()));
         assert_eq!(r.allow(&shop, m(2)), Ok(()));
+        let mut r = Restarts::default();
+        assert_eq!(r.allow(&pet, m(0)), Ok(()));
+        assert_eq!(r.allow(&pet, m(2)), Err(Some(RESTART_HOLD_FIRST)));
+        assert_eq!(r.allow(&shop, m(3)), Ok(()));
+        // Two screens taking turns, nothing done in between: held off all the same.
+        let mut r = Restarts::default();
+        assert_eq!(r.allow(&pet, m(0)), Ok(()));
+        assert_eq!(r.allow(&shop, m(2)), Ok(()));
+        assert_eq!(r.allow(&pet, m(4)), Err(Some(RESTART_HOLD_FIRST)));
+        assert_eq!(r.allow(&shop, m(6)), Err(None));
+        assert_eq!(r.allow(&pet, m(14)), Ok(()));
+        assert_eq!(r.allow(&shop, m(16)), Err(Some(RESTART_HOLD_FIRST * 2)));
     }
 
     #[test]
