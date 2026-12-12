@@ -1072,6 +1072,28 @@ mod bot {
     //!   game won't sell.
     //! - missing_requirements_960x540: what Sell there brings up: "Missing requirements - 1/1"
     //!   with Market and Craft (never pressed) and a red X, over that dialog.
+    //!
+    //! The market at the large HUD size, kept in pieces the same way (level-31 shop, gold
+    //! 30.36M, December 2026):
+    //! - market_listings_big_hud_960x540: Your Listings: the "+" card that buys a trade slot,
+    //!   a free slot ("Ready") and a finished offer ("x18k COLLECT!").
+    //! - slot_purchase_big_hud_960x540: what "+" opens: "Trade Slot Purchase", Buy With Gold
+    //!   250,000 beside Buy With Gems 250 (never pressed).
+    //! - create_listing_big_hud_960x540: what "Ready" opens: Create Offer, Create Request,
+    //!   Create Guild Request.
+    //! - offer_picker_big_hud_960x540: Create Offer's item picker on equipment, by quantity:
+    //!   Black Robe x22 (value 420), Studded Armor x21 (3,150), Black Robe x8 (530),
+    //!   Darkwood Branch x5 (2,000), Balisong x4 (5,700), and a sixth card cut off.
+    //! - offer_quantity_big_hud_960x540: Studded Armor's quantity step (In Inventory 21, In
+    //!   Market 99, quantity 1); offer_quantity_max_big_hud_960x540 the same after "⏭" (6, the
+    //!   most one offer takes).
+    //! - offer_price_big_hud_960x540: its price step: Base Value 3,150, Trade Min. Value 10,650,
+    //!   the price box (gold coin) at 3,150; offer_price_up_big_hud_960x540 after one "▶"
+    //!   (3,300).
+    //! - offer_duration_big_hud_960x540: its duration step at 4,800 gold: 12 Hours, Tax 10%,
+    //!   You Receive 4,320; offer_duration_48h_big_hud_960x540 at 48 Hours (Tax 15%, 4,080).
+    //! - market_buy_big_hud_960x540: another player's offer opened from the Offers tab: "Buy
+    //!   From Market" with Gold Price 1,200 and Gems Price 2 (neither ever pressed).
 
     use coinkeeper::bot::vision::{
         self, Bubble, BubbleKind, Button, Canvas, Dir, Image, Library, Reading, Rect, parse_amount,
@@ -1161,6 +1183,42 @@ mod bot {
         ("market_trade_done_960x540", 19438, 340, 150, 285, 265),
         ("sell_hero_960x540", 19703, 250, 170, 460, 265),
         ("missing_requirements_960x540", 19968, 250, 170, 460, 265),
+        // The market with the HUD set large (see the list above): the level badge, the
+        // counters, and the market's dialog (or the offer picker's cards and its X).
+        ("market_listings_big_hud_960x540", 32113, 0, 0, 110, 62),
+        ("market_listings_big_hud_960x540", 32175, 520, 0, 440, 62),
+        ("market_listings_big_hud_960x540", 32237, 243, 54, 477, 450),
+        ("slot_purchase_big_hud_960x540", 32687, 0, 0, 110, 62),
+        ("slot_purchase_big_hud_960x540", 32749, 520, 0, 440, 62),
+        ("slot_purchase_big_hud_960x540", 32811, 243, 54, 477, 450),
+        ("create_listing_big_hud_960x540", 33261, 0, 0, 110, 62),
+        ("create_listing_big_hud_960x540", 33323, 520, 0, 440, 62),
+        ("create_listing_big_hud_960x540", 33385, 243, 54, 477, 450),
+        ("offer_picker_big_hud_960x540", 33835, 0, 0, 110, 62),
+        ("offer_picker_big_hud_960x540", 33897, 520, 0, 440, 62),
+        ("offer_picker_big_hud_960x540", 33959, 860, 62, 100, 80),
+        ("offer_picker_big_hud_960x540", 34039, 0, 262, 960, 278),
+        ("offer_quantity_big_hud_960x540", 34317, 0, 0, 110, 62),
+        ("offer_quantity_big_hud_960x540", 34379, 520, 0, 440, 62),
+        ("offer_quantity_big_hud_960x540", 34441, 243, 54, 477, 450),
+        ("offer_quantity_max_big_hud_960x540", 34891, 0, 0, 110, 62),
+        ("offer_quantity_max_big_hud_960x540", 34953, 520, 0, 440, 62),
+        ("offer_quantity_max_big_hud_960x540", 35015, 243, 54, 477, 450),
+        ("offer_price_big_hud_960x540", 35465, 0, 0, 110, 62),
+        ("offer_price_big_hud_960x540", 35527, 520, 0, 440, 62),
+        ("offer_price_big_hud_960x540", 35589, 243, 54, 477, 450),
+        ("offer_price_up_big_hud_960x540", 36039, 0, 0, 110, 62),
+        ("offer_price_up_big_hud_960x540", 36101, 520, 0, 440, 62),
+        ("offer_price_up_big_hud_960x540", 36163, 243, 54, 477, 450),
+        ("offer_duration_big_hud_960x540", 36613, 0, 0, 110, 62),
+        ("offer_duration_big_hud_960x540", 36675, 520, 0, 440, 62),
+        ("offer_duration_big_hud_960x540", 36737, 243, 54, 477, 450),
+        ("offer_duration_48h_big_hud_960x540", 37187, 0, 0, 110, 62),
+        ("offer_duration_48h_big_hud_960x540", 37249, 520, 0, 440, 62),
+        ("offer_duration_48h_big_hud_960x540", 37311, 243, 54, 477, 450),
+        ("market_buy_big_hud_960x540", 37761, 0, 0, 110, 62),
+        ("market_buy_big_hud_960x540", 37823, 520, 0, 440, 62),
+        ("market_buy_big_hud_960x540", 37885, 243, 54, 477, 450),
     ];
 
     pub(super) fn fixture(name: &str) -> Image {

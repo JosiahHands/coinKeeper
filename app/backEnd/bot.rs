@@ -25,13 +25,15 @@
 
 use crate::game;
 use crate::game::screen::{self, Frame, Screen};
-use crate::types::{BotStats, BotStatus, BuildTask, Furniture, PlayMode, Preview, Settings};
+use crate::types::{
+    BotStats, BotStatus, BuildTask, Furniture, MARKUP_MAX_PCT, PlayMode, Preview, Settings,
+};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use vision::{Bubble, BubbleKind, Button, Canvas, Reading};
+use vision::{Bubble, BubbleKind, Button, Canvas, OfferStep, Reading};
 
 pub struct Bot {
     stop: Arc<AtomicBool>,
@@ -1276,6 +1278,7 @@ fn counts(intent: Intent) -> bool {
             | Intent::QuestCollect
             | Intent::Upgrade
             | Intent::Expand
+            | Intent::BuySlot
     )
 }
 
@@ -1297,6 +1300,7 @@ fn report(ctl: &Ctl, intent: Intent, why: &str) {
         Intent::QuestCollect => s.quests_collected += 1,
         Intent::Upgrade => s.furniture_upgrades += 1,
         Intent::Expand => s.shop_expansions += 1,
+        Intent::BuySlot => s.slots_bought += 1,
         _ => {}
     });
     let line = match intent {
@@ -1309,13 +1313,14 @@ fn report(ctl: &Ctl, intent: Intent, why: &str) {
         Intent::StartCraft => "Started a craft".to_string(),
         Intent::Market => "Opened the market".to_string(),
         Intent::Collect => "Collected a finished market trade".to_string(),
-        Intent::ListOffer => "Put an item up for sale on the market".to_string(),
+        Intent::ListOffer => format!("Put an item up for sale on the market: {why}"),
         Intent::Claim => "Claimed a free reward".to_string(),
         Intent::Building => "Collected a finished building upgrade".to_string(),
         Intent::QuestStart => "Sent heroes on a quest".to_string(),
         Intent::QuestCollect => "Collected a quest's loot".to_string(),
         Intent::Upgrade => "Started a furniture upgrade".to_string(),
         Intent::Expand => "Started expanding the shop".to_string(),
+        Intent::BuySlot => "Bought a market trade slot".to_string(),
         Intent::Customer | Intent::Navigate | Intent::Read | Intent::Refuse => return,
         _ => why.to_string(),
     };
@@ -1663,7 +1668,11 @@ impl Recheck {
             return Err("the window changed size".into());
         }
         if let (Some(spend), Some(r)) = (self.spend, &fresh) {
-            let price = r.upgrade.and_then(|u| u.1).or(r.expand_price);
+            let price = r
+                .upgrade
+                .and_then(|u| u.1)
+                .or(r.expand_price)
+                .or(r.slot_price);
             if price != Some(spend.price) {
                 return Err(format!("the price no longer reads {} gold", spend.price));
             }
@@ -1927,6 +1936,8 @@ pub enum Intent {
     /// Start a furniture upgrade, or a shop expansion, for gold (see [`Brain::build`]).
     Upgrade,
     Expand,
+    /// Buy a market trade slot with gold (see [`Brain::in_market`]).
+    BuySlot,
 }
 
 impl Intent {
@@ -1945,6 +1956,7 @@ impl Intent {
                     | Intent::QuestCollect
                     | Intent::Upgrade
                     | Intent::Expand
+                    | Intent::BuySlot
             )
     }
 
@@ -2087,23 +2099,89 @@ const VISIT_MARKET: &[Step] = &[
     },
 ];
 
-/// In the market's listings: offer one of the item the shop has most of, at the price the game
-/// suggests (its base value, in gold) for the default 12 hours. Nothing here costs anything;
-/// the game takes its tax from the sale.
+/// The screens of a new market offer, and what is pressed on them (see [`Brain::list_offer`],
+/// which goes through them by what each one reads): a free trade slot, Create Offer, the
+/// picker's equipment tab and an item card, the arrows and Next on the quantity, price and
+/// duration steps, and the summary's Confirm. Nothing here costs anything; the game takes its
+/// tax from the sale.
 const LIST_OFFER: &[Step] = &[
     step(Button::MarketSlot, Intent::Navigate),
     step(Button::CreateOffer, Intent::Navigate),
     optional(Button::OfferEquipment, Intent::Navigate),
     step(Button::OfferItem, Intent::Navigate),
-    // Quantity, price, duration.
-    Step {
-        button: Button::Next,
-        intent: Intent::Navigate,
-        optional: false,
-        repeat: true,
-    },
+    step(Button::OfferMax, Intent::Navigate),
+    step(Button::OfferLess, Intent::Navigate),
+    step(Button::OfferMore, Intent::Navigate),
+    step(Button::Next, Intent::Navigate),
     step(Button::Confirm, Intent::ListOffer),
 ];
+
+/// Put up at most this many offers on one visit to the market (one per free slot; this only
+/// stops a loop).
+const LISTINGS_PER_VISIT: u32 = 12;
+/// Give up on a new offer that isn't confirmed this long after its slot was tapped.
+const LISTING_MAX: Duration = Duration::from_secs(3 * 60);
+/// After an arrow press, wait this long for the number to change before pressing again; one
+/// that hasn't changed by then did nothing (the end of its range).
+const ARROW_WAIT: Duration = Duration::from_millis(1500);
+/// Arrow presses on one offer, at most.
+const ARROW_PRESSES_MAX: u32 = 60;
+/// The game's tax on an offer up for 12 hours: what comes in is the price less this %.
+const OFFER_TAX_PCT: u64 = 10;
+const OFFER_HOURS: u64 = 12;
+/// Look at the price of another trade slot this often (the dialog shows it; nothing is spent
+/// unless it is within the limits).
+const SLOT_EVERY: Duration = Duration::from_secs(2 * 60 * 60);
+/// A look at a trade slot's price: the dialog counts as the bot's own this long after its "+".
+const SLOT_TRIP_MAX: Duration = Duration::from_secs(30);
+
+/// A new market offer under way (see [`Brain::list_offer`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Listing {
+    since: Instant,
+    /// The card picked: how many the shop had, and the item's value.
+    pick: Option<(u64, u64)>,
+    /// The quantity and gold price settled on (each when its step's Next was pressed).
+    qty: Option<u64>,
+    price: Option<u64>,
+    /// "⏭" was pressed on the quantity step.
+    maxed: bool,
+    /// The last arrow press: when, and the number showing then. And presses so far.
+    press: Option<(Instant, Option<u64>)>,
+    presses: u32,
+}
+
+impl Listing {
+    fn new(now: Instant) -> Self {
+        Self {
+            since: now,
+            pick: None,
+            qty: None,
+            price: None,
+            maxed: false,
+            press: None,
+            presses: 0,
+        }
+    }
+
+    /// The number showing is `v`: has the last arrow press had its effect (or its time)? And
+    /// did it do nothing at all (the end of the number's range)?
+    fn settled(&self, v: u64, now: Instant) -> (bool, bool) {
+        match self.press {
+            None => (true, false),
+            Some((t, before)) => {
+                let waited = now.duration_since(t) >= ARROW_WAIT;
+                let same = before == Some(v);
+                (!same || waited, same && waited)
+            }
+        }
+    }
+}
+
+/// `a` is `b` give or take 1% (and a gold or two of rounding).
+fn about(a: u64, b: u64) -> bool {
+    a.abs_diff(b) <= b / 100 + 2
+}
 
 /// From the city: open the quest list, pick an ordinary area, send the party the game picks.
 /// (The list is then closed like any other menu.)
@@ -2219,10 +2297,10 @@ enum Timer {
     Goals,
     City,
     Quest,
-    Offer,
     Market,
     Upgrade,
     Expand,
+    Slot,
 }
 
 /// A click decided on, and the close button (X) showing when it was: once the game reacts,
@@ -2330,6 +2408,14 @@ pub struct Brain {
     spending: Option<Spend>,
     spent: Option<u64>,
     gold: GoldWatch,
+    /// Market: the new offer under way (and as it was before the last click, to put back if
+    /// that click is held back or not sent), offers still to put up this visit, and a look at
+    /// the price of another trade slot (when it started; not before `slot_next` again).
+    listing: Option<Listing>,
+    listing_undo: Option<Option<Listing>>,
+    listings_left: u32,
+    slot_trip: Option<Instant>,
+    slot_next: Option<Instant>,
 }
 
 impl Brain {
@@ -2372,6 +2458,11 @@ impl Brain {
             spending: None,
             spent: None,
             gold: GoldWatch::default(),
+            listing: None,
+            listing_undo: None,
+            listings_left: LISTINGS_PER_VISIT,
+            slot_trip: None,
+            slot_next: None,
         }
     }
 
@@ -2412,6 +2503,9 @@ impl Brain {
         if let (Some(i), Some(e)) = (self.errand_undo.take(), self.errand.as_mut()) {
             e.next = i;
         }
+        if let Some(l) = self.listing_undo.take() {
+            self.listing = l;
+        }
         self.tapped_bubble = None;
         self.decided = None;
         self.spending = None;
@@ -2422,6 +2516,9 @@ impl Brain {
     /// rather than walk on through screens that aren't what it expects. A timer that decision
     /// moved on (city trip, Goals, ...) only waits for the spot to cool.
     pub fn held(&mut self, at: (u32, u32), now: Instant) {
+        if let Some(l) = self.listing_undo.take() {
+            self.listing = l;
+        }
         if let Some((t, before)) = self.armed.take() {
             // Not done after all: try again soon (once the spot cooled), not in minutes.
             *self.timer(t) = match t {
@@ -2603,6 +2700,7 @@ impl Brain {
                 // Paid for once its dialog went away (a "busy" popup over it is refused above).
                 Intent::Upgrade => r.button(Button::UpgradeGold).is_some(),
                 Intent::Expand => r.button(Button::ExpandGold).is_some(),
+                Intent::BuySlot => r.button(Button::SlotGold).is_some(),
                 _ => false,
             };
         if unsettled {
@@ -2617,7 +2715,7 @@ impl Brain {
         if matches!(a.intent, Intent::Sell | Intent::Gift) {
             self.next_customer();
         }
-        if matches!(a.intent, Intent::Upgrade | Intent::Expand) {
+        if matches!(a.intent, Intent::Upgrade | Intent::Expand | Intent::BuySlot) {
             self.spent = self.spending.take().map(|s| s.price);
         }
         self.done = Some(a.intent);
@@ -2637,10 +2735,10 @@ impl Brain {
             Timer::Goals => &mut self.goals_next,
             Timer::City => &mut self.city_next,
             Timer::Quest => &mut self.quest_next,
-            Timer::Offer => &mut self.offer_next,
             Timer::Market => &mut self.last_market,
             Timer::Upgrade => &mut self.upgrade_next,
             Timer::Expand => &mut self.expand_next,
+            Timer::Slot => &mut self.slot_next,
         }
     }
 
@@ -2709,6 +2807,7 @@ impl Brain {
 
     fn choose(&mut self, r: &Reading, now: Instant) -> Action {
         self.errand_undo = None;
+        self.listing_undo = None;
         self.armed = None;
         self.recent
             .retain(|&(_, t)| now.duration_since(t) < CLICK_COOLDOWN);
@@ -2861,6 +2960,11 @@ impl Brain {
             {
                 return click(at, why, intent);
             }
+        }
+
+        // 2c. A new market offer under way: its next screen.
+        if let Some(a) = self.list_offer(r, now) {
+            return a;
         }
 
         // 3. Keep any errand in progress going.
@@ -3089,6 +3193,7 @@ impl Brain {
         if self.market_due(now) && self.market_allowed(r) && self.can(VISIT_MARKET) {
             self.arm(Timer::Market, Some(now));
             self.start("Checking the market", VISIT_MARKET, now);
+            self.listings_left = LISTINGS_PER_VISIT;
             if let Some(a) = self.errand_step(r, now) {
                 return Some(a);
             }
@@ -3096,17 +3201,334 @@ impl Brain {
         None
     }
 
-    /// In the market's listings with a trade slot free: put an item up for sale (at most once
-    /// per market visit).
+    /// In the market's listings: fill every free trade slot ("Ready") with a new offer (see
+    /// [`Brain::list_offer`]), one after the other; with none free, now and then look at what
+    /// another slot costs ("+"), and buy it with gold if the limits allow
+    /// ([`Settings::build_wants`] for [`BuildTask::TradeSlot`]). "Buy With Gems" is never
+    /// pressed: only the gold button is ever reported, and a dialog not wanted is closed.
     fn in_market(&mut self, r: &Reading, now: Instant) -> Option<Action> {
-        r.button(Button::MarketSlot)?;
-        let due = self.offer_next.is_none_or(|t| now >= t);
-        if !due || !self.market_allowed(r) || !self.can(LIST_OFFER) {
+        let click = |at, why: String, intent| Some(Action::Click { at, why, intent });
+        // "Trade Slot Purchase" (closed with its X unless the bot opened it and wants it).
+        if let Some(at) = r.button(Button::SlotGold) {
+            let ours = self
+                .slot_trip
+                .is_some_and(|t| now.duration_since(t) < SLOT_TRIP_MAX);
+            self.slot_trip = None;
+            self.slot_next = Some(now + SLOT_EVERY);
+            let (price, gold) = (r.slot_price, self.gold_on_hand(r));
+            if ours
+                && let (Some(price), Some(gold)) = (price, gold)
+                && self.market_allowed(r)
+                && self
+                    .settings
+                    .build_wants(BuildTask::TradeSlot, price, gold)
+                && !self.cooling(at, now)
+            {
+                self.spending = Some(Spend {
+                    task: BuildTask::TradeSlot,
+                    price,
+                    gold,
+                });
+                // More may be worth it next visit.
+                self.slot_next = Some(now + MARKET_EVERY);
+                return click(
+                    at,
+                    format!("Buying a market trade slot for {price} gold"),
+                    Intent::BuySlot,
+                );
+            }
+            if ours {
+                self.notes.push(match price {
+                    Some(p) => format!(
+                        "Not buying a trade slot for {p} gold (over the limit, or more of the \
+                         gold than building may spend)"
+                    ),
+                    None => "Couldn't read the trade slot's price; not buying it".into(),
+                });
+            }
             return None;
         }
-        self.arm(Timer::Offer, Some(now + MARKET_EVERY));
-        self.start("Putting an item up for sale", LIST_OFFER, now);
-        self.errand_step(r, now)
+        if !r.market {
+            return None;
+        }
+        if let Some(at) = r.button(Button::MarketSlot) {
+            let due = self.offer_next.is_none_or(|t| now >= t);
+            if !due
+                || self.listings_left == 0
+                || !self.market_allowed(r)
+                || !self.can(LIST_OFFER)
+                || self.cooling(at, now)
+            {
+                return None;
+            }
+            self.listings_left -= 1;
+            self.listing_undo = Some(self.listing);
+            self.listing = Some(Listing::new(now));
+            return click(at, "Putting an item up for sale".into(), Intent::Navigate);
+        }
+        // Every slot in use: another one?
+        let due = self.slot_next.is_none_or(|t| now >= t);
+        if let Some(at) = r.button(Button::AddSlot)
+            && due
+            && self.settings.slot_may()
+            && self.market_allowed(r)
+            && self.gold_on_hand(r).is_some()
+            && !self.cooling(at, now)
+        {
+            self.arm(Timer::Slot, Some(now + SLOT_EVERY));
+            self.slot_trip = Some(now);
+            return click(
+                at,
+                "Looking at the price of another trade slot".into(),
+                Intent::Navigate,
+            );
+        }
+        None
+    }
+
+    /// Stop the new offer under way (its dialog is then closed with its X), and don't start
+    /// another before the next visit.
+    fn stop_listing(&mut self, now: Instant, why: &str) -> Option<Action> {
+        self.listing = None;
+        self.offer_next = Some(now + MARKET_EVERY);
+        self.notes
+            .push(format!("Not putting that item up for sale: {why}"));
+        None
+    }
+
+    /// The screens of a new offer the bot started (see [`LIST_OFFER`]), by what they read:
+    /// - Create Listing: Create Offer (never a request).
+    /// - The item picker: the card whose spare stack is worth most (value x how many, less
+    ///   [`Settings::market_keep`] kept for customers; see [`vision::OfferCard::worth`]).
+    /// - Quantity: "⏭" for the most the game allows, then "◀" until the stock kept is left.
+    /// - Price: the price box must show the gold coin; "▶" until the price is the markup on the
+    ///   base value ([`Settings::offer_price`]), never under the base value nor over
+    ///   [`MARKUP_MAX_PCT`] of it. The base value must be the one the card showed.
+    /// - Duration: 12 hours, and what comes in after tax must be the price less 10%.
+    /// - Summary: Confirm, if its quantity and after-tax price (where they read) are the ones
+    ///   set.
+    ///
+    /// Anything off stops the offer (its X closes it) until the next visit. Each Next and the
+    /// Confirm is decided on a reading of that very screen, and checked again on a fresh frame
+    /// right before the press ([`Recheck`]).
+    fn list_offer(&mut self, r: &Reading, now: Instant) -> Option<Action> {
+        let mut l = self.listing?;
+        let picker = !r.offer_cards.is_empty() || r.button(Button::OfferEquipment).is_some();
+        let screen = r.offer.is_some() || picker || r.button(Button::CreateOffer).is_some();
+        if now.duration_since(l.since) >= LISTING_MAX {
+            return if screen {
+                self.stop_listing(now, "it took too long")
+            } else {
+                self.listing = None;
+                None
+            };
+        }
+        if !screen {
+            return None;
+        }
+        let keep = self.settings.market_keep as u64;
+        let wait = |why: &str| Some(Action::Wait(why.into()));
+        // The offer as it stands, put back if the click decided on isn't sent.
+        let undo = Some(Some(l));
+        let click = |me: &mut Self, l: Option<Listing>, at, why: String, intent| {
+            if me.cooling(at, now) {
+                return Some(Action::Wait("Waiting for the market".into()));
+            }
+            me.listing_undo = undo;
+            me.listing = l;
+            Some(Action::Click { at, why, intent })
+        };
+        // An arrow: pressed again only once the number showed the last press (see
+        // `Listing::settled`), so no cooling down.
+        let press = |me: &mut Self, mut l: Listing, b: Button, v: u64, why: &str| {
+            let at = r.button(b)?;
+            if l.presses >= ARROW_PRESSES_MAX {
+                return me.stop_listing(now, "its arrows kept needing presses");
+            }
+            l.presses += 1;
+            l.press = Some((now, Some(v)));
+            me.listing_undo = undo;
+            me.listing = Some(l);
+            Some(Action::Click {
+                at,
+                why: why.into(),
+                intent: Intent::Navigate,
+            })
+        };
+        if let Some(at) = r.button(Button::CreateOffer) {
+            return click(self, Some(l), at, "Creating a market offer".into(), Intent::Navigate);
+        }
+        if !r.offer_cards.is_empty() {
+            let best = r
+                .offer_cards
+                .iter()
+                .filter_map(|c| Some((c.worth(keep)?, c)))
+                .max_by_key(|(w, _)| *w);
+            let Some((worth, card)) = best else {
+                return self.stop_listing(
+                    now,
+                    "the shop has nothing to spare beyond what it keeps for customers",
+                );
+            };
+            let (Some(count), Some(value)) = (card.count, card.value) else {
+                return None;
+            };
+            l.pick = Some((count, value));
+            l.maxed = false;
+            l.press = None;
+            return click(
+                self,
+                Some(l),
+                card.at,
+                format!("Offering an item worth {value} gold (the shop has {count}; {worth} gold spare)"),
+                Intent::Navigate,
+            );
+        }
+        if r.offer.is_none()
+            && let Some(at) = r.button(Button::OfferEquipment)
+        {
+            return click(self, Some(l), at, "Picking equipment to offer".into(), Intent::Navigate);
+        }
+        let form = r.offer?;
+        let next = r.button(Button::Next);
+        match form.step {
+            OfferStep::Quantity => {
+                let Some(q) = form.value else {
+                    return wait("Reading the quantity");
+                };
+                let Some(have) = form.info[0].or(l.pick.map(|p| p.0)) else {
+                    return wait("Reading how many the shop has");
+                };
+                let spare = have.saturating_sub(keep);
+                if spare == 0 || q == 0 {
+                    return self.stop_listing(now, "it would leave too few for customers");
+                }
+                if !l.maxed {
+                    l.maxed = true;
+                    return press(self, l, Button::OfferMax, q, "Offering as many as the game allows");
+                }
+                let (settled, stuck) = l.settled(q, now);
+                if !settled {
+                    return wait("Waiting for the quantity");
+                }
+                if q > spare {
+                    if stuck && l.presses > 1 {
+                        return self.stop_listing(now, "the quantity wouldn't go down");
+                    }
+                    return press(self, l, Button::OfferLess, q, "Keeping some for customers");
+                }
+                l.qty = Some(q);
+                l.press = None;
+                click(
+                    self,
+                    Some(l),
+                    next?,
+                    format!("Offering {q} (the shop has {have}, keeping {keep})"),
+                    Intent::Navigate,
+                )
+            }
+            OfferStep::Price => {
+                if l.qty.is_none() {
+                    return self.stop_listing(now, "its quantity wasn't set");
+                }
+                if !form.gold {
+                    return self.stop_listing(now, "its price isn't in gold");
+                }
+                let (Some(base), Some(p)) = (form.info[0], form.value) else {
+                    return wait("Reading the price");
+                };
+                if l.pick.is_some_and(|(_, v)| !about(base, v)) {
+                    return self.stop_listing(now, "its base value isn't the value the item showed");
+                }
+                let (target, cap) = (
+                    self.settings.offer_price(base),
+                    base.saturating_mul(MARKUP_MAX_PCT as u64) / 100,
+                );
+                let (settled, stuck) = l.settled(p, now);
+                if !settled {
+                    return wait("Waiting for the price");
+                }
+                if p > cap {
+                    if stuck {
+                        return self.stop_listing(now, "its price wouldn't come down");
+                    }
+                    return press(self, l, Button::OfferLess, p, "Bringing the price down");
+                }
+                if p < target && !stuck {
+                    return press(self, l, Button::OfferMore, p, "Raising the price");
+                }
+                if p < base {
+                    return self.stop_listing(now, "its price is under the item's base value");
+                }
+                l.price = Some(p);
+                l.press = None;
+                click(
+                    self,
+                    Some(l),
+                    next?,
+                    format!(
+                        "Pricing it at {p} gold each ({}% of its base value {base})",
+                        p * 100 / base.max(1)
+                    ),
+                    Intent::Navigate,
+                )
+            }
+            OfferStep::Duration => {
+                let Some(price) = l.price else {
+                    return self.stop_listing(now, "its price wasn't set");
+                };
+                let Some(h) = form.hours else {
+                    return wait("Reading the duration");
+                };
+                let (settled, stuck) = l.settled(h, now);
+                if !settled {
+                    return wait("Waiting for the duration");
+                }
+                if h != OFFER_HOURS {
+                    if stuck {
+                        return self.stop_listing(now, "its duration wouldn't change");
+                    }
+                    let b = if h > OFFER_HOURS {
+                        Button::OfferLess
+                    } else {
+                        Button::OfferMore
+                    };
+                    return press(self, l, b, h, "Offering it for 12 hours");
+                }
+                let after_tax = price * (100 - OFFER_TAX_PCT) / 100;
+                if form.info[1].is_some_and(|got| !about(got, after_tax)) {
+                    return self.stop_listing(now, "what comes in after tax doesn't match its price");
+                }
+                l.press = None;
+                click(
+                    self,
+                    Some(l),
+                    next?,
+                    "Offering it for 12 hours".into(),
+                    Intent::Navigate,
+                )
+            }
+            OfferStep::Summary => {
+                let (Some(q), Some(price)) = (l.qty, l.price) else {
+                    return self.stop_listing(now, "its summary came before its quantity and price");
+                };
+                let after_tax = price * (100 - OFFER_TAX_PCT) / 100;
+                if form.value.is_some_and(|v| v != q)
+                    || form.info[0].is_some_and(|each| !about(each, after_tax) || !form.gold)
+                    || form.hours.is_some_and(|h| h != OFFER_HOURS)
+                {
+                    return self.stop_listing(now, "its summary isn't what was set");
+                }
+                let at = r.button(Button::Confirm)?;
+                click(
+                    self,
+                    None,
+                    at,
+                    format!("{q} at {price} gold each, for 12 hours"),
+                    Intent::ListOffer,
+                )
+            }
+        }
     }
 
     /// Building, with gold only and as [`Settings::build_wants`] decides (it also keeps to the
@@ -4492,14 +4914,26 @@ pub mod vision {
         /// paid perk; never tapped.)
         CollectLoot,
         /// In the market's listings: an empty trade slot ("Ready"); tapping it creates a listing.
-        /// (The "+" beside it buys more slots; never tapped.)
         MarketSlot,
+        /// The "+" card in the market's listings: opens "Trade Slot Purchase". Only reported
+        /// under the market's title (the same "+" marks a plot in Edit Shop).
+        AddSlot,
+        /// "Trade Slot Purchase"'s gold "Buy With Gold" (its price under it). Only reported
+        /// under that title; "Buy With Gems" beside it is never pressed.
+        SlotGold,
         /// "Create Offer" in the market's Create Listing menu.
         CreateOffer,
         /// The equipment tab of the item picker for a new offer.
         OfferEquipment,
-        /// The first item in that picker (sorted by how many the shop has).
+        /// The first item in that picker (sorted by how many the shop has). Every whole card
+        /// is read into [`Reading::offer_cards`].
         OfferItem,
+        /// On the new offer's quantity, price and duration steps: the arrows beside the
+        /// number ("◀", "▶", and "⏭" for the most the game allows). Placed from Next, and
+        /// only reported while one of those steps reads (see [`Reading::offer`]).
+        OfferLess,
+        OfferMore,
+        OfferMax,
         /// Green "Next" on the new offer's quantity, price and duration steps.
         Next,
         /// Green "Confirm" on the new offer's summary (gold price, no fee).
@@ -4568,6 +5002,14 @@ pub mod vision {
         pub upgrade: Option<(Furniture, Option<u64>)>,
         /// The "Expand Shop" dialog's gold price.
         pub expand_price: Option<u64>,
+        /// The market's own screen (its title): its listings, or a dialog over them.
+        pub market: bool,
+        /// "Trade Slot Purchase": the gold price of one more trade slot.
+        pub slot_price: Option<u64>,
+        /// The new offer's item picker: every whole card, left to right.
+        pub offer_cards: Vec<OfferCard>,
+        /// The new offer's dialog: which step, and what it reads.
+        pub offer: Option<OfferForm>,
         /// "Furniture Upgrade": an upgrade is already under way (its timer, or "already being
         /// upgraded. Spend gems to finish instantly?"). Only closed.
         pub upgrade_busy: bool,
@@ -4580,6 +5022,48 @@ pub mod vision {
         pub back_out: Option<(u32, u32)>,
         /// Everything recognized, labelled, for the GUI's live view.
         pub seen: Vec<(String, Rect)>,
+    }
+
+    /// An item card in the new offer's picker: where to tap it, how many the shop has ("x22")
+    /// and its value in gold ("Value 3,150"), when they read.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct OfferCard {
+        pub at: (u32, u32),
+        pub count: Option<u64>,
+        pub value: Option<u64>,
+    }
+
+    impl OfferCard {
+        /// What listing this card's stack is worth, keeping `keep` of it in stock: value x
+        /// (count - keep). None when either doesn't read or nothing is left to list.
+        pub fn worth(&self, keep: u64) -> Option<u64> {
+            let spare = self.count?.checked_sub(keep).filter(|&n| n > 0)?;
+            Some(self.value?.saturating_mul(spare))
+        }
+    }
+
+    /// Which step of a new offer its dialog shows (the yellow tab), or its summary (Confirm).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum OfferStep {
+        Quantity,
+        Price,
+        Duration,
+        Summary,
+    }
+
+    /// The new offer's dialog as read. On the steps: the number in the box between the arrows
+    /// (quantity, price in gold, hours), and the two numbers above it (In Inventory and In
+    /// Market; Base Value and Trade Min. Value; Tax and You Receive). On the summary: the
+    /// quantity, the gold each sale brings after tax, and the hours.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct OfferForm {
+        pub step: OfferStep,
+        pub value: Option<u64>,
+        pub info: [Option<u64>; 2],
+        /// The price box (or the summary's after-tax price) shows the gold coin; a price in
+        /// anything else is never listed.
+        pub gold: bool,
+        pub hours: Option<u64>,
     }
 
     impl Reading {
@@ -4762,6 +5246,12 @@ pub mod vision {
         // Retry on the loading screen's Steam error, at both HUD sizes' work scales.
         ("retry", 98, 1197, 176, 48),
         ("retry_small", 275, 1197, 110, 30),
+        // The market with the HUD set large: its title (scales, "Market"), the "Trade Slot
+        // Purchase" title and its gold "Buy With Gold" label, and a finished trade's "COLLECT!".
+        ("market_title", 0, 1250, 94, 32),
+        ("slot_title", 95, 1250, 142, 20),
+        ("slot_gold", 238, 1250, 60, 14),
+        ("market_collect_big", 299, 1250, 48, 14),
     ];
 
     /// A UI element: one or more looks (e.g. greyed out in the tutorial, coloured normally),
@@ -4917,6 +5407,9 @@ pub mod vision {
         furniture_complete: Ui,
         /// The item picker of a new market offer, showing equipment (its tab selected).
         offer_tab_on: Ui,
+        /// The market's title (scales, "Market"), and "Trade Slot Purchase".
+        market_title: Ui,
+        slot_title: Ui,
         /// The shop's City button with the game's HUD size set larger than usual.
         big_hud: Ui,
         /// The pet screen's Feed button (its Back then counts, wherever it sits).
@@ -5250,6 +5743,19 @@ pub mod vision {
                         Button::CollectMarket,
                         Ui::new(&["market_collect"], true, Zone::Center, 0.85),
                     ),
+                    // The listing card's own "COLLECT!" (yellow on green), as the market draws
+                    // it under a large HUD. In colour: only that green card has it.
+                    (
+                        Button::CollectMarket,
+                        Ui::new(&["market_collect_big"], false, Zone::Center, 0.85),
+                    ),
+                    // "Buy With Gold" on "Trade Slot Purchase", in colour (yellow; "Buy With
+                    // Gems" is blue), kept only under that title (see `read`). The click goes to
+                    // the button's middle, below its label.
+                    (
+                        Button::SlotGold,
+                        Ui::new(&["slot_gold"], false, Zone::Center, 0.85).aim(0, 9),
+                    ),
                     (
                         Button::CreateOffer,
                         Ui::new(&["market_create_offer"], false, Zone::Center, 0.9),
@@ -5293,6 +5799,8 @@ pub mod vision {
                 upgrade_finished: Ui::new(&["upgrade_finished"], true, Zone::AboveBar, 0.85),
                 furniture_complete: Ui::new(&["furn_complete"], true, Zone::AboveBar, 0.8),
                 offer_tab_on: Ui::new(&["offer_tab_on"], false, Zone::Bottom, 0.9),
+                market_title: Ui::new(&["market_title"], false, Zone::Center, 0.85),
+                slot_title: Ui::new(&["slot_title"], true, Zone::Center, 0.85),
                 big_hud: Ui::new(&["shop_city_big"], true, Zone::Bottom, 0.85),
                 pet_feed: Ui::new(&["pet_feed"], false, Zone::Bottom, 0.85),
                 glyphs: Glyphs::build(&[
@@ -5314,10 +5822,13 @@ pub mod vision {
             // Craftable cards and finished buildings are found by their layout (see
             // `craft_cards`, `complete_bars`), not a template.
             // A finished quest shows the same "Ready" label as a finished craft.
-            let b = if b == Button::CollectQuest {
-                Button::CollectCraft
-            } else {
-                b
+            // The market's "+" is Edit Shop's under the market's title; the offer's arrows are
+            // placed from its Next.
+            let b = match b {
+                Button::CollectQuest => Button::CollectCraft,
+                Button::AddSlot => Button::ExpandPlot,
+                Button::OfferLess | Button::OfferMore | Button::OfferMax => Button::Next,
+                b => b,
             };
             matches!(b, Button::CraftAgain | Button::Complete | Button::OfferItem)
                 || self.buttons.iter().any(|(k, _)| *k == b)
@@ -5367,6 +5878,7 @@ pub mod vision {
             let (title, warning, picker) = (OnceLock::new(), OnceLock::new(), OnceLock::new());
             let (gift, masterpiece, pet) = (OnceLock::new(), OnceLock::new(), OnceLock::new());
             let (expand, busy, finished) = (OnceLock::new(), OnceLock::new(), OnceLock::new());
+            let (market_title, slot_title) = (OnceLock::new(), OnceLock::new());
             let (kind, complete) = (OnceLock::new(), OnceLock::new());
             let (energy, level) = (OnceLock::new(), OnceLock::new());
             let (gold, gems) = (OnceLock::new(), OnceLock::new());
@@ -5397,6 +5909,8 @@ pub mod vision {
                 (&self.gift_title, &gift),
                 (&self.masterpiece_title, &masterpiece),
                 (&self.offer_tab_on, &picker),
+                (&self.market_title, &market_title),
+                (&self.slot_title, &slot_title),
                 (&self.expand_title, &expand),
                 (&self.upgrade_busy, &busy),
                 (&self.upgrade_finished, &finished),
@@ -5471,6 +5985,10 @@ pub mod vision {
             // bottom right). The sell dialog's arrows look like the upgrade dialog's: never
             // with its buttons.
             let expand = expand.into_inner().unwrap_or(false);
+            // The market: its "+" card buys a trade slot (never Edit Shop's plot), and "Buy With
+            // Gold" counts only under "Trade Slot Purchase".
+            r.market = market_title.into_inner().unwrap_or(false);
+            let slot_dialog = slot_title.into_inner().unwrap_or(false);
             let kind = kind.into_inner().flatten();
             let customer = found.iter().any(|(k, _)| covered(*k));
             let (upgrade_dialog, furniture_bar) = (
@@ -5499,10 +6017,16 @@ pub mod vision {
                         || (matches!(b, Button::UpgradeGold | Button::UpgradeNext)
                             && !upgrade_dialog)
                         || (*b == Button::ExpandGold && !expand)
+                        || (*b == Button::SlotGold && !slot_dialog)
                         || (warning && covered(*b))
                     {
                         continue;
                     }
+                    let b = if *b == Button::ExpandPlot && r.market {
+                        &Button::AddSlot
+                    } else {
+                        b
+                    };
                     // Quest counts only while its badge shows free parties. (Its template is the
                     // button's lower left; the badge sits up and right of it.)
                     let quest_badge = Rect::new(rect.x + 42, rect.y.saturating_sub(32), 30, 30);
@@ -5574,18 +6098,82 @@ pub mod vision {
             if r.button(Button::ExpandGold).is_some() {
                 r.expand_price = price(Button::ExpandGold);
             }
+            if r.button(Button::SlotGold).is_some()
+                && let Some((_, (_, label))) = found.iter().find(|(k, _)| *k == Button::SlotGold)
+            {
+                // The price under the label (with its coin, whose shine can read as a mark).
+                let row = Rect::new(
+                    label.x.saturating_sub(label.w / 3),
+                    label.y + label.h,
+                    label.w * 5 / 3,
+                    label.h + 8,
+                );
+                let text = self.text(c, row.clamp(c.size().0, c.size().1));
+                r.slot_price = parse_price(text.trim_start_matches(['.', ',']));
+            }
+            // The new offer's dialog: its step and numbers, and (on the steps) the arrows by
+            // the number, all placed from its Next (or the summary's Confirm).
+            let next = found.iter().find(|(k, _)| *k == Button::Next);
+            let confirm = found.iter().find(|(k, _)| *k == Button::Confirm);
+            if let Some((_, (at, _))) = next.or(confirm) {
+                r.offer = self.offer_form(c, *at, next.is_none());
+            }
+            if let Some(form) = r.offer
+                && form.step != OfferStep::Summary
+            {
+                let (x, y) = r.button(Button::Next).unwrap_or_default();
+                let mut arrows = vec![
+                    (Button::OfferLess, OFFER_LESS_DX),
+                    (Button::OfferMore, OFFER_MORE_DX),
+                ];
+                if form.step != OfferStep::Duration {
+                    arrows.push((Button::OfferMax, OFFER_MAX_DX));
+                }
+                for (b, dx) in arrows {
+                    let at = (
+                        x.saturating_add_signed(dx),
+                        y.saturating_sub(OFFER_ARROW_UP),
+                    );
+                    let half = OFFER_ARROW_HALF;
+                    r.buttons.push((b, at));
+                    r.seen.push((
+                        format!("{b:?}"),
+                        Rect::new(
+                            at.0.saturating_sub(half),
+                            at.1.saturating_sub(half),
+                            2 * half,
+                            2 * half,
+                        ),
+                    ));
+                }
+            }
             r.upgrade_busy = busy.into_inner().unwrap_or(false);
             r.upgrade_finished = finished.into_inner().unwrap_or(false);
             r.shop = r.button(Button::City).is_some() && r.button(Button::Craft).is_some();
             r.tutorial_text = tbox.into_inner().unwrap_or(false);
             r.craft_menu = title.into_inner().unwrap_or(false);
             // The new offer's item picker, on equipment: its first card (the item the shop has
-            // most of) sits in the bottom-left corner.
+            // most of) sits in the bottom-left corner, the others in a row right of it. Every
+            // whole card is read (how many, and the value).
             if picker.into_inner().unwrap_or(false) {
-                let (_, h) = c.size();
-                let card = Rect::new(5, h.saturating_sub(168), 95, 118);
-                r.buttons.push((Button::OfferItem, card.center()));
-                r.seen.push(("OfferItem".into(), card));
+                let (w, h) = c.size();
+                let card = |i: u32| {
+                    let x = OFFER_CARD_X0 + (i as f32 * OFFER_CARD_PITCH).round() as u32;
+                    Rect::new(x, h.saturating_sub(168), OFFER_CARD_W, 118)
+                };
+                r.buttons.push((Button::OfferItem, card(0).center()));
+                for i in (0..).take_while(|&i| card(i).x + card(i).w <= w) {
+                    let k = card(i);
+                    let at = |(dx, dy, w, h): (u32, u32, u32, u32)| {
+                        Rect::new(k.x + dx, k.y + dy, w, h).clamp(c.size().0, c.size().1)
+                    };
+                    r.offer_cards.push(OfferCard {
+                        at: k.center(),
+                        count: parse_number(&self.text(c, at(OFFER_CARD_COUNT))),
+                        value: parse_number(&self.text(c, at(OFFER_CARD_VALUE))),
+                    });
+                    r.seen.push(("OfferItem".into(), k));
+                }
             }
             r.more = more.into_inner().flatten();
             if r.more.is_none() && r.buttons.is_empty() {
@@ -5824,6 +6412,107 @@ pub mod vision {
             let digits = self.glyphs.read(&c.orig, c.to_orig(badge.pad(2)));
             digits.parse().ok().filter(|&l| (1..=200).contains(&l))
         }
+
+        /// The new offer's dialog, from its Next at `at` (or, on the summary, its Confirm).
+        /// None unless one of the step tabs is lit (yellow) or, for the summary, its rows read.
+        fn offer_form(&self, c: &Canvas, at: (u32, u32), summary: bool) -> Option<OfferForm> {
+            let (w, h) = c.size();
+            let rect = |(dx, dy, rw, rh): (i32, i32, u32, u32)| {
+                Rect::new(
+                    at.0.saturating_add_signed(dx),
+                    at.1.saturating_add_signed(dy),
+                    rw,
+                    rh,
+                )
+                .clamp(w, h)
+            };
+            let number = |area| parse_number(&self.text(c, rect(area)));
+            if summary {
+                let form = OfferForm {
+                    step: OfferStep::Summary,
+                    value: number(SUMMARY_QUANTITY),
+                    info: [number(SUMMARY_EACH), None],
+                    gold: gold_coin(c.image(), rect(SUMMARY_COIN)),
+                    hours: number(SUMMARY_HOURS),
+                };
+                return (form.value.is_some() || form.info[0].is_some()).then_some(form);
+            }
+            let lit = |area| {
+                let r = rect(area);
+                let yellow = (r.y..r.y + r.h)
+                    .flat_map(|y| (r.x..r.x + r.w).map(move |x| (x, y)))
+                    .filter(|&(x, y)| is_tab_yellow(c.image().get(x, y)))
+                    .count();
+                yellow * 2 >= (r.w * r.h) as usize
+            };
+            let step = [
+                (OfferStep::Quantity, OFFER_TAB_QUANTITY),
+                (OfferStep::Price, OFFER_TAB_PRICE),
+                (OfferStep::Duration, OFFER_TAB_DURATION),
+            ]
+            .into_iter()
+            .find(|&(_, area)| lit(area))?
+            .0;
+            let value = number(OFFER_BOX);
+            Some(OfferForm {
+                step,
+                hours: (step == OfferStep::Duration).then_some(value).flatten(),
+                value,
+                info: [number(OFFER_INFO[0]), number(OFFER_INFO[1])],
+                gold: gold_coin(c.image(), rect(OFFER_COIN)),
+            })
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // The market's new offer: its item picker and dialog, laid out at fixed places (work space,
+    // the same at either HUD size), from a large-HUD capture at 1600x900.
+
+    /// Picker cards: the first card's left edge, the distance between cards, a card's width,
+    /// and inside a card the "x22" count and the value under "Value" (x, y, w, h).
+    const OFFER_CARD_X0: u32 = 5;
+    const OFFER_CARD_PITCH: f32 = 102.75;
+    const OFFER_CARD_W: u32 = 95;
+    const OFFER_CARD_COUNT: (u32, u32, u32, u32) = (64, 26, 31, 19);
+    const OFFER_CARD_VALUE: (u32, u32, u32, u32) = (18, 72, 77, 26);
+
+    /// The offer dialog's steps, from its Next's centre (dx, dy, w, h): the step tabs (the
+    /// lit one is yellow), the number between the arrows, the two rows of numbers above it
+    /// and the coin at the price's left.
+    const OFFER_TAB_QUANTITY: (i32, i32, u32, u32) = (-200, -136, 82, 12);
+    const OFFER_TAB_PRICE: (i32, i32, u32, u32) = (-104, -136, 82, 12);
+    const OFFER_TAB_DURATION: (i32, i32, u32, u32) = (-8, -136, 82, 12);
+    const OFFER_BOX: (i32, i32, u32, u32) = (-102, -56, 100, 24);
+    const OFFER_INFO: [(i32, i32, u32, u32); 2] = [(-25, -95, 62, 15), (-25, -79, 62, 16)];
+    const OFFER_COIN: (i32, i32, u32, u32) = (-118, -51, 12, 12);
+    /// The arrows: how far above Next, and left (-) or right of it; how big.
+    const OFFER_ARROW_UP: u32 = 45;
+    const OFFER_LESS_DX: i32 = -146;
+    const OFFER_MORE_DX: i32 = 19;
+    const OFFER_MAX_DX: i32 = 50;
+    const OFFER_ARROW_HALF: u32 = 12;
+    /// The summary, from its Confirm's centre: the quantity, the gold each brings after tax
+    /// (with its coin) and the hours.
+    const SUMMARY_QUANTITY: (i32, i32, u32, u32) = (-25, -114, 40, 12);
+    const SUMMARY_EACH: (i32, i32, u32, u32) = (-17, -95, 37, 12);
+    const SUMMARY_COIN: (i32, i32, u32, u32) = (-29, -94, 10, 10);
+    const SUMMARY_HOURS: (i32, i32, u32, u32) = (-8, -76, 40, 12);
+
+    /// A lit step tab's yellow.
+    fn is_tab_yellow([r, g, b]: [u8; 3]) -> bool {
+        r > 200 && g > 160 && b < 90
+    }
+
+    /// Is `r` of `img` mostly the gold coin (orange-yellow)? A gem's blue, or nothing, isn't.
+    fn gold_coin(img: &Image, r: Rect) -> bool {
+        let gold = (r.y..r.y + r.h)
+            .flat_map(|y| (r.x..r.x + r.w).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let [r, g, b] = img.get(x, y).map(|v| v as i32);
+                r > 190 && g > 80 && r - b > 120
+            })
+            .count();
+        r.w * r.h > 0 && gold * 4 >= (r.w * r.h) as usize
     }
 
     // ---------------------------------------------------------------------------------------
@@ -6280,6 +6969,31 @@ pub mod vision {
         };
         let v: u64 = s.replace(',', "").parse().ok().filter(|_| well_formed)?;
         (PRICE_MIN..=PRICE_MAX).contains(&v).then_some(v)
+    }
+
+    /// The first number in a read like the market prints them next to other marks: "x22",
+    /// "3,150", "12 Hours", "10%", "100+". Only a well-formed one (as [`parse_price`]: groups
+    /// of three after a comma, at most 4 digits without one), from 1 up.
+    pub fn parse_number(s: &str) -> Option<u64> {
+        let start = s.find(|c: char| c.is_ascii_digit())?;
+        let run: String = s[start..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || matches!(c, ',' | '.'))
+            .map(|c| if c == '.' { ',' } else { c })
+            .collect();
+        let run = run.trim_end_matches(',');
+        let mut groups = run.split(',');
+        let first = groups.next()?;
+        let rest: Vec<&str> = groups.collect();
+        let well_formed = if rest.is_empty() {
+            (1..=4).contains(&first.len())
+        } else {
+            (1..=3).contains(&first.len())
+                && !first.starts_with('0')
+                && rest.iter().all(|g| g.len() == 3)
+        };
+        let v: u64 = run.replace(',', "").parse().ok().filter(|_| well_formed)?;
+        (1..=PRICE_MAX).contains(&v).then_some(v)
     }
 
     /// No furniture upgrade or expansion costs less, or more, than this much gold.

@@ -75,15 +75,19 @@ pub enum Knob {
     /// `build_max_pct`: the most of its gold the bot spends on one build. Only while building
     /// is left to Auto ([`BuildMode::Auto`], whose score then picks what to build).
     BuildBudget,
+    /// `market_markup_pct`: what market offers are priced at, as a % of base value. Only while
+    /// the market is used.
+    Markup,
 }
 
 impl Knob {
-    pub const ALL: [Knob; 5] = [
+    pub const ALL: [Knob; 6] = [
         Knob::Surcharge,
         Knob::Discount,
         Knob::ClickDelay,
         Knob::Market,
         Knob::BuildBudget,
+        Knob::Markup,
     ];
 
     /// May Auto change it, under `scope`?
@@ -91,7 +95,7 @@ impl Knob {
         match self {
             Knob::Surcharge | Knob::Discount => scope.selling,
             Knob::ClickDelay => scope.timing,
-            Knob::Market => scope.market,
+            Knob::Market | Knob::Markup => scope.market,
             Knob::BuildBudget => scope.building,
         }
     }
@@ -103,6 +107,7 @@ impl Knob {
             Knob::ClickDelay => s.click_delay_ms as i64,
             Knob::Market => s.use_market.into(),
             Knob::BuildBudget => s.build_max_pct.into(),
+            Knob::Markup => s.market_markup_pct.into(),
         }
     }
 
@@ -116,6 +121,7 @@ impl Knob {
             Knob::ClickDelay => s.click_delay_ms = v.max(0) as u64,
             Knob::Market => s.use_market = v != 0,
             Knob::BuildBudget => s.build_max_pct = pct,
+            Knob::Markup => s.market_markup_pct = v.clamp(0, u16::MAX as i64) as u16,
         }
     }
 
@@ -129,6 +135,9 @@ impl Knob {
 
     /// Why Auto can't test `a` against `b` under `s` (whatever the scope), if it can't.
     fn idle_reason(self, s: &Settings, a: i64, b: i64) -> Option<&'static str> {
+        if self == Knob::Markup && !s.use_market {
+            return Some("the market is no longer used");
+        }
         if self != Knob::BuildBudget {
             return None;
         }
@@ -150,6 +159,7 @@ impl Knob {
             Knob::ClickDelay => (40, 80, 400),
             Knob::Market => (1, 0, 1),
             Knob::BuildBudget => (5, 5, 30),
+            Knob::Markup => (10, 110, 200),
         }
     }
 
@@ -161,6 +171,7 @@ impl Knob {
             Knob::ClickDelay => "Wait after each click",
             Knob::Market => "Visit the market",
             Knob::BuildBudget => "Most gold on one build",
+            Knob::Markup => "Market offer price",
         }
     }
 
@@ -173,6 +184,7 @@ impl Knob {
             Knob::Market if v == 0 => "off".into(),
             Knob::Market => "on".into(),
             Knob::BuildBudget => format!("{v}% of gold"),
+            Knob::Markup => format!("{v}% of base value"),
         }
     }
 }
@@ -729,7 +741,7 @@ impl History {
             .into_iter()
             .filter(|k| k.allowed(&s.auto_scope))
             // Visiting the market or not makes no difference before the shop is big enough.
-            .filter(|k| *k != Knob::Market || stats.shop_level.is_some_and(|l| l >= s.market_level))
+            .filter(|k| !matches!(k, Knob::Market | Knob::Markup) || stats.shop_level.is_some_and(|l| l >= s.market_level))
             .collect();
         for &k in &knobs {
             let last =
