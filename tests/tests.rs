@@ -833,6 +833,42 @@ mod game {
         assert_eq!(game::find(&Settings::default()), Ok(GameInstall::Steam));
         println!("{} (running: {})", dir.display(), game::is_running());
     }
+
+    #[test]
+    fn tells_its_memory_and_threads() {
+        if cfg!(any(windows, target_os = "linux", target_os = "macos")) {
+            assert!(game::memory_mb().is_some_and(|mb| mb > 0));
+            assert!(game::thread_count().is_some_and(|n| n >= 1));
+        }
+    }
+
+    /// Lines written at once from many threads (the bot's and a panicking one) come out whole,
+    /// one per line.
+    #[test]
+    fn activity_lines_never_interleave() {
+        let dir = std::env::temp_dir().join(format!("coinkeeper-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                let dir = &dir;
+                s.spawn(move || {
+                    for i in 0..200 {
+                        coinkeeper::bot::append_activity(dir, &format!("thread {t} line {i} end"));
+                    }
+                });
+            }
+        });
+        let log = std::fs::read_to_string(dir.join("activity.log")).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 8 * 200);
+        assert!(
+            lines
+                .iter()
+                .all(|l| l.ends_with(" end") && l.matches("thread").count() == 1),
+            "{log}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 mod update {

@@ -75,6 +75,10 @@ const RECORD_LOG_MAX: u64 = 2_000_000;
 /// stops the bot.
 pub fn append_activity(dir: &std::path::Path, line: &str) {
     use std::io::Write;
+    // One writer at a time (the bot's thread, a panic on another), so lines never interleave
+    // and the log is started over only once.
+    static WRITING: Mutex<()> = Mutex::new(());
+    let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     let path = dir.join("activity.log");
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > RECORD_LOG_MAX) {
         let _ = std::fs::rename(&path, dir.join("activity.old.log"));
@@ -85,7 +89,8 @@ pub fn append_activity(dir: &std::path::Path, line: &str) {
         .append(true)
         .open(&path)
     {
-        let _ = writeln!(f, "{} {line}", utc_stamp(unix_secs()));
+        let text = format!("{} {line}\n", utc_stamp(unix_secs()));
+        let _ = f.write_all(text.as_bytes());
     }
 }
 
@@ -307,7 +312,8 @@ impl Ctl {
     /// [`MEMORY_NOTE_EVERY`], so a slow leak shows long before it hurts).
     fn note_memory(&self) {
         if let Some(mb) = game::memory_mb() {
-            self.write_record(&format!("Memory in use: {mb} MB"));
+            let threads = game::thread_count().map_or(String::new(), |n| format!(", {n} threads"));
+            self.write_record(&format!("Memory in use: {mb} MB{threads}"));
         }
     }
 
@@ -766,6 +772,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
         let frame = match screen.capture() {
             Ok(f) => {
                 capture_errors = 0;
+                live.capture_failed = false;
                 f
             }
             Err(e) => {
@@ -981,13 +988,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                 ctl.set(BotStatus::Running(why.clone()));
                 // Click no faster than a person would, with a little randomness.
                 let mode = screen.mode();
-                let mut meanwhile = || {
-                    if live.due()
-                        && let Ok(f) = screen.capture()
-                    {
-                        live.offer(ctl, &f);
-                    }
-                };
+                let mut meanwhile = || live.refresh(ctl, &mut screen);
                 match ctl.click_gap(last_click, rng.below(1001), mode, &mut meanwhile) {
                     Ok(()) => {}
                     Err(Press::Stopped) => break,
@@ -1074,11 +1075,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                 // (The live view keeps moving meanwhile.)
                 let until = Instant::now() + poll_every(&settings);
                 while !ctl.stopped() {
-                    if live.due()
-                        && let Ok(f) = screen.capture()
-                    {
-                        live.offer(ctl, &f);
-                    }
+                    live.refresh(ctl, &mut screen);
                     let now = Instant::now();
                     if now >= until {
                         break;
@@ -1390,9 +1387,23 @@ struct Live {
     size: (u32, u32),
     id: u64,
     sent: Option<Instant>,
+    /// A capture for the live view failed: take none until the bot's own next look worked
+    /// (a failing capture may start a new capture session every time).
+    capture_failed: bool,
 }
 
 impl Live {
+    /// Publish a fresh picture from `screen` if one is due (and capture hasn't just failed).
+    fn refresh(&mut self, ctl: &Ctl, screen: &mut impl GameWindow) {
+        if self.capture_failed || !self.due() {
+            return;
+        }
+        match screen.capture() {
+            Ok(f) => self.offer(ctl, &f),
+            Err(_) => self.capture_failed = true,
+        }
+    }
+
     fn read(&mut self, r: &Reading) {
         self.seen.clone_from(&r.seen);
         self.size = r.size;
@@ -1423,11 +1434,7 @@ impl Live {
                 *out = Some(work());
             });
             while !done.load(Ordering::Acquire) {
-                if self.due()
-                    && let Ok(f) = screen.capture()
-                {
-                    self.offer(ctl, &f);
-                }
+                self.refresh(ctl, screen);
                 std::thread::sleep(Duration::from_millis(4));
             }
         });
