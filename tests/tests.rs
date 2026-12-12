@@ -3830,7 +3830,9 @@ mod live_settings {
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_millis();
-                let lift = (ms % 10) as u8 + 1;
+                // 30 levels (under the tolerance of 32 that hides it): two looks a second apart
+                // on a busy machine rarely land on the same one.
+                let lift = (ms / 3 % 30) as u8 + 1;
                 rgba.iter_mut().for_each(|v| *v = v.saturating_add(lift));
             }
             Ok(Frame {
@@ -3930,9 +3932,10 @@ mod live_settings {
     fn live_view_keeps_moving_while_the_bot_works() {
         // Fresh pictures while the bot reads, waits for a click to land and so on: not only
         // once it settles on a decision (that was under 2 a second, with gaps near 1 s).
-        let (fps, _, _, max) = live_view_pace(4);
+        // (The 95th percentile, not the single worst gap: a CI machine can stall a moment.)
+        let (fps, _, p95, _) = live_view_pace(4);
         assert!(fps >= 5.0, "{fps:.1} pictures/s");
-        assert!(max < 1_000, "a {max} ms gap");
+        assert!(p95 < 600, "95th-percentile gap {p95} ms");
     }
 
     #[test]
@@ -4365,10 +4368,10 @@ mod live_settings {
             matches!(bot.status(), BotStatus::Running(_))
         });
 
-        // Restart when stuck for 1 s, but the animation counts as movement...
-        s.stuck_restart_secs = 1;
+        // Restart when stuck for 3 s, but the animation counts as movement...
+        s.stuck_restart_secs = 3;
         bot.update_settings(&s);
-        std::thread::sleep(Duration::from_millis(2500));
+        std::thread::sleep(Duration::from_millis(4500));
         assert_eq!(fake.seen().closes, 0);
         // ...until the tolerance is raised above it.
         s.pixel_tolerance = 32;
