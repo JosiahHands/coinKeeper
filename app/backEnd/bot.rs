@@ -959,6 +959,10 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                 ctl.stats(|s| s.build_gold_spent += gold);
                 ctl.log(format!("Spent {gold} gold on it"));
             }
+            if let Some(gold) = brain.take_market_gold() {
+                ctl.stats(|s| s.market_gold += gold);
+                ctl.log(format!("The market paid {gold} gold for it"));
+            }
             if counts(intent) {
                 circles.progress();
                 restarts = Restarts::default();
@@ -1276,6 +1280,7 @@ fn counts(intent: Intent) -> bool {
             | Intent::QuestCollect
             | Intent::Upgrade
             | Intent::Expand
+            | Intent::FillRequest
     )
 }
 
@@ -1297,6 +1302,7 @@ fn report(ctl: &Ctl, intent: Intent, why: &str) {
         Intent::QuestCollect => s.quests_collected += 1,
         Intent::Upgrade => s.furniture_upgrades += 1,
         Intent::Expand => s.shop_expansions += 1,
+        Intent::FillRequest => s.requests_filled += 1,
         _ => {}
     });
     let line = match intent {
@@ -1316,6 +1322,7 @@ fn report(ctl: &Ctl, intent: Intent, why: &str) {
         Intent::QuestCollect => "Collected a quest's loot".to_string(),
         Intent::Upgrade => "Started a furniture upgrade".to_string(),
         Intent::Expand => "Started expanding the shop".to_string(),
+        Intent::FillRequest => "Filled a buyer's request on the market".to_string(),
         Intent::Customer | Intent::Navigate | Intent::Read | Intent::Refuse => return,
         _ => why.to_string(),
     };
@@ -1927,6 +1934,8 @@ pub enum Intent {
     /// Start a furniture upgrade, or a shop expansion, for gold (see [`Brain::build`]).
     Upgrade,
     Expand,
+    /// Fill a buyer's request on the market from stock, for gold (see [`Brain::in_requests`]).
+    FillRequest,
 }
 
 impl Intent {
@@ -1945,6 +1954,7 @@ impl Intent {
                     | Intent::QuestCollect
                     | Intent::Upgrade
                     | Intent::Expand
+                    | Intent::FillRequest
             )
     }
 
@@ -1983,6 +1993,9 @@ const CRAFT_RETRY: Duration = Duration::from_secs(8);
 const NOTHING_TO_CRAFT_WAIT: Duration = Duration::from_secs(3 * 60);
 /// How often to visit the market.
 const MARKET_EVERY: Duration = Duration::from_secs(15 * 60);
+/// Buyers' requests opened per look at them (the tab shows six), and the longest a look lasts.
+const REQUESTS_PER_LOOK: usize = 6;
+const REQUESTS_TRIP_MAX: Duration = Duration::from_secs(3 * 60);
 /// Go to the city (buildings, quests, market) at most this often while the shop is quiet.
 const CITY_EVERY: Duration = Duration::from_secs(5 * 60);
 /// After an attempt to start a quest that didn't get one going (no heroes free), wait this
@@ -2223,6 +2236,7 @@ enum Timer {
     Market,
     Upgrade,
     Expand,
+    Requests,
 }
 
 /// A click decided on, and the close button (X) showing when it was: once the game reacts,
@@ -2242,6 +2256,9 @@ struct Try {
     /// The price buttons (Surcharge, Discount) were greyed out when it was decided on: lit ones
     /// since belong to the next customer.
     priced: bool,
+    /// Gold it brings from the market, as read when it was decided on (a finished trade's
+    /// amount, a request's Gold Gain).
+    market_gold: Option<u64>,
 }
 
 impl Try {
@@ -2330,6 +2347,18 @@ pub struct Brain {
     spending: Option<Spend>,
     spent: Option<u64>,
     gold: GoldWatch,
+    /// The market's requests (see [`Brain::in_requests`]): not before this, the look under
+    /// way, and the gold a market click just brought in ([`Brain::take_market_gold`]).
+    requests_next: Option<Instant>,
+    requests: Option<RequestLook>,
+    market_earned: Option<u64>,
+}
+
+/// A look through the market's requests: when it started, the cards opened so far.
+#[derive(Clone, Debug)]
+struct RequestLook {
+    since: Instant,
+    opened: Vec<(u32, u32)>,
 }
 
 impl Brain {
@@ -2372,7 +2401,16 @@ impl Brain {
             spending: None,
             spent: None,
             gold: GoldWatch::default(),
+            requests_next: None,
+            requests: None,
+            market_earned: None,
         }
+    }
+
+    /// Gold a market click just brought in (a finished trade collected, a request filled), as
+    /// read before the click, with [`Brain::take_done`]'s `Collect` / `FillRequest`. Taken once.
+    pub fn take_market_gold(&mut self) -> Option<u64> {
+        self.market_earned.take()
     }
 
     /// Gold a furniture upgrade or shop expansion just spent (with [`Brain::take_done`]'s
@@ -2533,6 +2571,7 @@ impl Brain {
         self.unsellable = false;
         self.sale_tries = 0;
         self.plain_price = false;
+        self.requests = None;
     }
 
     /// The bot is about to close something: if a bubble tap just opened it, that bubble
@@ -2603,6 +2642,7 @@ impl Brain {
                 // Paid for once its dialog went away (a "busy" popup over it is refused above).
                 Intent::Upgrade => r.button(Button::UpgradeGold).is_some(),
                 Intent::Expand => r.button(Button::ExpandGold).is_some(),
+                Intent::FillRequest => r.button(Button::FillRequest).is_some(),
                 _ => false,
             };
         if unsettled {
@@ -2620,6 +2660,7 @@ impl Brain {
         if matches!(a.intent, Intent::Upgrade | Intent::Expand) {
             self.spent = self.spending.take().map(|s| s.price);
         }
+        self.market_earned = a.market_gold;
         self.done = Some(a.intent);
     }
 
@@ -2641,6 +2682,7 @@ impl Brain {
             Timer::Market => &mut self.last_market,
             Timer::Upgrade => &mut self.upgrade_next,
             Timer::Expand => &mut self.expand_next,
+            Timer::Requests => &mut self.requests_next,
         }
     }
 
@@ -2701,6 +2743,11 @@ impl Brain {
                 priced: r.button(Button::Sell).is_some()
                     && r.button(Button::Surcharge).is_none()
                     && r.button(Button::Discount).is_none(),
+                market_gold: match intent {
+                    Intent::Collect => r.trade_gold,
+                    Intent::FillRequest => r.request.and_then(|q| q.gain),
+                    _ => None,
+                },
             }),
             Action::Wait(_) => None,
         };
@@ -2961,6 +3008,10 @@ impl Brain {
         if let Some(a) = self.in_market(r, now) {
             return a;
         }
+        // 7c'. Then buyers' requests the shop can fill, for gold.
+        if let Some(a) = self.in_requests(r, now) {
+            return a;
+        }
         // 7d. Building: upgrade furniture and expand the shop with gold (and leave the screens
         //     that takes).
         if let Some(a) = self.build(r, now) {
@@ -3107,6 +3158,111 @@ impl Brain {
         self.arm(Timer::Offer, Some(now + MARKET_EVERY));
         self.start("Putting an item up for sale", LIST_OFFER, now);
         self.errand_step(r, now)
+    }
+
+    /// Buyers' requests on the market, once per visit ([`MARKET_EVERY`]): the Requests tab
+    /// (once nothing else is left to do on the market), then each request for an item the shop
+    /// has (its card highlighted, up to [`REQUESTS_PER_LOOK`]), filled for gold when
+    /// [`Settings::request_worth`] says it pays enough and leaves enough in stock, else closed.
+    ///
+    /// Never anything priced in gems: only "Gold Gain" is ever reported, and only on "Fulfill
+    /// From Inventory" ("Gems Gain" beside it, and "Buy From Market" with its gem price, never).
+    /// A request is only filled in a look the bot started, with every number on it read.
+    fn in_requests(&mut self, r: &Reading, now: Instant) -> Option<Action> {
+        let click = |at, why: String, intent| Some(Action::Click { at, why, intent });
+        if self
+            .requests
+            .as_ref()
+            .is_some_and(|l| now.duration_since(l.since) >= REQUESTS_TRIP_MAX)
+        {
+            self.requests = None;
+        }
+        // A request is open: fill it, or close it.
+        if let Some(deal) = r.request {
+            let close = r.button(Button::Close)?;
+            let verdict = match (deal.gain, deal.value, deal.stock) {
+                (Some(gain), Some(value), Some(stock)) => self
+                    .settings
+                    .request_worth(gain, value, stock)
+                    .map(|()| (gain, value)),
+                _ => Err("its numbers can't be read".into()),
+            };
+            if let Ok((gain, value)) = verdict
+                && self.requests.is_some()
+                && self.market_allowed(r)
+                && let Some(at) = r.button(Button::FillRequest)
+                && !self.cooling(at, now)
+            {
+                return click(
+                    at,
+                    format!("Filling a buyer's request: {gain} gold for an item worth {value}"),
+                    Intent::FillRequest,
+                );
+            }
+            if self.cooling(close, now) {
+                return Some(Action::Wait("Waiting for the request to close".into()));
+            }
+            let why = match verdict {
+                Err(e) => format!("Not filling that request: {e}"),
+                Ok(_) => "Closing a buyer's request".into(),
+            };
+            return click(close, why, Intent::Close);
+        }
+        let due = self.requests_next.is_none_or(|t| now >= t) && self.market_allowed(r);
+        if r.requests_tab {
+            // (The market opens on the tab it was left on.)
+            if self.requests.is_none() {
+                if !due {
+                    return None;
+                }
+                self.arm(Timer::Requests, Some(now + MARKET_EVERY));
+                self.requests = Some(RequestLook {
+                    since: now,
+                    opened: Vec::new(),
+                });
+            }
+            let opened = self.requests.as_ref().map_or(0, |l| l.opened.len());
+            let next = r.request_cards.iter().copied().find(|&c| {
+                !self
+                    .requests
+                    .as_ref()
+                    .is_some_and(|l| l.opened.iter().any(|&o| near(o, c)))
+                    && !self.cooling(c, now)
+            });
+            if opened < REQUESTS_PER_LOOK
+                && let (Some(at), Some(look)) = (next, self.requests.as_mut())
+            {
+                look.opened.push(at);
+                return click(
+                    at,
+                    "Opening a buyer's request for an item the shop has".into(),
+                    Intent::Navigate,
+                );
+            }
+            // Done with them (the market is closed next, see step 8).
+            self.requests = None;
+            return None;
+        }
+        // The market on another tab, with nothing else to do there: its Requests tab.
+        if due
+            && r.market
+            && self.errand.is_none()
+            && r.button(Button::CollectMarket).is_none()
+            && let Some(tab) = r.button(Button::RequestsTab)
+            && !self.cooling(tab, now)
+        {
+            self.arm(Timer::Requests, Some(now + MARKET_EVERY));
+            self.requests = Some(RequestLook {
+                since: now,
+                opened: Vec::new(),
+            });
+            return click(
+                tab,
+                "Looking at buyers' requests on the market".into(),
+                Intent::Navigate,
+            );
+        }
+        None
     }
 
     /// Building, with gold only and as [`Settings::build_wants`] decides (it also keeps to the
@@ -4504,6 +4660,13 @@ pub mod vision {
         Next,
         /// Green "Confirm" on the new offer's summary (gold price, no fee).
         Confirm,
+        /// The market's Requests tab (its cyan arrow), while another of its tabs is showing.
+        /// Only reported under the market's title.
+        RequestsTab,
+        /// "Gold Gain" on "Fulfill From Inventory" (a buyer's request, filled from stock for
+        /// gold). Only reported under that title; "Gems Gain" beside it is never pressed, nor
+        /// anything on "Buy From Market" (same layout, a gem price beside).
+        FillRequest,
 
         // ---- Building (see `Brain::build`) ----
         /// A selected piece of furniture's "Upgrade" (green arrow, in the bar along the
@@ -4578,8 +4741,28 @@ pub mod vision {
         /// A Back along the bottom of a screen nothing else is recognized on (which this
         /// doesn't make recognized): tried before tapping past it.
         pub back_out: Option<(u32, u32)>,
+        /// The market is open (its title shows), on its Requests tab.
+        pub market: bool,
+        pub requests_tab: bool,
+        /// On the Requests tab: the requests for items the shop has (their cards highlighted),
+        /// where to tap each.
+        pub request_cards: Vec<(u32, u32)>,
+        /// "Fulfill From Inventory" is open: what it reads.
+        pub request: Option<RequestDeal>,
+        /// The gold on the finished trade that [`Button::CollectMarket`] collects ("x378",
+        /// "x18k"), when it pays gold and reads clearly.
+        pub trade_gold: Option<u64>,
         /// Everything recognized, labelled, for the GUI's live view.
         pub seen: Vec<(String, Rect)>,
+    }
+
+    /// A buyer's request as "Fulfill From Inventory" shows it: the gold it pays ("Gold Gain"),
+    /// the item's base value, and how many the shop has ("In Inventory"). None where unread.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct RequestDeal {
+        pub gain: Option<u64>,
+        pub value: Option<u64>,
+        pub stock: Option<u64>,
     }
 
     impl Reading {
@@ -4762,6 +4945,32 @@ pub mod vision {
         // Retry on the loading screen's Steam error, at both HUD sizes' work scales.
         ("retry", 98, 1197, 176, 48),
         ("retry_small", 275, 1197, 110, 30),
+        // The market's requests (HUD-size captures, Large HUD): its title, the Requests tab
+        // selected and not, "Fulfill From Inventory" and its "Gold Gain"; and the gold on
+        // finished trades ("x378", "x18k"), learned as text.
+        ("market_title", 0, 1251, 52, 18),
+        ("market_requests_on", 53, 1251, 54, 16),
+        ("market_requests_tab", 108, 1251, 21, 18),
+        ("fulfill_title", 130, 1251, 90, 20),
+        ("fulfill_gold", 221, 1251, 50, 16),
+        ("text_trade", 272, 1251, 72, 42),
+        ("text_trade2", 345, 1251, 70, 42),
+        // Another finished trade's "COLLECT!" (on the card below, `market_collect` scores
+        // under its threshold).
+        ("market_collect2", 416, 1251, 58, 18),
+    ];
+
+    /// Text templates and what they say: the characters the text reader knows.
+    const TEXT_STRIPS: &[(&str, &str)] = &[
+        ("text_energy", "93/290"),
+        ("text_gold", "86"),
+        ("text_gems", "347"),
+        ("text_city", "5,697"),
+        ("text_level", "30"),
+        ("text_energy2", "113/290"),
+        ("text_energy3", "118/290"),
+        ("text_blue", "345"),
+        ("text_m", "M"),
     ];
 
     /// A UI element: one or more looks (e.g. greyed out in the tutorial, coloured normally),
@@ -4921,7 +5130,13 @@ pub mod vision {
         big_hud: Ui,
         /// The pet screen's Feed button (its Back then counts, wherever it sits).
         pet_feed: Ui,
+        /// The market's title, its Requests tab selected, and "Fulfill From Inventory".
+        market_title: Ui,
+        requests_on: Ui,
+        fulfill_title: Ui,
         glyphs: Glyphs,
+        /// [`Self::glyphs`] plus the "x" and "k" of a finished trade's amount ("x18k").
+        trade_glyphs: Glyphs,
     }
 
     /// Bubbles shrink as the camera zooms out; search these sizes (1.0 = fully zoomed in).
@@ -5248,7 +5463,12 @@ pub mod vision {
                     // is the same yellow on green. (No green hint: the card is far bigger.)
                     (
                         Button::CollectMarket,
-                        Ui::new(&["market_collect"], true, Zone::Center, 0.85),
+                        Ui::new(
+                            &["market_collect", "market_collect2"],
+                            true,
+                            Zone::Center,
+                            0.85,
+                        ),
                     ),
                     (
                         Button::CreateOffer,
@@ -5265,6 +5485,16 @@ pub mod vision {
                     (
                         Button::Confirm,
                         Ui::new(&["offer_confirm"], true, Zone::Center, 0.9).hint(is_bar_green),
+                    ),
+                    // The market's requests. In colour: the tab is a cyan arrow (Offers' is
+                    // green), and Gold Gain is yellow (Gems Gain beside it is grey).
+                    (
+                        Button::RequestsTab,
+                        Ui::new(&["market_requests_tab"], false, Zone::Center, 0.85),
+                    ),
+                    (
+                        Button::FillRequest,
+                        Ui::new(&["fulfill_gold"], false, Zone::Center, 0.85).aim(0, 9),
                     ),
                 ],
                 tutorial_box: Ui::new(&["tutorial_box"], true, Zone::TopMiddleRight, 0.85),
@@ -5295,17 +5525,17 @@ pub mod vision {
                 offer_tab_on: Ui::new(&["offer_tab_on"], false, Zone::Bottom, 0.9),
                 big_hud: Ui::new(&["shop_city_big"], true, Zone::Bottom, 0.85),
                 pet_feed: Ui::new(&["pet_feed"], false, Zone::Bottom, 0.85),
-                glyphs: Glyphs::build(&[
-                    ("text_energy", "93/290"),
-                    ("text_gold", "86"),
-                    ("text_gems", "347"),
-                    ("text_city", "5,697"),
-                    ("text_level", "30"),
-                    ("text_energy2", "113/290"),
-                    ("text_energy3", "118/290"),
-                    ("text_blue", "345"),
-                    ("text_m", "M"),
-                ]),
+                market_title: Ui::new(&["market_title"], true, Zone::Center, 0.85),
+                requests_on: Ui::new(&["market_requests_on"], false, Zone::Center, 0.85),
+                fulfill_title: Ui::new(&["fulfill_title"], true, Zone::Center, 0.85),
+                glyphs: Glyphs::build(TEXT_STRIPS),
+                trade_glyphs: Glyphs::build(
+                    &[
+                        TEXT_STRIPS,
+                        &[("text_trade", "x378"), ("text_trade2", "x18k")],
+                    ]
+                    .concat(),
+                ),
             }
         }
 
@@ -5370,6 +5600,8 @@ pub mod vision {
             let (kind, complete) = (OnceLock::new(), OnceLock::new());
             let (energy, level) = (OnceLock::new(), OnceLock::new());
             let (gold, gems) = (OnceLock::new(), OnceLock::new());
+            let (market, requests_on, fulfill) =
+                (OnceLock::new(), OnceLock::new(), OnceLock::new());
             let mut jobs: Vec<Box<dyn Fn() + Sync + '_>> = Vec::new();
             // First the gray and colour pyramids, side by side (the searches wait for them),
             // and the world's copy.
@@ -5410,6 +5642,15 @@ pub mod vision {
             jobs.push(Box::new(|| {
                 let _ = more.set(self.more.find(c).map(|m| m.rect.center()));
             }));
+            for (ui, slot) in [
+                (&self.market_title, &market),
+                (&self.requests_on, &requests_on),
+                (&self.fulfill_title, &fulfill),
+            ] {
+                jobs.push(Box::new(move || {
+                    let _ = slot.set(ui.find(c).map(|m| m.rect));
+                }));
+            }
             for ((_, ui), slot) in self.buttons.iter().zip(&buttons) {
                 jobs.push(Box::new(move || {
                     let _ = slot.set(ui.click(c));
@@ -5478,6 +5719,20 @@ pub mod vision {
                 has(Button::FurnitureUpgrade),
             );
             let bottom_right = Zone::BottomRight.rect(c.size());
+            // The market's requests: the tab only under the market's title (and not once
+            // selected), Gold Gain only under "Fulfill From Inventory". The selected tab must
+            // have its cyan arrow (Offers', in the same place, is green); the market is its
+            // title over its row of tabs ("Buy From Market" ends in the same word).
+            let requests_on = requests_on
+                .into_inner()
+                .flatten()
+                .filter(|t| cyan_arrow(c.image(), *t));
+            let market: Option<Rect> = market
+                .into_inner()
+                .flatten()
+                .filter(|_| requests_on.is_some() || has(Button::RequestsTab));
+            let requests_on = requests_on.filter(|_| market.is_some());
+            let fulfill: Option<Rect> = fulfill.into_inner().flatten();
             // The pet's screen: its Back counts wherever it sits, and its arrows aren't the
             // tutorial's (see below).
             r.pet = pet.into_inner().unwrap_or(false) && has(Button::Back);
@@ -5499,6 +5754,9 @@ pub mod vision {
                         || (matches!(b, Button::UpgradeGold | Button::UpgradeNext)
                             && !upgrade_dialog)
                         || (*b == Button::ExpandGold && !expand)
+                        || (*b == Button::RequestsTab
+                            && (market.is_none() || requests_on.is_some()))
+                        || (*b == Button::FillRequest && fulfill.is_none())
                         || (warning && covered(*b))
                     {
                         continue;
@@ -5574,6 +5832,27 @@ pub mod vision {
             if r.button(Button::ExpandGold).is_some() {
                 r.expand_price = price(Button::ExpandGold);
             }
+            // The market: its Requests tab's highlighted cards, a request's numbers, and the
+            // gold on a finished trade.
+            let label = |b: Button| {
+                r.button(b)
+                    .and(found.iter().find(|(k, _)| *k == b).map(|(_, (_, l))| *l))
+            };
+            let (fill_label, collect_label) =
+                (label(Button::FillRequest), label(Button::CollectMarket));
+            r.market = market.is_some();
+            if let Some(tab) = requests_on {
+                r.requests_tab = true;
+                for card in request_cards(c, tab) {
+                    r.request_cards.push(card.center());
+                    r.seen.push(("Request".into(), card));
+                }
+            }
+            if fulfill.is_some() {
+                r.request =
+                    Some(fill_label.map_or_else(RequestDeal::default, |l| self.request_deal(c, l)));
+            }
+            r.trade_gold = collect_label.and_then(|l| self.trade_gold(c, l));
             r.upgrade_busy = busy.into_inner().unwrap_or(false);
             r.upgrade_finished = finished.into_inner().unwrap_or(false);
             r.shop = r.button(Button::City).is_some() && r.button(Button::Craft).is_some();
@@ -5811,6 +6090,66 @@ pub mod vision {
             parse_amount(&self.text(c, text))
         }
 
+        /// "Fulfill From Inventory"'s numbers, placed from its Gold Gain label (`label`, as
+        /// matched): the gain under it, base value and stock in the rows up and right of it.
+        fn request_deal(&self, c: &Canvas, label: Rect) -> RequestDeal {
+            let k = label.w as f32 / 50.0;
+            let at = |dx: f32, dy: f32, w: f32, h: f32| {
+                Rect::new(
+                    (label.x as f32 + dx * k).max(0.0) as u32,
+                    (label.y as f32 + dy * k).max(0.0) as u32,
+                    (w * k) as u32,
+                    (h * k) as u32,
+                )
+                .clamp(c.size().0, c.size().1)
+            };
+            let read = |r: Rect| parse_count(&self.text(c, r));
+            RequestDeal {
+                gain: read(at(-16.0, 16.0, 83.0, 24.0)),
+                value: read(at(133.0, -78.0, 50.0, 18.0)),
+                stock: read(at(133.0, -57.0, 50.0, 18.0)),
+            }
+        }
+
+        /// The gold a finished trade's card pays ("x378" over "COLLECT!", `label` as matched),
+        /// if its picture is a gold coin (a finished request of the shop's own pays items).
+        fn trade_gold(&self, c: &Canvas, label: Rect) -> Option<u64> {
+            let k = label.w as f32 / 58.0;
+            let at = |dx: f32, dy: f32, w: f32, h: f32| {
+                Rect::new(
+                    (label.x as f32 + dx * k).max(0.0) as u32,
+                    (label.y as f32 + dy * k).max(0.0) as u32,
+                    (w * k) as u32,
+                    (h * k) as u32,
+                )
+                .clamp(c.size().0, c.size().1)
+            };
+            let coin = at(12.0, -44.0, 24.0, 14.0);
+            let img = c.image();
+            let gold = (coin.y..coin.y + coin.h)
+                .flat_map(|y| (coin.x..coin.x + coin.w).map(move |x| (x, y)))
+                .filter(|&(x, y)| {
+                    let [r, g, b] = img.get(x, y).map(i32::from);
+                    r > 200 && g > 120 && b < 100 && r - b > 120
+                })
+                .count();
+            if gold * 3 < (coin.w * coin.h) as usize {
+                return None;
+            }
+            // The amount starts at the first character as tall as the rest, after the shorter
+            // "x" (which, drawn small, can come apart in two).
+            let row = c.to_orig(at(22.0, -26.0, 34.0, 17.0));
+            let parts = runs(&c.orig, row);
+            let tallest = parts.iter().map(|p| p.h).max()?;
+            let first = parts.iter().position(|p| p.h * 5 >= tallest * 4)?;
+            if first == 0 {
+                return None;
+            }
+            let x0 = parts[first].x;
+            let amount = Rect::new(x0, row.y, row.x + row.w - x0, row.h);
+            parse_trade(&format!("x{}", self.trade_glyphs.read(&c.orig, amount)))
+        }
+
         /// Shop level from the blue shield badge in the top-left corner.
         fn level(&self, c: &Canvas) -> Option<u32> {
             let blue = |[r, g, b]: [u8; 3]| b > 200 && r < 90 && (60..200).contains(&g);
@@ -5845,6 +6184,69 @@ pub mod vision {
     const CARD_NEEDS_UP: (u32, u32) = (87, 70);
     const CARD_TOP_UP: u32 = 171;
     const CARD_BOTTOM_UP: u32 = 51;
+
+    /// The market's Requests tab: its six cards (three by two), their top-left corners from the
+    /// selected tab's match (work space, at the template's size), and their size.
+    const REQUEST_CARDS: [(i32, i32); 6] = [
+        (-136, 35),
+        (-45, 35),
+        (45, 35),
+        (-136, 107),
+        (-45, 107),
+        (45, 107),
+    ];
+    const REQUEST_CARD: (u32, u32) = (83, 64);
+    /// A spot of plain card background, left of the price: (left, top, width, height) in a card.
+    const REQUEST_CARD_BG: (u32, u32, u32, u32) = (2, 45, 16, 5);
+
+    /// Request cards the game highlights (a lighter background): items the shop has.
+    pub fn request_cards(c: &Canvas, tab: Rect) -> Vec<Rect> {
+        let k = tab.w as f32 / 54.0;
+        let s = |v: u32| (v as f32 * k).round() as u32;
+        let img = c.image();
+        REQUEST_CARDS
+            .iter()
+            .filter_map(|&(dx, dy)| {
+                let x = tab.x as i32 + (dx as f32 * k).round() as i32;
+                let y = tab.y as i32 + (dy as f32 * k).round() as i32;
+                let card = Rect::new(
+                    u32::try_from(x).ok()?,
+                    u32::try_from(y).ok()?,
+                    s(REQUEST_CARD.0),
+                    s(REQUEST_CARD.1),
+                );
+                (card.x + card.w <= img.w && card.y + card.h <= img.h).then_some(card)
+            })
+            .filter(|card| {
+                let (bx, by, bw, bh) = REQUEST_CARD_BG;
+                let bg = Rect::new(card.x + s(bx), card.y + s(by), s(bw).max(1), s(bh).max(1));
+                let lit = (bg.y..bg.y + bg.h)
+                    .flat_map(|y| (bg.x..bg.x + bg.w).map(move |x| (x, y)))
+                    .filter(|&(x, y)| is_request_lit(img.get(x, y)))
+                    .count();
+                lit * 5 >= (bg.w * bg.h) as usize * 3
+            })
+            .collect()
+    }
+
+    /// The selected Requests tab's arrow, in the left quarter of its match `tab`, is cyan.
+    fn cyan_arrow(img: &Image, tab: Rect) -> bool {
+        let a = Rect::new(tab.x, tab.y, (tab.w / 4).max(1), tab.h).clamp(img.w, img.h);
+        let cyan = (a.y..a.y + a.h)
+            .flat_map(|y| (a.x..a.x + a.w).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let [r, g, b] = img.get(x, y).map(i32::from);
+                b > 170 && g > 140 && r < 120
+            })
+            .count();
+        cyan * 8 >= (a.w * a.h) as usize
+    }
+
+    /// A highlighted request card's mauve (a plain card is a darker purple).
+    fn is_request_lit([r, g, b]: [u8; 3]) -> bool {
+        let (r, g, b) = (r as i32, g as i32, b as i32);
+        r >= 70 && b >= 52 && r >= g + 25 && r < 200
+    }
 
     /// Card background: plain purple, or the yellow of a highlighted item. Locked cards are
     /// grey and never counted.
@@ -6266,6 +6668,28 @@ pub mod vision {
     /// well-formed and plausible ones: a price cut short or with a digit lost ("1,250,0",
     /// "1,25,000") reads as nothing rather than as a smaller price.
     pub fn parse_price(s: &str) -> Option<u64> {
+        parse_grouped(s).filter(|v| (PRICE_MIN..=PRICE_MAX).contains(v))
+    }
+
+    /// A number in a dialog ("0", "23", "5,000"), after any marks before it (a coin icon's
+    /// glint reads as "."). Only well-formed ones, as [`parse_price`].
+    pub fn parse_count(s: &str) -> Option<u64> {
+        parse_grouped(s.trim_start_matches(|ch: char| !ch.is_ascii_digit()))
+    }
+
+    /// The amount on a finished trade's card: "x378", "x18k" (also "x1.5M"). Its "x" must be
+    /// there, read as "x" or (drawn small, in two pieces) as unknown marks.
+    pub fn parse_trade(s: &str) -> Option<u64> {
+        let n = s.trim_start_matches(|ch: char| !ch.is_ascii_digit());
+        let x = &s[..s.len() - n.len()];
+        if x.is_empty() || !x.chars().all(|ch| matches!(ch, 'x' | '?' | '.' | ',')) {
+            return None;
+        }
+        parse_amount(&n.replace('k', "K")).filter(|&v| v > 0)
+    }
+
+    /// A whole number with its thousands grouped by commas (or up to 4 digits without).
+    fn parse_grouped(s: &str) -> Option<u64> {
         let mut groups = s.split(',');
         let first = groups.next()?;
         let ok = |g: &str, len: std::ops::RangeInclusive<usize>| {
@@ -6278,8 +6702,7 @@ pub mod vision {
         } else {
             ok(first, 1..=3) && !first.starts_with('0') && rest.iter().all(|g| ok(g, 3..=3))
         };
-        let v: u64 = s.replace(',', "").parse().ok().filter(|_| well_formed)?;
-        (PRICE_MIN..=PRICE_MAX).contains(&v).then_some(v)
+        s.replace(',', "").parse().ok().filter(|_| well_formed)
     }
 
     /// No furniture upgrade or expansion costs less, or more, than this much gold.

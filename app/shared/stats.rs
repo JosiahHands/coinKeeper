@@ -75,15 +75,19 @@ pub enum Knob {
     /// `build_max_pct`: the most of its gold the bot spends on one build. Only while building
     /// is left to Auto ([`BuildMode::Auto`], whose score then picks what to build).
     BuildBudget,
+    /// `request_min_pct`: the least a market request must pay, in % of the item's value, to
+    /// be filled. Only while the bot visits the market.
+    RequestPay,
 }
 
 impl Knob {
-    pub const ALL: [Knob; 5] = [
+    pub const ALL: [Knob; 6] = [
         Knob::Surcharge,
         Knob::Discount,
         Knob::ClickDelay,
         Knob::Market,
         Knob::BuildBudget,
+        Knob::RequestPay,
     ];
 
     /// May Auto change it, under `scope`?
@@ -91,7 +95,7 @@ impl Knob {
         match self {
             Knob::Surcharge | Knob::Discount => scope.selling,
             Knob::ClickDelay => scope.timing,
-            Knob::Market => scope.market,
+            Knob::Market | Knob::RequestPay => scope.market,
             Knob::BuildBudget => scope.building,
         }
     }
@@ -103,6 +107,7 @@ impl Knob {
             Knob::ClickDelay => s.click_delay_ms as i64,
             Knob::Market => s.use_market.into(),
             Knob::BuildBudget => s.build_max_pct.into(),
+            Knob::RequestPay => s.request_min_pct.into(),
         }
     }
 
@@ -116,6 +121,7 @@ impl Knob {
             Knob::ClickDelay => s.click_delay_ms = v.max(0) as u64,
             Knob::Market => s.use_market = v != 0,
             Knob::BuildBudget => s.build_max_pct = pct,
+            Knob::RequestPay => s.request_min_pct = v.clamp(0, u32::MAX.into()) as u32,
         }
     }
 
@@ -129,6 +135,9 @@ impl Knob {
 
     /// Why Auto can't test `a` against `b` under `s` (whatever the scope), if it can't.
     fn idle_reason(self, s: &Settings, a: i64, b: i64) -> Option<&'static str> {
+        if self == Knob::RequestPay && !s.use_market {
+            return Some("the bot no longer visits the market");
+        }
         if self != Knob::BuildBudget {
             return None;
         }
@@ -150,6 +159,7 @@ impl Knob {
             Knob::ClickDelay => (40, 80, 400),
             Knob::Market => (1, 0, 1),
             Knob::BuildBudget => (5, 5, 30),
+            Knob::RequestPay => (25, 100, 400),
         }
     }
 
@@ -161,6 +171,7 @@ impl Knob {
             Knob::ClickDelay => "Wait after each click",
             Knob::Market => "Visit the market",
             Knob::BuildBudget => "Most gold on one build",
+            Knob::RequestPay => "Fill market requests paying",
         }
     }
 
@@ -173,6 +184,7 @@ impl Knob {
             Knob::Market if v == 0 => "off".into(),
             Knob::Market => "on".into(),
             Knob::BuildBudget => format!("{v}% of gold"),
+            Knob::RequestPay => format!("{v}% of value"),
         }
     }
 }
@@ -195,6 +207,9 @@ pub struct Sample {
     pub buildings: u32,
     pub rewards: u32,
     pub clicks: u32,
+    /// Gold the market brought in (part of `gold`), and requests filled.
+    pub market_gold: u64,
+    pub requests: u32,
     /// Auto was on.
     pub auto: bool,
 }
@@ -217,6 +232,8 @@ impl Sample {
             buildings: d(a.buildings_completed, b.buildings_completed),
             rewards: d(a.rewards_claimed, b.rewards_claimed),
             clicks: d(a.clicks, b.clicks),
+            market_gold: b.market_gold.saturating_sub(a.market_gold),
+            requests: d(a.requests_filled, b.requests_filled),
             auto: false,
         }
     }
@@ -228,6 +245,8 @@ pub enum Metric {
     Gold,
     Customers,
     Crafts,
+    /// Gold from the market alone (trades collected, requests filled).
+    MarketGold,
 }
 
 impl Metric {
@@ -236,6 +255,7 @@ impl Metric {
             Metric::Gold => s.gold as f64,
             Metric::Customers => s.customers.into(),
             Metric::Crafts => s.crafts.into(),
+            Metric::MarketGold => s.market_gold as f64,
         }
     }
 }

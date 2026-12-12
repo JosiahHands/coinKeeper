@@ -1009,6 +1009,8 @@ impl App {
                 ("Crafts started", compact(s.crafts_started.into())),
                 ("Trades collected", compact(s.trades_collected.into())),
                 ("Offers listed", compact(s.offers_listed.into())),
+                ("Requests filled", compact(s.requests_filled.into())),
+                ("Gold from market", compact(s.market_gold)),
                 ("Buildings done", compact(s.buildings_completed.into())),
                 ("Quests started", compact(s.quests_started.into())),
                 ("Quests collected", compact(s.quests_collected.into())),
@@ -1407,7 +1409,10 @@ impl App {
                             &mut scope.selling,
                             "Selling: when to surcharge and discount",
                         );
-                        ui.checkbox(&mut scope.market, "Market: whether to visit it");
+                        ui.checkbox(
+                            &mut scope.market,
+                            "Market: whether to visit it, which requests to fill",
+                        );
                         ui.checkbox(&mut scope.timing, "Timing: the wait after each click");
                         ui.checkbox(
                             &mut scope.building,
@@ -1551,6 +1556,33 @@ impl App {
                             );
                         },
                     );
+                    setting_row(
+                        ui,
+                        "Fill buyers' requests paying at least",
+                        "Requests for items you have are filled for gold (never gems) only when \
+                         they pay this much of the item's value. Auto may change it.",
+                        |ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut s.request_min_pct)
+                                    .update_while_editing(false)
+                                    .range(100..=1000)
+                                    .suffix("% of value"),
+                            );
+                        },
+                    );
+                    setting_row(
+                        ui,
+                        "Keep at least",
+                        "A request is filled only if this many of the item are left after.",
+                        |ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut s.market_keep)
+                                    .update_while_editing(false)
+                                    .range(0..=1000)
+                                    .suffix(" of each item"),
+                            );
+                        },
+                    );
                 });
             });
             ui.add_space(GAP);
@@ -1674,6 +1706,7 @@ impl App {
                     ("Gold per hour", rate(Metric::Gold)),
                     ("Customers per hour", rate(Metric::Customers)),
                     ("Crafts per hour", rate(Metric::Crafts)),
+                    ("Market gold per hour", rate(Metric::MarketGold)),
                     ("Time played", fmt_duration(played)),
                     ("Auto changes kept", format!("{kept} of {}", tested.len())),
                 ],
@@ -1701,6 +1734,10 @@ impl App {
         for (metric, title) in [
             (Metric::Gold, "Gold earned per hour"),
             (Metric::Customers, "Customers served per hour"),
+            (
+                Metric::MarketGold,
+                "Market gold per hour (trades collected, requests filled)",
+            ),
         ] {
             card(ui, |ui| {
                 card_title(
