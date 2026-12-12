@@ -100,6 +100,11 @@ pub fn memory_mb() -> Option<u64> {
     imp::memory_mb()
 }
 
+/// Threads this app has running now, if the system tells.
+pub fn thread_count() -> Option<u32> {
+    imp::thread_count()
+}
+
 /// The game's folder inside whichever Steam library has it, if Steam has it installed.
 pub fn steam_game_dir() -> Option<PathBuf> {
     steam_roots().iter().find_map(|root| {
@@ -448,6 +453,29 @@ mod imp {
         .ok()?;
         Some(c.PrivateUsage as u64 / 1_000_000)
     }
+
+    pub fn thread_count() -> Option<u32> {
+        let me = std::process::id();
+        // SAFETY: plain Toolhelp snapshot walk; the entry struct is sized as the API requires.
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+            let mut entry = PROCESSENTRY32W {
+                dwSize: size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            let mut found = None;
+            let mut ok = Process32FirstW(snap, &mut entry).is_ok();
+            while ok {
+                if entry.th32ProcessID == me {
+                    found = Some(entry.cntThreads);
+                    break;
+                }
+                ok = Process32NextW(snap, &mut entry).is_ok();
+            }
+            let _ = CloseHandle(snap);
+            found
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -492,6 +520,12 @@ mod imp {
         let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
         Some(kb / 1000)
     }
+
+    pub fn thread_count() -> Option<u32> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let line = status.lines().find(|l| l.starts_with("Threads:"))?;
+        line.split_whitespace().nth(1)?.parse().ok()
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -525,6 +559,16 @@ mod imp {
         let kb: u64 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
         Some(kb / 1000)
     }
+
+    pub fn thread_count() -> Option<u32> {
+        // `ps -M` lists the process's threads, one line each after a header line.
+        let out = Command::new("ps")
+            .args(["-M", "-p", &std::process::id().to_string()])
+            .output()
+            .ok()?;
+        let lines = String::from_utf8_lossy(&out.stdout).lines().count() as u32;
+        (lines > 1).then(|| lines - 1)
+    }
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
@@ -544,6 +588,10 @@ mod imp {
     }
 
     pub fn memory_mb() -> Option<u64> {
+        None
+    }
+
+    pub fn thread_count() -> Option<u32> {
         None
     }
 }
@@ -947,10 +995,15 @@ pub mod screen {
             }
         }
 
+        /// Least time between starting capture sessions (each one a new graphics device).
+        const CAPTURE_RESTART_EVERY: Duration = Duration::from_secs(1);
+
         pub struct Window {
             /// `HWND` as an integer so `Window` is `Send`.
             hwnd: isize,
             capture: Option<Capture>,
+            /// When a capture session was last started (see [`CAPTURE_RESTART_EVERY`]).
+            capture_started: Option<Instant>,
             last_frame: Option<Frame>,
             /// Tick right after our own last real click (Idle mode), and where we left the cursor.
             bot_input_tick: Option<(u32, (i32, i32))>,
@@ -970,6 +1023,7 @@ pub mod screen {
                 Ok(Self {
                     hwnd: hwnd.0 as isize,
                     capture: None,
+                    capture_started: None,
                     last_frame: None,
                     bot_input_tick: None,
                     user_input_tick: Cell::new(last_input_tick()),
@@ -1012,6 +1066,17 @@ pub mod screen {
                     restore_quietly(hwnd);
                 }
                 if self.capture.is_none() {
+                    // A session is a new graphics device and driver threads: after a failure,
+                    // start one at most about once a second.
+                    if self
+                        .capture_started
+                        .is_some_and(|t| t.elapsed() < CAPTURE_RESTART_EVERY)
+                    {
+                        return Err("Capturing the Shop Titans window failed; trying again \
+                                    shortly."
+                            .into());
+                    }
+                    self.capture_started = Some(Instant::now());
                     self.capture = Some(Capture::new(hwnd).map_err(|e| {
                         format!("Couldn't start capturing the Shop Titans window: {e}")
                     })?);
@@ -1046,8 +1111,10 @@ pub mod screen {
                             .into()),
                     },
                     Err(e) => {
-                        // Drop the session so the next call starts a fresh one.
+                        // Drop the session so a later call starts a fresh one, which must then
+                        // show a picture of its own (an old one would hide a lasting failure).
                         self.capture = None;
+                        self.last_frame = None;
                         Err(format!("Capturing the Shop Titans window failed: {e}"))
                     }
                 }
@@ -1862,8 +1929,16 @@ pub mod screen {
             let done = lock(m);
             let want = HOOKS_ASKED.fetch_add(1, Ordering::SeqCst) + 1;
             // SAFETY: posting to our own thread, which has a message queue.
-            unsafe { PostThreadMessageW(id, msg, WPARAM(want as usize), LPARAM(0)) }
-                .map_err(|e| format!("Couldn't reach the input watcher: {e}"))?;
+            if let Err(e) = unsafe { PostThreadMessageW(id, msg, WPARAM(want as usize), LPARAM(0)) }
+            {
+                // The thread is gone: start a new one next time.
+                drop(done);
+                let mut known = lock(&HOOK_THREAD);
+                if *known == Some(id) {
+                    *known = None;
+                }
+                return Err(format!("Couldn't reach the input watcher: {e}"));
+            }
             let (done, _) = cv
                 .wait_timeout_while(done, Duration::from_secs(2), |d| d.0 < want)
                 .unwrap_or_else(|e| e.into_inner());
