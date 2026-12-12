@@ -2,13 +2,18 @@
 //!
 //! While the bot plays, the GUI hands [`History::tick`] the session's counters. Every
 //! [`SAMPLE_SECS`] of play becomes a [`Sample`] (gold earned, customers served...), kept on disk
-//! for the Stats tab's charts, in Manual and Auto alike.
+//! for the Stats tab's charts, in Manual and Auto alike. Only time actually played counts:
+//! not launching the game, nor Idle mode's pauses while the user has the PC.
 //!
 //! Auto ([`Tuning::Auto`]) tests one setting change at a time. A test plays the current value
 //! ("A") and one step away ("B") in equal blocks, in the order A B B A B A A B, so a slow drift
-//! in how busy the shop is lands on both alike. Then it compares the gold earned per hour of the
-//! two with Welch's t-test: B is kept only when it earned more with p < [`SIGNIFICANCE`]
-//! (one-sided), otherwise the setting goes back to A. Nothing Auto may change spends gems.
+//! in how busy the shop is lands on both alike. The first third of each block isn't measured
+//! (energy and stock carry over from the block before). Then it compares the gold earned per
+//! hour of the two with Welch's t-test: B wins a round when it earned more with
+//! p < [`SIGNIFICANCE`] (one-sided). It is kept only after [`WINS_NEEDED`] rounds in a row,
+//! otherwise the setting goes back to A. A kept change is tested the other way again after
+//! [`RETEST_AFTER_SECS`], so a lucky keep doesn't stay forever. Nothing Auto may change spends
+//! gems.
 
 use crate::types::{AutoScope, BotStats, BuildMode, Settings, Tuning};
 use serde::{Deserialize, Serialize};
@@ -36,11 +41,16 @@ const ORDER: [Arm; 8] = [
 ];
 /// Blocks per test.
 pub const BLOCKS: usize = ORDER.len();
-/// A change is kept when the chance that it isn't really better is below this.
+/// A change wins a round when the chance that it isn't really better is below this.
 pub const SIGNIFICANCE: f64 = 0.05;
+/// Rounds in a row a change must win to be kept: a change that makes no difference then gets
+/// kept about once in 400 tests, not once in 20.
+pub const WINS_NEEDED: u32 = 2;
 /// A change that was tested and turned down isn't tried again for this long (the shop changes
 /// as it grows).
 const RETRY_AFTER_SECS: u64 = 7 * 86_400;
+/// A kept change is tested the other way again after this long.
+pub const RETEST_AFTER_SECS: u64 = 3 * 86_400;
 /// A test whose B earns less than this share of A after two blocks each ends early.
 const GIVE_UP_BELOW: f64 = 0.5;
 
@@ -96,16 +106,40 @@ impl Knob {
         }
     }
 
+    /// Set it to `v` as is (only kept within what the setting can hold): a value the user chose
+    /// outside Auto's own range comes back exactly.
     pub fn set(self, s: &mut Settings, v: i64) {
-        let (_, lo, hi) = self.range();
-        let v = v.clamp(lo, hi);
+        let pct = v.clamp(0, 255) as u8;
         match self {
-            Knob::Surcharge => s.surcharge_at_energy_pct = v as u8,
-            Knob::Discount => s.discount_below_energy_pct = v as u8,
-            Knob::ClickDelay => s.click_delay_ms = v as u64,
+            Knob::Surcharge => s.surcharge_at_energy_pct = pct,
+            Knob::Discount => s.discount_below_energy_pct = pct,
+            Knob::ClickDelay => s.click_delay_ms = v.max(0) as u64,
             Knob::Market => s.use_market = v != 0,
-            Knob::BuildBudget => s.build_max_pct = v as u8,
+            Knob::BuildBudget => s.build_max_pct = pct,
         }
+    }
+
+    /// One step from `cur`, in direction `d`, within Auto's range. A value outside that range
+    /// (set by hand) only moves toward it. None if it can't move that way.
+    fn step(self, cur: i64, d: i64) -> Option<i64> {
+        let (step, lo, hi) = self.range();
+        let to = (cur + d * step).clamp(lo.min(cur), hi.max(cur));
+        (to != cur).then_some(to)
+    }
+
+    /// Why Auto can't test `a` against `b` under `s` (whatever the scope), if it can't.
+    fn idle_reason(self, s: &Settings, a: i64, b: i64) -> Option<&'static str> {
+        if self != Knob::BuildBudget {
+            return None;
+        }
+        if s.build_mode != BuildMode::Auto {
+            return Some("building is no longer left to Auto");
+        }
+        // The budget only matters below the most any build can cost and still score enough.
+        if a.min(b) as f64 >= budget_limit_pct(s) {
+            return Some("the budget doesn't change what gets built");
+        }
+        None
     }
 
     /// One step, and the lowest and highest value Auto uses.
@@ -292,11 +326,23 @@ pub struct Test {
     pub trial: i64,
     /// The value Auto last set. Anything else means the user changed it.
     pub set_to: i64,
-    /// Finished blocks.
+    /// Rounds B already won (see [`WINS_NEEDED`]).
+    #[serde(default)]
+    pub wins: u32,
+    /// Finished blocks of this round.
     pub blocks: Vec<Block>,
-    /// The block being played: its value and the counters when it started.
+    /// The block being played.
     #[serde(skip)]
-    running: Option<(Arm, BotStats)>,
+    running: Option<Running>,
+}
+
+/// A block being played: its value, when it started (seconds played), and the counters once
+/// its unmeasured first third is over.
+#[derive(Clone, Debug, PartialEq)]
+struct Running {
+    arm: Arm,
+    start: u64,
+    from: Option<BotStats>,
 }
 
 impl Test {
@@ -346,9 +392,16 @@ pub struct History {
     /// Where the next search for a change starts, and which way each setting goes next.
     next: usize,
     dirs: Vec<(Knob, i64)>,
-    /// The counters when the current sample started (this session).
+    /// The counters when the current sample started (this session; `session_secs` counts
+    /// seconds played, see [`Self::played`]).
     #[serde(skip)]
     mark: Option<BotStats>,
+    /// Seconds played this session, and the session clock and whether it played at the last
+    /// tick.
+    #[serde(skip)]
+    played: u64,
+    #[serde(skip)]
+    clock: Option<(u64, bool)>,
     #[serde(skip)]
     path: Option<PathBuf>,
 }
@@ -395,13 +448,23 @@ impl History {
     /// At startup: a test the app closed in the middle of is put back to A (and resumes when
     /// the bot plays). True if `settings` changed.
     pub fn recover(&mut self, settings: &mut Settings) -> bool {
+        let changed = self.put_back(settings);
+        if changed {
+            self.save();
+        }
+        changed
+    }
+
+    /// The running block ends unfinished, and the test's setting goes back to A if Auto had
+    /// moved it. True if `s` changed.
+    fn put_back(&mut self, s: &mut Settings) -> bool {
         let Some(t) = &mut self.test else {
             return false;
         };
         t.running = None;
-        if t.knob.get(settings) == t.set_to && t.set_to != t.base {
-            t.knob.set(settings, t.base);
-            t.set_to = t.base;
+        if t.knob.get(s) == t.set_to && t.set_to != t.base {
+            t.knob.set(s, t.base);
+            t.set_to = t.knob.get(s);
             return true;
         }
         false
@@ -412,8 +475,9 @@ impl History {
     /// Records samples and runs Auto, which may change `settings`. True if it did.
     pub fn tick(&mut self, now: u64, stats: &BotStats, playing: bool, s: &mut Settings) -> bool {
         let before = s.clone();
-        let mut save = self.sample(now, stats, s.tuning == Tuning::Auto, false);
-        save |= self.tune(now, stats, playing, s);
+        let stats = self.clock(stats, playing);
+        let mut save = self.sample(now, &stats, s.tuning == Tuning::Auto, false);
+        save |= self.tune(now, &stats, playing, s);
         if save {
             self.save();
         }
@@ -423,22 +487,36 @@ impl History {
     /// The bot stopped: the last part of the session becomes a sample, and a test's setting
     /// goes back to A until the bot plays again. True if `settings` changed.
     pub fn end_session(&mut self, now: u64, stats: &BotStats, s: &mut Settings) -> bool {
-        let mut changed = false;
-        let mut save = self.sample(now, stats, s.tuning == Tuning::Auto, true);
-        self.mark = None;
-        if let Some(t) = &mut self.test {
-            t.running = None;
-            if t.knob.get(s) == t.set_to && t.set_to != t.base {
-                t.knob.set(s, t.base);
-                t.set_to = t.base;
-                changed = true;
-                save = true;
-            }
-        }
-        if save {
+        let playing = self.clock.is_some_and(|(_, p)| p);
+        let stats = self.clock(stats, playing);
+        let save = self.sample(now, &stats, s.tuning == Tuning::Auto, true);
+        (self.mark, self.clock, self.played) = (None, None, 0);
+        let changed = self.put_back(s);
+        if save || changed {
             self.save();
         }
         changed
+    }
+
+    /// `stats` with `session_secs` counting only the seconds played this session: the time
+    /// between two ticks counts when the bot played at both.
+    fn clock(&mut self, stats: &BotStats, playing: bool) -> BotStats {
+        let secs = stats.session_secs;
+        match self.clock {
+            Some((last, was)) if secs >= last => {
+                if was && playing {
+                    self.played += secs - last;
+                }
+            }
+            // A new session: its clock starts over.
+            Some(_) => self.played = 0,
+            None => {}
+        }
+        self.clock = Some((secs, playing));
+        BotStats {
+            session_secs: self.played,
+            ..stats.clone()
+        }
     }
 
     /// Close the current sample once it covers [`SAMPLE_SECS`] (or, with `flush`, 30 s).
@@ -465,7 +543,8 @@ impl History {
         true
     }
 
-    /// Auto's step. True if anything worth saving happened.
+    /// Auto's step (`stats.session_secs` in seconds played). True if anything worth saving
+    /// happened.
     fn tune(&mut self, now: u64, stats: &BotStats, playing: bool, s: &mut Settings) -> bool {
         if s.tuning != Tuning::Auto {
             return self.stop_test(s, "Auto was turned off");
@@ -477,6 +556,9 @@ impl History {
             }
             if !t.knob.allowed(&s.auto_scope) {
                 return self.stop_test(s, "Auto may no longer change it");
+            }
+            if let Some(why) = t.knob.idle_reason(s, t.base, t.trial) {
+                return self.stop_test(s, why);
             }
         }
         let warm = playing && stats.session_secs >= WARM_UP_SECS;
@@ -506,6 +588,7 @@ impl History {
                 base: from,
                 trial: to,
                 set_to: from,
+                wins: 0,
                 blocks: Vec::new(),
                 running: None,
             });
@@ -515,37 +598,60 @@ impl History {
         let Some(t) = &mut self.test else {
             return save;
         };
-        let running = t
-            .running
-            .as_ref()
-            .map(|(arm, from)| (*arm, from.session_secs, from.gold_earned));
-        if let Some((arm, from_secs, from_gold)) = running {
-            if !playing || stats.session_secs < from_secs {
-                // Paused, or a new session: this block doesn't count.
+        let mut won_round = None;
+        if let Some(r) = &mut t.running {
+            if stats.session_secs < r.start {
+                // A new session: this block doesn't count.
                 t.running = None;
             } else {
-                let secs = stats.session_secs - from_secs;
-                if secs >= block_secs {
+                let secs = stats.session_secs - r.start;
+                if r.from.is_none() && secs >= block_secs / 3 {
+                    // Energy and stock carried over from the last block are used up by now.
+                    r.from = Some(stats.clone());
+                }
+                if secs >= block_secs
+                    && let Some(from) = &r.from
+                {
                     t.blocks.push(Block {
-                        arm,
-                        secs,
-                        gold: stats.gold_earned.saturating_sub(from_gold),
+                        arm: r.arm,
+                        secs: stats.session_secs - from.session_secs,
+                        gold: stats.gold_earned.saturating_sub(from.gold_earned),
                     });
                     t.running = None;
                     save = true;
                     if let Some(v) = t.verdict() {
-                        self.finish(s, v);
-                        return true;
+                        if !v.0 || t.wins + 1 >= WINS_NEEDED {
+                            self.finish(s, v);
+                            return true;
+                        }
+                        // Won a round: once more from the start, to be sure.
+                        t.wins += 1;
+                        t.blocks.clear();
+                        won_round = Some(format!(
+                            "won round {} of {WINS_NEEDED}{}, testing again",
+                            t.wins,
+                            v.2.map(|p| format!(" (p {p:.2})")).unwrap_or_default()
+                        ));
                     }
                 }
             }
         }
         if t.running.is_none() && warm {
             let arm = ORDER[t.blocks.len() % BLOCKS];
-            let v = t.value(arm);
-            t.knob.set(s, v);
-            t.set_to = v;
-            t.running = Some((arm, stats.clone()));
+            t.knob.set(s, t.value(arm));
+            let applied = t.knob.get(s);
+            save |= applied != t.set_to;
+            t.set_to = applied;
+            t.running = Some(Running {
+                arm,
+                start: stats.session_secs,
+                from: None,
+            });
+        }
+        if let Some(note) = won_round
+            && let Some(c) = self.testing_change()
+        {
+            c.note = note;
         }
         save
     }
@@ -615,24 +721,38 @@ impl History {
         }
     }
 
-    /// The next change to test: settings in turn, each one step its way (the other way at
-    /// the end of its range, or when that was turned down lately).
+    /// The next change to test: first a change kept [`RETEST_AFTER_SECS`] ago, the other way;
+    /// otherwise settings in turn, each one step its way (the other way at the end of its range,
+    /// or when that was turned down lately).
     fn candidate(&mut self, now: u64, stats: &BotStats, s: &Settings) -> Option<(Knob, i64)> {
         let knobs: Vec<Knob> = Knob::ALL
             .into_iter()
             .filter(|k| k.allowed(&s.auto_scope))
             // Visiting the market or not makes no difference before the shop is big enough.
             .filter(|k| *k != Knob::Market || stats.shop_level.is_some_and(|l| l >= s.market_level))
-            // The building budget is Auto's only while building is left to it.
-            .filter(|k| *k != Knob::BuildBudget || s.build_mode == BuildMode::Auto)
             .collect();
+        for &k in &knobs {
+            let last =
+                self.changes.iter().rev().find(|c| {
+                    c.knob == k && matches!(c.outcome, Outcome::Kept | Outcome::Reverted)
+                });
+            if let Some(c) = last
+                && c.outcome == Outcome::Kept
+                && now.saturating_sub(c.t) >= RETEST_AFTER_SECS
+                && k.get(s) == c.to
+                && k.idle_reason(s, c.to, c.from).is_none()
+            {
+                return Some((k, c.from));
+            }
+        }
         for i in 0..knobs.len() {
             let k = knobs[(self.next + i) % knobs.len()];
-            let (step, lo, hi) = k.range();
             let cur = k.get(s);
             for d in [self.dir(k), -self.dir(k)] {
-                let to = (cur + d * step).clamp(lo, hi);
-                if to == cur || self.turned_down(k, cur, to, now) {
+                let Some(to) = k.step(cur, d) else {
+                    continue;
+                };
+                if self.turned_down(k, cur, to, now) || k.idle_reason(s, cur, to).is_some() {
                     continue;
                 }
                 self.set_dir(k, d);
@@ -660,10 +780,11 @@ impl History {
         }
         match &self.test {
             Some(t) => format!(
-                "Testing {} {} → {} ({} of {BLOCKS} blocks done)",
+                "Testing {} {} → {} (round {} of {WINS_NEEDED}: {} of {BLOCKS} blocks done)",
                 t.knob.name().to_lowercase(),
                 t.knob.show(t.base),
                 t.knob.show(t.trial),
+                t.wins + 1,
                 t.blocks.len()
             ),
             None => "Auto starts testing a few minutes after the bot starts playing.".into(),
@@ -709,6 +830,19 @@ impl History {
             .map(|(t, v, secs)| (t, v * 3600.0 / secs as f64))
             .collect()
     }
+}
+
+/// [`BuildMode::Auto`]: the most a build can cost, in % of the gold on hand, and still score
+/// enough to be built ([`Settings::build_score`]). A spending limit at or above it changes
+/// nothing.
+pub fn budget_limit_pct(s: &Settings) -> f64 {
+    let bw = &s.build_weights;
+    let min = f64::from(bw.min_score.max(0.0));
+    [bw.rack, bw.storage, bw.bin, bw.expand]
+        .into_iter()
+        .filter(|&w| w > 0.0)
+        .map(|w| 100.0 * (-min / f64::from(w)).exp())
+        .fold(0.0, f64::max)
 }
 
 fn mean(v: &[f64]) -> f64 {

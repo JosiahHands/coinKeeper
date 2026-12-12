@@ -229,11 +229,16 @@ mod stats {
         s.see_gold(None);
         assert_eq!(s.gold_earned, 50_000);
         assert_eq!(s.gold, Some(30_090_000));
-        // A real big change shows twice in a row and is then believed.
+        // A real big change shows twice in a row and is then believed, and counted once.
         s.see_gold(Some(40_000_000));
         s.see_gold(Some(40_000_000));
         s.see_gold(Some(40_010_000));
-        assert_eq!(s.gold_earned, 60_000);
+        assert_eq!(s.gold_earned, 50_000 + 9_910_000 + 10_000);
+        let mut s = BotStats::default();
+        for g in [10_000, 12_000, 12_000, 12_000] {
+            s.see_gold(Some(g));
+        }
+        assert_eq!(s.gold_earned, 2_000);
     }
 
     /// A stand-in shop: `gold_per_hour` by the settings, give or take 15% every 10 s.
@@ -276,6 +281,20 @@ mod stats {
                 h.tick(self.now, &self.stats, true, s);
             }
         }
+
+        /// The session goes on without playing (Idle mode waiting for the user).
+        fn pause(&mut self, h: &mut History, s: &mut Settings, secs: u64) {
+            for _ in 0..secs / 10 {
+                self.now += 10;
+                self.stats.session_secs += 10;
+                h.tick(self.now, &self.stats, false, s);
+            }
+        }
+    }
+
+    /// Gold doesn't depend on any setting.
+    fn flat(_: &Settings) -> f64 {
+        1_000_000.0
     }
 
     /// Best at surcharging from 20% energy; nothing else matters.
@@ -401,13 +420,16 @@ mod stats {
             timing: false,
             building: true,
         };
-        // Building left to Auto: a bigger budget that earns more is kept.
+        // Building left to Auto, with weights that let builds up to ~40% of the gold score
+        // enough: a bigger budget that earns more is kept.
         let mut h = History::default();
         let mut s = Settings {
             auto_scope: only_building,
             build_mode: BuildMode::Auto,
             ..auto()
         };
+        s.build_weights.min_score = 1.0;
+        assert!(stats::budget_limit_pct(&s) > 40.0);
         let mut shop = Shop::new();
         shop.play(&mut h, &mut s, 6 * 3600, |s| {
             1_000_000.0 + s.build_max_pct as f64 * 20_000.0
@@ -531,6 +553,196 @@ mod stats {
                 .is_empty()
         );
         assert_eq!(h.played_secs(start, shop.now), 2 * 3600 - SAMPLE_SECS);
+    }
+
+    fn only(timing: bool, building: bool) -> AutoScope {
+        AutoScope {
+            selling: !timing && !building,
+            market: false,
+            timing,
+            building,
+        }
+    }
+
+    #[test]
+    fn a_change_is_kept_only_after_two_won_rounds_measured_after_each_blocks_start() {
+        let mut h = History::default();
+        let mut s = auto();
+        let mut shop = Shop::new();
+        // Warm-up, then two blocks of 450 s: each measures its last 300 s.
+        shop.play(&mut h, &mut s, 120 + 2 * 450 + 10, by_surcharge);
+        let t = h.test.clone().expect("a test running");
+        assert_eq!(t.blocks.len(), 2);
+        assert!(t.blocks.iter().all(|b| b.secs == 300), "{:?}", t.blocks);
+        // 40 → 30 earns 19% more: it wins the first round, and is tested once more.
+        shop.play(&mut h, &mut s, 6 * 450, by_surcharge);
+        let t = h.test.clone().expect("still testing");
+        assert_eq!((t.knob, t.wins), (Knob::Surcharge, 1));
+        assert_eq!(h.changes[0].outcome, Outcome::Testing);
+        assert!(
+            h.changes[0].note.contains("won round 1"),
+            "{:?}",
+            h.changes[0]
+        );
+        shop.play(&mut h, &mut s, 8 * 450, by_surcharge);
+        assert_eq!(h.changes[0].outcome, Outcome::Kept, "{:?}", h.changes[0]);
+        assert_eq!(s.surcharge_at_energy_pct, 30);
+    }
+
+    #[test]
+    fn settings_that_make_no_difference_dont_drift() {
+        use coinkeeper::types::BuildMode;
+        let mut h = History::default();
+        let mut s = Settings {
+            build_mode: BuildMode::Auto,
+            ..auto()
+        };
+        let mut shop = Shop::new();
+        shop.stats.shop_level = Some(30);
+        shop.play(&mut h, &mut s, 10 * 24 * 3600, flat);
+        // Every step each way, turned down, and tried again after a week.
+        assert!(h.changes.len() >= 14, "{}", h.changes.len());
+        let kept: Vec<_> = h
+            .changes
+            .iter()
+            .filter(|c| c.outcome == Outcome::Kept)
+            .collect();
+        assert!(kept.len() <= 2, "{kept:#?}");
+        // With the default weights nothing above ~8% of the gold scores enough to be built,
+        // so a bigger budget is never even tested.
+        let limit = stats::budget_limit_pct(&s);
+        assert!(limit < 10.0, "{limit}");
+        assert!(
+            h.changes
+                .iter()
+                .all(|c| c.knob != Knob::BuildBudget || c.from.min(c.to) < limit as i64 + 1),
+            "{:#?}",
+            h.changes
+        );
+        assert!(s.build_max_pct <= Settings::default().build_max_pct);
+    }
+
+    #[test]
+    fn a_kept_change_is_tested_again_after_a_few_days() {
+        let mut shop = Shop::new();
+        let kept = |days: u64| stats::Change {
+            t: 1_800_000_000 - days * 86_400,
+            knob: Knob::Surcharge,
+            from: 40,
+            to: 30,
+            outcome: Outcome::Kept,
+            gain: Some(0.1),
+            p: Some(0.01),
+            note: String::new(),
+        };
+        let mut s = Settings {
+            surcharge_at_energy_pct: 30,
+            auto_scope: only(false, false),
+            ..auto()
+        };
+        let mut h = History::default();
+        h.changes.push(kept(4));
+        shop.play(&mut h, &mut s, 400, flat);
+        let t = h.test.clone().expect("a test running");
+        assert_eq!((t.knob, t.base, t.trial), (Knob::Surcharge, 30, 40));
+        // Kept yesterday: not yet.
+        let mut h = History::default();
+        h.changes.push(kept(1));
+        shop.play(&mut h, &mut s, 400, flat);
+        let t = h.test.clone().expect("a test running");
+        assert_ne!((t.knob, t.base, t.trial), (Knob::Surcharge, 30, 40));
+    }
+
+    #[test]
+    fn a_value_set_by_hand_outside_autos_range_stays_exact() {
+        let mut h = History::default();
+        let mut s = Settings {
+            click_delay_ms: 1000,
+            auto_scope: only(true, false),
+            ..auto()
+        };
+        let mut shop = Shop::new();
+        shop.play(&mut h, &mut s, 400, flat);
+        // One step toward Auto's range, not a jump to its edge; the A blocks play 1000 itself.
+        let t = h.test.clone().expect("a test running");
+        assert_eq!(
+            (t.knob, t.base, t.trial, t.set_to),
+            (Knob::ClickDelay, 1000, 960, 1000)
+        );
+        assert_eq!(s.click_delay_ms, 1000);
+        // Through B and back to A: still the same test, not mistaken for a change by hand.
+        shop.play(&mut h, &mut s, 1100, flat);
+        assert_eq!(s.click_delay_ms, 1000);
+        assert_eq!(h.changes.len(), 1);
+        assert_eq!(h.changes[0].outcome, Outcome::Testing, "{:?}", h.changes);
+        s.tuning = Tuning::Manual;
+        shop.play(&mut h, &mut s, 10, flat);
+        assert_eq!(s.click_delay_ms, 1000);
+    }
+
+    #[test]
+    fn only_time_played_counts() {
+        let mut h = History::default();
+        let mut s = auto();
+        let mut shop = Shop::new();
+        // Played 390 s (the first look starts the clock): the first block (A) is running.
+        shop.play(&mut h, &mut s, 400, by_surcharge);
+        // Idle mode waits an hour for the user, then the bot plays on: the block carries on
+        // where it was.
+        shop.pause(&mut h, &mut s, 3600);
+        shop.play(&mut h, &mut s, 200, by_surcharge);
+        assert_eq!(h.test.as_ref().map(|t| t.blocks.len()), Some(1));
+        shop.pause(&mut h, &mut s, 3600);
+        shop.play(&mut h, &mut s, 600, by_surcharge);
+        // 1170 s played, two hours paused: three samples of 300 s played.
+        assert_eq!(h.samples.len(), 3, "{:?}", h.samples);
+        assert!(h.samples.iter().all(|x| x.secs == SAMPLE_SECS));
+        assert_eq!(h.played_secs(0, shop.now), 900);
+    }
+
+    #[test]
+    fn a_trial_set_when_a_block_starts_is_saved_at_once() {
+        let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("history-switch.json");
+        let _ = std::fs::remove_file(&path);
+        let mut h = History::load_from(path.clone());
+        let mut s = auto();
+        let mut shop = Shop::new();
+        // The A block is done and B (30) plays when the bot stops: back to 40.
+        shop.play(&mut h, &mut s, 120 + 450 + 100, by_surcharge);
+        assert_eq!(s.surcharge_at_energy_pct, 30);
+        h.end_session(shop.now, &shop.stats, &mut s);
+        assert_eq!(s.surcharge_at_energy_pct, 40);
+        // The next session's first block is B again: 30...
+        shop.stats = BotStats::default();
+        shop.play(&mut h, &mut s, 200, by_surcharge);
+        assert_eq!(s.surcharge_at_energy_pct, 30);
+        // ...and the app crashes: on the next start the trial is put back.
+        let mut again = History::load_from(path.clone());
+        assert!(again.recover(&mut s));
+        assert_eq!(s.surcharge_at_energy_pct, 40);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_building_budget_test_stops_when_building_leaves_auto() {
+        use coinkeeper::types::BuildMode;
+        let mut h = History::default();
+        let mut s = Settings {
+            auto_scope: only(false, true),
+            build_mode: BuildMode::Auto,
+            ..auto()
+        };
+        s.build_weights.min_score = 1.0;
+        let mut shop = Shop::new();
+        shop.play(&mut h, &mut s, 120 + 450 + 100, flat);
+        assert_eq!(h.test.as_ref().map(|t| t.knob), Some(Knob::BuildBudget));
+        assert_ne!(s.build_max_pct, 10);
+        s.build_mode = BuildMode::Settings;
+        shop.play(&mut h, &mut s, 10, flat);
+        assert!(h.test.is_none());
+        assert_eq!(s.build_max_pct, 10);
+        assert_eq!(h.changes[0].outcome, Outcome::Stopped);
+        assert!(h.changes[0].note.contains("no longer left to Auto"));
     }
 }
 

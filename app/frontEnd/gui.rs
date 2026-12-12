@@ -1350,7 +1350,7 @@ impl App {
                         true,
                         "Auto",
                         "Tries one small change at a time and keeps it only when the gold per \
-                         hour proves it better (Welch's t-test, 95% sure).",
+                         hour proves it better twice in a row (Welch's t-test).",
                     ) {
                         s.tuning = Tuning::Auto;
                     }
@@ -1750,11 +1750,15 @@ impl App {
             ui.add_space(4.0);
             ui.label(
                 muted(format!(
-                    "A test plays the old and new value in {} alternating blocks and compares \
-                     their gold per hour; a change is kept when it earned more and the chance it \
-                     isn't really better is under {:.0}%.",
+                    "A round plays the old and new value in {} alternating blocks (the start of \
+                     each isn't counted) and compares their gold per hour. A change wins a round \
+                     when it earned more and the chance it isn't really better is under {:.0}%; \
+                     it is kept after {} wins in a row, and tested the other way again after {} \
+                     days.",
                     stats::BLOCKS,
-                    stats::SIGNIFICANCE * 100.0
+                    stats::SIGNIFICANCE * 100.0,
+                    stats::WINS_NEEDED,
+                    stats::RETEST_AFTER_SECS / 86_400
                 ))
                 .small(),
             );

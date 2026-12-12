@@ -494,7 +494,8 @@ pub struct BotStats {
 
 impl BotStats {
     /// Take a reading of the gold counter: rises count as gold earned, drops (gold spent) don't.
-    /// A reading that jumps more than 5% at once is a misread until the next reading agrees.
+    /// A reading that jumps more than 5% at once is a misread until the next reading agrees;
+    /// then the whole jump counts, once.
     pub fn see_gold(&mut self, gold: Option<u64>) {
         let Some(g) = gold else {
             return;
@@ -505,10 +506,9 @@ impl BotStats {
             return;
         };
         let small = g.abs_diff(last) <= last / 20 + 1_000;
-        if small {
+        let confirmed = self.gold_odd == Some(g);
+        if small || confirmed {
             self.gold_earned += g.saturating_sub(last);
-        }
-        if small || self.gold_odd == Some(g) {
             self.gold_last = Some(g);
             self.gold_odd = None;
         } else {
