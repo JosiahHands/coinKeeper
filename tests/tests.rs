@@ -3217,10 +3217,11 @@ mod bot {
             )
         );
         assert_eq!(form("offer_price_up_big_hud_960x540").value, Some(3300));
+        // ("12 Hours" past its clock icon; the tax "10%" is no number, its "%" doesn't read.)
         let d = form("offer_duration_big_hud_960x540");
         assert_eq!(
             (d.step, d.hours, d.info),
-            (OfferStep::Duration, Some(12), [Some(10), Some(4320)])
+            (OfferStep::Duration, Some(12), [None, Some(4320)])
         );
         assert_eq!(form("offer_duration_48h_big_hud_960x540").hours, Some(48));
         // The arrows sit by the number ("⏭" only where there is a most to go to).
@@ -3277,17 +3278,31 @@ mod bot {
     #[test]
     fn market_numbers_parse_like_the_game_prints_them() {
         use coinkeeper::bot::vision::parse_number;
-        assert_eq!(parse_number("?22"), Some(22));
         assert_eq!(parse_number("3,150"), Some(3150));
-        assert_eq!(parse_number("12?????"), Some(12));
-        assert_eq!(parse_number("10?"), Some(10));
-        assert_eq!(parse_number("100?"), Some(100));
+        // "12 Hours" after a clock icon (its letters read as "?" or as look-alike digits).
+        assert_eq!(parse_number("?? 12 ?0??5"), Some(12));
         assert_eq!(parse_number(",,250,000"), Some(250_000));
+        assert_eq!(parse_number("? 3,150."), Some(3150));
         // A digit lost or a group cut short reads as nothing, never as a smaller number.
         assert_eq!(parse_number("3,15"), None);
         assert_eq!(parse_number("31,5000"), None);
         assert_eq!(parse_number("????"), None);
         assert_eq!(parse_number("0"), None);
+        // A character that didn't read, anywhere in the number's word, may be a digit:
+        // nothing, never the digits around it ("?70" may be 170, "2?5" 215, "17?" 170). A
+        // sign stuck to it ("10%", "100+") reads the same way, so it is nothing too.
+        for bad in [
+            "?70",
+            "x?70",
+            "2?5",
+            "1?,000",
+            "3,1?0",
+            "17?",
+            "12?4 ?0??5",
+            "10??",
+        ] {
+            assert_eq!(parse_number(bad), None, "{bad}");
+        }
     }
 
     #[test]
@@ -3356,6 +3371,57 @@ mod bot {
         // Then the next free slot, straight away.
         let (at, _, _) = step(&listings(), 18_000);
         assert_eq!(Some(at), listings().button(Button::MarketSlot));
+    }
+
+    #[test]
+    fn an_arrow_press_is_timed_from_when_it_was_sent() {
+        let t0 = Instant::now();
+        let s = |ms: u64| t0 + Duration::from_millis(ms);
+        // A brain with an offer under way, at its price step (quantity 6 set).
+        let started = || {
+            let mut b = real_brain(Settings::default());
+            for (r, ms) in [
+                (listings(), 0),
+                (big("create_listing_big_hud_960x540"), 2_000),
+                (big("offer_picker_big_hud_960x540"), 4_000),
+                (big("offer_quantity_big_hud_960x540"), 6_000),
+                (big("offer_quantity_max_big_hud_960x540"), 7_000),
+            ] {
+                clicked(b.decide(&r, s(ms)));
+            }
+            b
+        };
+        let r = big("offer_price_big_hud_960x540");
+        let more = r.button(Button::OfferMore).expect("▶");
+        // "▶" decided on at 9.0 s, sent only at 10.2 s (the gap between clicks, a mouse in
+        // use in Background mode).
+        let mut b = started();
+        let (at, why) = clicked(b.decide(&r, s(9_000)));
+        assert_eq!(at, more, "{why}");
+        assert!(!b.judges_by_number(at), "not sent yet");
+        b.clicked(at, s(10_200));
+        // Its number, not a look at the whole screen, tells whether it did anything.
+        assert!(b.judges_by_number(at));
+        assert!(!b.judges_by_number(r.button(Button::Next).unwrap()));
+        // At 11.0 s, 2 s after deciding but 0.8 s after sending, the price not changed yet is
+        // no end of its range: wait for it (it used to stop raising and price it at 3,150).
+        assert!(
+            matches!(b.decide(&r, s(11_000)), Action::Wait(_)),
+            "{:?}",
+            b.decide(&r, s(11_000))
+        );
+        // It changes: the next press.
+        let up = big("offer_price_up_big_hud_960x540");
+        let (at, why) = clicked(b.decide(&up, s(11_200)));
+        assert_eq!(Some(at), up.button(Button::OfferMore), "{why}");
+        // A press that really does nothing (the number still the same 1.5 s after it was
+        // sent) is the end of its range: the price stands.
+        let mut b = started();
+        let (at, _) = clicked(b.decide(&r, s(9_000)));
+        b.clicked(at, s(10_200));
+        assert!(matches!(b.decide(&r, s(11_600)), Action::Wait(_)));
+        let (at, why) = clicked(b.decide(&r, s(11_800)));
+        assert_eq!(Some(at), r.button(Button::Next), "{why}");
     }
 
     #[test]
@@ -4772,7 +4838,10 @@ missing_requirements_960x540 1.6 |
         use vision::parse_count;
         assert_eq!(parse_count(".5,000"), Some(5_000));
         assert_eq!(parse_count("0"), Some(0));
-        for bad in ["", ".", "5,00", "1,0000"] {
+        // A character that didn't read anywhere may be a digit: nothing, never the rest.
+        for bad in [
+            "", ".", "5,00", "1,0000", "?70", ".?70", "2?5", "70?", "5,?00",
+        ] {
             assert_eq!(parse_count(bad), None, "{bad}");
         }
     }
@@ -4816,27 +4885,34 @@ missing_requirements_960x540 1.6 |
         assert_eq!(intent, Intent::FillRequest, "{why}");
         assert_eq!(Some(at), deal.button(Button::FillRequest));
         assert!(why.contains("5000 gold"), "{why}");
-        // Back on the tab: filled, with its gold; then the next card.
+        // Back on the tab: filled, with its gold. That request is gone and the cards after it
+        // moved up a place: the next one is where it was, and is opened.
         let (at, _, _) = press(&mut b, &tab, t(6));
         assert_eq!(b.take_done(), Some(Intent::FillRequest));
         assert_eq!(b.take_market_gold(), Some(5_000));
-        assert_eq!(at, tab.request_cards[1]);
+        assert_eq!(at, tab.request_cards[0]);
         // 92 gold for a 270 item (none in stock either): closed.
-        let (at, intent, why) = press(&mut b, &low, t(8));
-        assert_eq!(
-            (Some(at), intent),
-            (low.button(Button::Close), Intent::Close)
-        );
-        assert!(why.contains("270"), "{why}");
-        // Every card opened: back to Your Listings (the game reopens the market on the tab it
-        // was closed on), and the Requests tab not looked at again for now.
-        let (at, intent, why) = press(&mut b, &tab, t(10));
+        let closes = |b: &mut Brain, s| {
+            let (at, intent, why) = press(b, &low, t(s));
+            assert_eq!(
+                (Some(at), intent),
+                (low.button(Button::Close), Intent::Close)
+            );
+            assert!(why.contains("270"), "{why}");
+        };
+        closes(&mut b, 8);
+        // That one stays in its place, opened; the card after it is next.
+        let (at, _, _) = press(&mut b, &tab, t(10));
+        assert_eq!(at, tab.request_cards[1]);
+        closes(&mut b, 12);
+        // Every card opened: the market is closed, and the tab not looked at again for now.
+        let (at, intent, _) = press(&mut b, &tab, t(14));
         assert_eq!(
             (Some(at), intent),
             (tab.button(Button::ListingsTab), Intent::Navigate),
             "{why}"
         );
-        let (at, _, _) = press(&mut b, &listings, t(12));
+        let (at, _, _) = press(&mut b, &listings, t(16));
         assert_ne!(Some(at), listings.button(Button::RequestsTab));
     }
 
@@ -4886,6 +4962,32 @@ missing_requirements_960x540 1.6 |
         });
         let (at, _, _) = press(&mut off, &tab, t(0));
         assert_eq!(Some(at), tab.button(Button::Close));
+    }
+
+    #[test]
+    fn a_request_card_is_opened_only_once_its_click_is_sent() {
+        let t = |ms| Instant::now() + Duration::from_millis(ms);
+        let tab = at_big("market_requests_big_hud_960x540");
+        let low = at_big("fulfill_lowball_big_hud_960x540");
+        let decided = |b: &mut Brain, ms| match b.decide(&tab, t(ms)) {
+            Action::Click { at, .. } => at,
+            other => panic!("expected a click, got {other:?}"),
+        };
+        // A click that couldn't be sent (the user busy with the mouse): the same card again.
+        let mut b = real_brain(Settings::default());
+        assert_eq!(decided(&mut b, 0), tab.request_cards[0]);
+        b.click_failed();
+        assert_eq!(decided(&mut b, 100), tab.request_cards[0]);
+        // One held back (something moved over it): the next card meanwhile, then that one
+        // once its spot cooled, not skipped as if it had been opened.
+        let mut b = real_brain(Settings::default());
+        assert_eq!(decided(&mut b, 0), tab.request_cards[0]);
+        b.held_briefly(tab.request_cards[0], t(0));
+        let (at, _, _) = press(&mut b, &tab, t(100));
+        assert_eq!(at, tab.request_cards[1]);
+        press(&mut b, &low, t(2_000));
+        let (at, _, _) = press(&mut b, &tab, t(4_000));
+        assert_eq!(at, tab.request_cards[0]);
     }
 
     #[test]

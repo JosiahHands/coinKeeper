@@ -866,7 +866,10 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                 }
                 pending = None;
             } else if seen_at.duration_since(p.sent) >= REACT_TIMEOUT {
-                ctl.log(format!("No reaction to: {}", p.why));
+                // (An arrow on the offer dialog is judged by its number instead.)
+                if !brain.judges_by_number(p.work_at) {
+                    ctl.log(format!("No reaction to: {}", p.why));
+                }
                 pending = None;
             } else {
                 live.offer(ctl, &frame);
@@ -2166,9 +2169,21 @@ struct Listing {
     maxed: bool,
     /// When the summary first showed with a row that didn't read.
     unread: Option<Instant>,
-    /// The last arrow press: when, and the number showing then. And presses so far.
-    press: Option<(Instant, Option<u64>)>,
+    /// The last arrow press, and presses so far.
+    press: Option<ArrowPress>,
     presses: u32,
+}
+
+/// An arrow pressed on the new offer's dialog.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ArrowPress {
+    /// Where, and the number showing when it was decided on.
+    at: (u32, u32),
+    before: Option<u64>,
+    /// When it was decided on, and when it was sent ([`Brain::clicked`]): that can be well
+    /// after (the gap between clicks, waiting for a still mouse in Background mode).
+    decided: Instant,
+    sent: Option<Instant>,
 }
 
 impl Listing {
@@ -2187,13 +2202,16 @@ impl Listing {
     }
 
     /// The number showing is `v`: has the last arrow press had its effect (or its time)? And
-    /// did it do nothing at all (the end of the number's range)?
+    /// did it do nothing at all (the end of the number's range)? Its time, [`ARROW_WAIT`],
+    /// runs from when the press was sent, not decided on: a press sent late only looked like
+    /// one that did nothing.
     fn settled(&self, v: u64, now: Instant) -> (bool, bool) {
         match self.press {
             None => (true, false),
-            Some((t, before)) => {
-                let waited = now.duration_since(t) >= ARROW_WAIT;
-                let same = before == Some(v);
+            Some(p) => {
+                let from = p.sent.unwrap_or(p.decided);
+                let waited = now.saturating_duration_since(from) >= ARROW_WAIT;
+                let same = p.before == Some(v);
                 (!same || waited, same && waited)
             }
         }
@@ -2450,10 +2468,33 @@ pub struct Brain {
 }
 
 /// A look through the market's requests: when it started, the cards opened so far.
+///
+/// Cards are known by where they are, which changes: a filled request goes away and the cards
+/// after it move up a place, so the next one sits where it was (opened in order, every card
+/// opened before it is in a place that didn't move). A card counts as opened only once its
+/// click was sent ([`Brain::clicked`]); one held back is tried again.
 #[derive(Clone, Debug)]
 struct RequestLook {
     since: Instant,
+    /// Places of the cards opened (whose requests are still there).
     opened: Vec<(u32, u32)>,
+    /// The card the click just decided on is for, and the one whose request is open.
+    asked: Option<(u32, u32)>,
+    current: Option<(u32, u32)>,
+    /// Cards opened in this look, filled or not (at most [`REQUESTS_PER_LOOK`]).
+    tries: usize,
+}
+
+impl RequestLook {
+    fn new(now: Instant) -> Self {
+        Self {
+            since: now,
+            opened: Vec::new(),
+            asked: None,
+            current: None,
+            tries: 0,
+        }
+    }
 }
 
 impl Brain {
@@ -2553,6 +2594,7 @@ impl Brain {
         if let Some(l) = self.listing_undo.take() {
             self.listing = l;
         }
+        self.unask_request();
         self.tapped_bubble = None;
         self.decided = None;
         self.spending = None;
@@ -2566,6 +2608,8 @@ impl Brain {
         if let Some(l) = self.listing_undo.take() {
             self.listing = l;
         }
+        // A request card held back is tried again (once its spot cooled).
+        self.unask_request();
         if let Some((t, before)) = self.armed.take() {
             // Not done after all: try again soon (once the spot cooled), not in minutes.
             *self.timer(t) = match t {
@@ -2595,6 +2639,31 @@ impl Brain {
     /// Record a click that was sent.
     pub fn clicked(&mut self, at: (u32, u32), now: Instant) {
         self.recent.push((at, now));
+        // An arrow on the new offer's dialog: its wait for the number starts now.
+        if let Some(p) = self.listing.as_mut().and_then(|l| l.press.as_mut())
+            && p.at == at
+            && p.sent.is_none()
+        {
+            p.sent = Some(now);
+        }
+        // A buyer's request card: opened (only now; one held back is tried again).
+        if let Some(look) = self.requests.as_mut()
+            && look.asked == Some(at)
+        {
+            look.asked = None;
+            look.opened.push(at);
+            look.current = Some(at);
+            look.tries += 1;
+        }
+    }
+
+    /// The click sent at `at` was an arrow on the new offer's dialog. Whether it did anything
+    /// shows in the number it changes ([`Listing::settled`] judges that), a change too small
+    /// for a look at the whole screen to notice: no visible reaction is nothing to report.
+    pub fn judges_by_number(&self, at: (u32, u32)) -> bool {
+        self.listing
+            .and_then(|l| l.press)
+            .is_some_and(|p| p.at == at && p.sent.is_some())
     }
 
     /// The game reacted to the click at `at`: the same spot may be clicked again straight
@@ -2772,6 +2841,13 @@ impl Brain {
         if matches!(a.intent, Intent::Upgrade | Intent::Expand | Intent::BuySlot) {
             self.spent = self.spending.take().map(|s| s.price);
         }
+        if a.intent == Intent::FillRequest
+            && let Some(look) = self.requests.as_mut()
+            && let Some(card) = look.current.take()
+        {
+            // That request is gone: the card after it moved up into its place, unopened.
+            look.opened.retain(|&o| !near(o, card));
+        }
         self.market_earned = a.market_gold;
         self.done = Some(a.intent);
     }
@@ -2866,9 +2942,17 @@ impl Brain {
         action
     }
 
+    /// The request card the click decided on was for wasn't opened (that click wasn't sent).
+    fn unask_request(&mut self) {
+        if let Some(look) = self.requests.as_mut() {
+            look.asked = None;
+        }
+    }
+
     fn choose(&mut self, r: &Reading, now: Instant) -> Action {
         self.errand_undo = None;
         self.listing_undo = None;
+        self.unask_request();
         self.armed = None;
         self.recent
             .retain(|&(_, t)| now.duration_since(t) < CLICK_COOLDOWN);
@@ -3410,7 +3494,12 @@ impl Brain {
                 return me.stop_listing(now, "its arrows kept needing presses");
             }
             l.presses += 1;
-            l.press = Some((now, Some(v)));
+            l.press = Some(ArrowPress {
+                at,
+                before: Some(v),
+                decided: now,
+                sent: None,
+            });
             me.listing_undo = undo;
             me.listing = Some(l);
             Some(Action::Click {
@@ -3688,12 +3777,9 @@ impl Brain {
                     return self.back_to_listings(r, now);
                 }
                 self.arm(Timer::Requests, Some(now + MARKET_EVERY));
-                self.requests = Some(RequestLook {
-                    since: now,
-                    opened: Vec::new(),
-                });
+                self.requests = Some(RequestLook::new(now));
             }
-            let opened = self.requests.as_ref().map_or(0, |l| l.opened.len());
+            let tries = self.requests.as_ref().map_or(0, |l| l.tries);
             let next = r.request_cards.iter().copied().find(|&c| {
                 !self
                     .requests
@@ -3701,10 +3787,10 @@ impl Brain {
                     .is_some_and(|l| l.opened.iter().any(|&o| near(o, c)))
                     && !self.cooling(c, now)
             });
-            if opened < REQUESTS_PER_LOOK
+            if tries < REQUESTS_PER_LOOK
                 && let (Some(at), Some(look)) = (next, self.requests.as_mut())
             {
-                look.opened.push(at);
+                look.asked = Some(at);
                 return click(
                     at,
                     "Opening a buyer's request for an item the shop has".into(),
@@ -3724,10 +3810,7 @@ impl Brain {
             && !self.cooling(tab, now)
         {
             self.arm(Timer::Requests, Some(now + MARKET_EVERY));
-            self.requests = Some(RequestLook {
-                since: now,
-                opened: Vec::new(),
-            });
+            self.requests = Some(RequestLook::new(now));
             return click(
                 tab,
                 "Looking at buyers' requests on the market".into(),
@@ -6521,8 +6604,8 @@ pub mod vision {
                     };
                     r.offer_cards.push(OfferCard {
                         at: k.center(),
-                        count: parse_number(&self.text(c, at(OFFER_CARD_COUNT))),
-                        value: parse_number(&self.text(c, at(OFFER_CARD_VALUE))),
+                        count: parse_number(&self.words_after_x(c, at(OFFER_CARD_COUNT))),
+                        value: parse_number(&self.words(c, at(OFFER_CARD_VALUE))),
                     });
                     r.seen.push(("OfferItem".into(), k));
                 }
@@ -6725,6 +6808,27 @@ pub mod vision {
             self.glyphs.read(&c.orig, c.to_orig(r))
         }
 
+        /// Like [`Library::text`], with a space where a gap between characters is a word's
+        /// ("12 Hours"), for [`parse_number`].
+        fn words(&self, c: &Canvas, r: Rect) -> String {
+            self.glyphs.read_words(&c.orig, c.to_orig(r))
+        }
+
+        /// [`Library::words`] in `r` after any shorter marks at its start: an amount written
+        /// after a small "x" ("x22"), which doesn't read (and isn't a digit lost).
+        fn words_after_x(&self, c: &Canvas, r: Rect) -> String {
+            let row = c.to_orig(r);
+            let parts = runs(&c.orig, row);
+            let Some(tallest) = parts.iter().map(|p| p.h).max() else {
+                return String::new();
+            };
+            let Some(first) = parts.iter().find(|p| p.h * 5 >= tallest * 4) else {
+                return String::new();
+            };
+            let amount = Rect::new(first.x, row.y, row.x + row.w - first.x, row.h);
+            self.glyphs.read_words(&c.orig, amount)
+        }
+
         /// Energy from the "93/290" counter next to the lightning icon.
         fn energy(&self, c: &Canvas) -> Option<u8> {
             let icon = self.energy_icon.find(c)?;
@@ -6838,7 +6942,7 @@ pub mod vision {
                 )
                 .clamp(w, h)
             };
-            let number = |area| parse_number(&self.text(c, rect(area)));
+            let number = |area| parse_number(&self.words(c, rect(area)));
             if summary {
                 let form = OfferForm {
                     step: OfferStep::Summary,
@@ -7375,17 +7479,38 @@ pub mod vision {
 
         /// Read the characters in `area` of `img`; unknown ones become '?'.
         fn read(&self, img: &Image, area: Rect) -> String {
+            self.read_spaced(img, area, false)
+        }
+
+        /// [`Glyphs::read`], with a ' ' between words: where the gap before a character is
+        /// over [`WORD_GAP`] of the text's height (digits sit closer, "12 Hours" farther).
+        fn read_words(&self, img: &Image, area: Rect) -> String {
+            self.read_spaced(img, area, true)
+        }
+
+        fn read_spaced(&self, img: &Image, area: Rect, spaced: bool) -> String {
             let runs = runs(img, area);
             let tallest = runs.iter().map(|r| r.h).max().unwrap_or(0);
             let mut out = String::new();
+            let mut end: Option<u32> = None;
+            let mut gap = |out: &mut String, r: Rect| {
+                if spaced
+                    && end.is_some_and(|e| r.x.saturating_sub(e) as f32 > tallest as f32 * WORD_GAP)
+                {
+                    out.push(' ');
+                }
+                end = Some(r.x + r.w);
+            };
             for run in runs {
                 if let Some(ch) = Self::classify(&self.wide, img, run, 0.8) {
+                    gap(&mut out, run);
                     out.push(ch);
                     continue;
                 }
                 let mut parts = Vec::new();
                 split_wide(img, run, &mut parts);
                 for r in parts {
+                    gap(&mut out, r);
                     // Small marks ("." and ",") sit low and are much shorter than digits.
                     out.push(if r.h * 2 < tallest {
                         if r.h > r.w { ',' } else { '.' }
@@ -7440,10 +7565,11 @@ pub mod vision {
         parse_grouped(s).filter(|v| (PRICE_MIN..=PRICE_MAX).contains(v))
     }
 
-    /// A number in a dialog ("0", "23", "5,000"), after any marks before it (a coin icon's
-    /// glint reads as "."). Only well-formed ones, as [`parse_price`].
+    /// A number in a dialog ("0", "23", "5,000"), after any small marks before it (a coin
+    /// icon's glint reads as "."). Only well-formed ones, as [`parse_price`]: a character that
+    /// didn't read ("?") anywhere makes it nothing, since it may be a digit ("?70" is no 70).
     pub fn parse_count(s: &str) -> Option<u64> {
-        parse_grouped(s.trim_start_matches(|ch: char| !ch.is_ascii_digit()))
+        parse_grouped(s.trim_start_matches(['.', ',']))
     }
 
     /// The amount on a finished trade's card: "x378", "x18k" (also "x1.5M"). Its "x" must be
@@ -7474,17 +7600,20 @@ pub mod vision {
         s.replace(',', "").parse().ok().filter(|_| well_formed)
     }
 
-    /// The first number in a read like the market prints them next to other marks: "x22",
-    /// "3,150", "12 Hours", "10%", "100+". Only a well-formed one (as [`parse_price`]: groups
-    /// of three after a comma, at most 4 digits without one), from 1 up.
+    /// The number in a read of the market's words ([`Glyphs::read_words`]): the first word
+    /// with a digit in it, "3,150", or "12" in "12 Hours" (an icon before it and the word
+    /// after it are words of their own). Only a well-formed one (as [`parse_price`]: groups of
+    /// three after a comma, at most 4 digits without one), from 1 up. Every character of that
+    /// word must have read: one that didn't ("?") may be a digit, so the number is then
+    /// nothing ("?70" is no 70, "2?5" no 2), as is one with a sign stuck to it ("10%").
     pub fn parse_number(s: &str) -> Option<u64> {
-        let start = s.find(|c: char| c.is_ascii_digit())?;
-        let run: String = s[start..]
-            .chars()
-            .take_while(|c| c.is_ascii_digit() || matches!(c, ',' | '.'))
-            .map(|c| if c == '.' { ',' } else { c })
-            .collect();
-        let run = run.trim_end_matches(',');
+        let word = s
+            .split(' ')
+            .find(|w| w.contains(|c: char| c.is_ascii_digit()))?;
+        let run = word.trim_matches(['.', ',']).replace('.', ",");
+        if !run.bytes().all(|b| b.is_ascii_digit() || b == b',') {
+            return None;
+        }
         let mut groups = run.split(',');
         let first = groups.next()?;
         let rest: Vec<&str> = groups.collect();
@@ -7498,6 +7627,10 @@ pub mod vision {
         let v: u64 = run.replace(',', "").parse().ok().filter(|_| well_formed)?;
         (1..=PRICE_MAX).contains(&v).then_some(v)
     }
+
+    /// A gap between two characters over this much of the text's height is one between words
+    /// (digits in a number sit up to about a quarter of it apart; "12 Hours" over 0.4).
+    const WORD_GAP: f32 = 0.35;
 
     /// No furniture upgrade or expansion costs less, or more, than this much gold.
     const PRICE_MIN: u64 = 100;
