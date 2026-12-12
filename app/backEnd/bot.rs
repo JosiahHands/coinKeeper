@@ -1976,6 +1976,9 @@ const GOALS_EVERY: Duration = Duration::from_secs(10 * 60);
 /// game after this long.
 const UNKNOWN_TAP_AFTER: Duration = Duration::from_secs(8);
 const UNKNOWN_RESTART_AFTER: Duration = Duration::from_secs(2 * 60);
+/// Press Retry on the game's Steam error at most this often (Steam may be in use elsewhere
+/// for a while; no need to hammer it).
+const RETRY_EVERY: Duration = Duration::from_secs(30);
 /// A bubble tapped as a customer that opened something the bot only closes (the shopkeeper's
 /// achievement medal opens Achievements) is not a customer: skip that spot for this long.
 const NOT_A_CUSTOMER_FOR: Duration = Duration::from_secs(5 * 60);
@@ -2269,6 +2272,8 @@ pub struct Brain {
     not_customers: Vec<((u32, u32), Instant)>,
     /// Since when nothing on screen has been recognized.
     unknown_since: Option<Instant>,
+    /// Not before this, press Retry on the game's Steam error again.
+    retry_next: Option<Instant>,
     /// Not before this, open the crafting menu again.
     craft_next: Option<Instant>,
     last_market: Option<Instant>,
@@ -2327,6 +2332,7 @@ impl Brain {
             not_customers: Vec::new(),
             errand_undo: None,
             unknown_since: None,
+            retry_next: None,
             craft_next: None,
             last_market: None,
             city_next: None,
@@ -2746,6 +2752,19 @@ impl Brain {
                 return Action::Wait("Waiting for the warning to close".into());
             }
             return click(at, why, intent);
+        }
+
+        // 1a. The game couldn't sign in to Steam while loading ("Failed identification"):
+        //     Retry, now and then (its X only brings the error back).
+        if let Some(at) = r.button(Button::Retry) {
+            self.errand = None;
+            if self.retry_next.is_some_and(|t| now < t) || self.cooling(at, now) {
+                return Action::Wait(
+                    "The game can't reach Steam (signed in elsewhere?); retrying soon".into(),
+                );
+            }
+            self.retry_next = Some(now + RETRY_EVERY);
+            return click(at, "Retrying the game's Steam sign-in", Intent::Close);
         }
 
         // 1b. The guild gift's "Choose a guildmate to receive your gift!": it has no close
@@ -4392,6 +4411,10 @@ pub mod vision {
     pub enum Button {
         /// Sell at the asking price.
         Sell,
+        /// The green Retry on the game's "Error - Failed identification. Make sure your Steam
+        /// application is open." (while loading; Steam signed in elsewhere). Its X only brings
+        /// it back.
+        Retry,
         /// Sell for more; costs energy.
         Surcharge,
         /// Sell for less; gives energy.
@@ -4719,6 +4742,9 @@ pub mod vision {
         // The pet's screen (tapping the shop's pet opens it): its Back and Feed buttons.
         ("pet_back", 0, 1197, 50, 53),
         ("pet_feed", 51, 1197, 46, 46),
+        // Retry on the loading screen's Steam error, at both HUD sizes' work scales.
+        ("retry", 98, 1197, 176, 48),
+        ("retry_small", 275, 1197, 110, 30),
     ];
 
     /// A UI element: one or more looks (e.g. greyed out in the tutorial, coloured normally),
@@ -5075,6 +5101,19 @@ pub mod vision {
                     (
                         Button::MenuClose,
                         Ui::new(&["menu_title"], true, Zone::TopRight, 0.85).aim(96, 0),
+                    ),
+                    // The loading screen's Steam error: Retry (drawn the same whatever the HUD
+                    // size, so looked for at both sizes it can appear in the work space; the
+                    // small one scores lower, its text being only a few pixels tall). In grey:
+                    // in colour every green button looks like it. Counted only when nothing
+                    // but the error's X is beside it (see `read`).
+                    (
+                        Button::Retry,
+                        Ui::new(&["retry"], true, Zone::Whole, 0.85).hint(is_bar_green),
+                    ),
+                    (
+                        Button::Retry,
+                        Ui::new(&["retry_small"], true, Zone::Whole, 0.8).hint(is_bar_green),
                     ),
                     // The red X on dialogs and menus (crafting menu, achievements, market...).
                     (
@@ -5456,6 +5495,15 @@ pub mod vision {
                     r.buttons.push((*b, at));
                     r.seen.push((format!("{b:?}"), rect));
                 }
+            }
+            // Retry only over the loading screen, where nothing but the error's X is beside it
+            // (a green button elsewhere is never taken for it).
+            if r.buttons
+                .iter()
+                .any(|(b, _)| !matches!(b, Button::Retry | Button::Close))
+            {
+                r.buttons.retain(|(b, _)| *b != Button::Retry);
+                r.seen.retain(|(l, _)| l != "Retry");
             }
             // The city view itself (its bottom bar, nothing over it): finished upgrades.
             let city = r.button(Button::Shop).is_some() && r.button(Button::Market).is_some();

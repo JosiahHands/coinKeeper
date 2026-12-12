@@ -1028,6 +1028,8 @@ mod bot {
     //!   it was recognized and the bot restarted the game every two minutes for hours.
     //! - hero_level_up_big_hud_960x540: a hero's "LEVEL UP!" (stats, Continue low on the
     //!   screen), letterboxed like a story scene; tapped in the middle for five minutes.
+    //! - steam_error_960x540: the loading screen's "Error - Failed identification. Make sure
+    //!   your Steam application is open." with Retry and a red X (Steam signed in elsewhere).
     //!
     //! Kept in pieces (see `PIECES`), captured at 1600x900 in Background mode:
     //! - sell_hero_960x540: a hero's sell dialog (Refuse, Sell, Wait) for a Warrior Helmet the
@@ -1091,6 +1093,7 @@ mod bot {
         ("sell_arrows_big_hud_960x540", 29953, 960, 540),
         ("pet_view_big_hud_960x540", 30493, 960, 540),
         ("hero_level_up_big_hud_960x540", 31033, 960, 540),
+        ("steam_error_960x540", 31573, 960, 540),
         ("tutorial_1280x720", 9403, 1280, 720),
     ];
 
@@ -3317,6 +3320,49 @@ mod bot {
             for hud in vision::HUD_SIZES {
                 let r = Library::get().read(&Canvas::with_hud(fixture(name), hud));
                 assert!(!r.pet, "{name} at {hud}");
+            }
+        }
+    }
+
+    #[test]
+    fn retries_the_steam_sign_in_instead_of_closing_its_error() {
+        // Read at either HUD size (whichever the bot was using when the game restarted).
+        for hud in vision::HUD_SIZES {
+            let r = Library::get().read(&Canvas::with_hud(fixture("steam_error_960x540"), hud));
+            let retry = r.button(Button::Retry).expect("Retry");
+            assert!(
+                near(px_of(&r, retry), (800, 630), 30),
+                "{hud}: {:?}",
+                px_of(&r, retry)
+            );
+            let t0 = Instant::now();
+            let mut b = real_brain(Settings::default());
+            let (at, why) = clicked(b.decide(&r, t0));
+            assert_eq!(at, retry, "{hud}: {why}");
+            assert!(why.contains("Retry"), "{why}");
+            // The error came straight back: not the X, and not again at once.
+            b.clicked(at, t0);
+            b.reacted(at);
+            let a = b.decide(&r, t0 + Duration::from_secs(5));
+            assert!(
+                matches!(&a, Action::Wait(w) if w.contains("Steam")),
+                "{a:?}"
+            );
+            let (again, _) = clicked(b.decide(&r, t0 + Duration::from_secs(31)));
+            assert_eq!(again, retry);
+        }
+    }
+
+    #[test]
+    fn retry_is_only_the_steam_errors() {
+        let names = SCREENS
+            .iter()
+            .map(|s| s.0)
+            .chain(PIECES.iter().map(|p| p.0));
+        for name in names.filter(|n| !n.starts_with("steam_error")) {
+            for hud in vision::HUD_SIZES {
+                let r = Library::get().read(&Canvas::with_hud(fixture(name), hud));
+                assert!(r.button(Button::Retry).is_none(), "{name} at {hud}");
             }
         }
     }
