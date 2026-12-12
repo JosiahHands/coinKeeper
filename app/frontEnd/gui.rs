@@ -4,7 +4,7 @@
 //! settings tabs, the update bar and a global stop hotkey.
 //! This is the app's entry point; the bot and its types live in the `coinkeeper` library.
 
-use coinkeeper::bot::Bot;
+use coinkeeper::bot::{self, Bot};
 use coinkeeper::game::{self, GameInstall, screen};
 use coinkeeper::stats::{self, History, Metric, Outcome};
 use coinkeeper::types::{
@@ -149,10 +149,11 @@ struct LiveView {
     boxes: Vec<(String, [u32; 4])>,
 }
 
-/// The live view puts up a new picture at most this often (20 a second; the bot sends up to 15,
-/// so each one shows as it comes), in a repaint the bot asks for when it has one: a pace that
-/// doesn't depend on mouse movement or the status tick, and no repaint while nothing comes.
-const LIVE_FRAME_GAP: Duration = Duration::from_millis(50);
+/// The live view puts up a new picture at most this often (25 a second; the bot sends 20, see
+/// `bot::PREVIEW_EVERY`, so each one shows as it comes), in a repaint the bot asks for when it
+/// has one: a pace that doesn't depend on mouse movement or the status tick, and no repaint
+/// while nothing comes.
+const LIVE_FRAME_GAP: Duration = Duration::from_millis(40);
 
 /// For [`Bot::on_preview`]: repaint for a new picture, at once. Called on the bot thread for
 /// each one (see `poll_bot` for the pacing).
@@ -459,6 +460,10 @@ impl App {
                 .end_session(now, &self.stats, &mut self.settings);
         }
         let Some(p) = preview else { return };
+        if ctx.input(|i| i.viewport().minimized == Some(true)) {
+            // Nobody sees it: no upload (the newest picture goes up once the window is back).
+            return;
+        }
         let since = match &self.live {
             Some(live) if live.frame_id == p.frame_id => return,
             Some(live) => live.shown.elapsed(),
@@ -2798,6 +2803,7 @@ mod mac {
 }
 
 fn main() -> eframe::Result {
+    bot::log_panics(bot::record_dir());
     update::cleanup_old();
     run(Settings::load())
 }

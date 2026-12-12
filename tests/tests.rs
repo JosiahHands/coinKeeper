@@ -3939,6 +3939,32 @@ mod live_settings {
     }
 
     #[test]
+    fn live_view_shows_twenty_pictures_a_second_while_the_bot_waits() {
+        // A screen the bot only waits on for now (nothing recognized, not yet time to tap past
+        // it), in a game that animates: a steady 20 pictures a second (it was 15 at most, and
+        // none at all during each wait).
+        let fake = FakeGame::new(Frame {
+            width: 1280,
+            height: 673,
+            rgba: vec![0; 1280 * 673 * 4],
+        });
+        fake.0.flicker.store(true, Ordering::SeqCst);
+        *fake.0.frame_gap.lock().unwrap() = Duration::from_millis(16);
+        let bot = Bot::start_with(quick(), fake.clone());
+        let times = Arc::new(Mutex::new(Vec::<Instant>::new()));
+        let t = times.clone();
+        bot.on_preview(move || t.lock().unwrap().push(Instant::now()));
+        std::thread::sleep(Duration::from_secs(4));
+        bot.stop();
+        assert!(fake.seen().clicks.is_empty(), "the bot clicked");
+        let times = times.lock().unwrap().clone();
+        // From the second picture on (the first look takes longer).
+        let times = &times[1..];
+        let fps = (times.len() - 1) as f64 / (times[times.len() - 1] - times[0]).as_secs_f64();
+        assert!((15.0..=21.0).contains(&fps), "{fps:.1} pictures/s");
+    }
+
+    #[test]
     #[ignore = "a measurement: run with --ignored --nocapture"]
     fn measure_live_view_pace() {
         let (fps, median, p95, max) = live_view_pace(10);

@@ -70,6 +70,45 @@ pub fn record_dir() -> std::path::PathBuf {
 
 /// The activity log is started over (the old one kept as `activity.old.log`) past this size.
 const RECORD_LOG_MAX: u64 = 2_000_000;
+
+/// Append `line` to `activity.log` in `dir`, with the time. Best effort: a full disk never
+/// stops the bot.
+pub fn append_activity(dir: &std::path::Path, line: &str) {
+    use std::io::Write;
+    let path = dir.join("activity.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > RECORD_LOG_MAX) {
+        let _ = std::fs::rename(&path, dir.join("activity.old.log"));
+    }
+    let _ = std::fs::create_dir_all(dir);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(f, "{} {line}", utc_stamp(unix_secs()));
+    }
+}
+
+/// From now on a panic on any thread (the window's too, which would otherwise vanish without
+/// a word) is written to the activity log in `dir`, then handled as before.
+pub fn log_panics(dir: std::path::PathBuf) {
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        append_activity(
+            &dir,
+            &format!(
+                "coinKeeper hit a bug on its {} thread: {}",
+                thread.name().unwrap_or("unnamed"),
+                info.to_string().replace('\n', " ")
+            ),
+        );
+        before(info);
+    }));
+}
+
+/// How often the activity log notes how much memory the app uses.
+const MEMORY_NOTE_EVERY: Duration = Duration::from_secs(60 * 60);
 /// Pictures of unrecognized screens kept, and at most one saved per this long.
 const RECORD_SCREENS: usize = 30;
 const RECORD_SCREEN_EVERY: Duration = Duration::from_secs(60);
@@ -259,21 +298,16 @@ impl Ctl {
     /// Append `line` to `activity.log`, with the time. Best effort: a full disk never stops the
     /// bot.
     fn write_record(&self, line: &str) {
-        use std::io::Write;
-        let Some(dir) = &self.shared.record else {
-            return;
-        };
-        let path = dir.join("activity.log");
-        if std::fs::metadata(&path).is_ok_and(|m| m.len() > RECORD_LOG_MAX) {
-            let _ = std::fs::rename(&path, dir.join("activity.old.log"));
+        if let Some(dir) = &self.shared.record {
+            append_activity(dir, line);
         }
-        let _ = std::fs::create_dir_all(dir);
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-        {
-            let _ = writeln!(f, "{} {line}", utc_stamp(unix_secs()));
+    }
+
+    /// Note in the activity log how much memory the app uses (every
+    /// [`MEMORY_NOTE_EVERY`], so a slow leak shows long before it hurts).
+    fn note_memory(&self) {
+        if let Some(mb) = game::memory_mb() {
+            self.write_record(&format!("Memory in use: {mb} MB"));
         }
     }
 
@@ -650,6 +684,8 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
     let mut circles = Circles::new();
     // The last energy read, and when (see `ENERGY_FRESH`).
     let mut energy_seen: Option<(u8, Instant)> = None;
+    ctl.note_memory();
+    let mut memory_noted = Instant::now();
 
     while !ctl.stopped() {
         // Settings changed in the GUI take effect now, mid-session.
@@ -751,6 +787,10 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
             }
         };
         let seen_at = Instant::now();
+        if seen_at.duration_since(memory_noted) >= MEMORY_NOTE_EVERY {
+            memory_noted = seen_at;
+            ctl.note_memory();
+        }
         let thumb = Thumb::new(&frame);
         let circling = circles.going(seen_at, &settings);
         if circling || stuck.frozen(&thumb, seen_at) || brain.wants_restart(seen_at) {
@@ -952,7 +992,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                     }
                     _ => Ok(()),
                 };
-                match press(&mut screen, ctl, (x, y), &recheck, &still_wanted) {
+                match press(&mut screen, ctl, (x, y), &recheck, &still_wanted, &mut live) {
                     Err(Press::Stopped) => break,
                     Err(Press::ModeChanged) => {
                         // Nothing was pressed; the next step re-attaches in the new mode and
@@ -1013,7 +1053,20 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
             }
             Action::Wait(why) => {
                 ctl.set(BotStatus::Running(why));
-                ctl.sleep(poll_every(&settings));
+                // (The live view keeps moving meanwhile.)
+                let until = Instant::now() + poll_every(&settings);
+                while !ctl.stopped() {
+                    if live.due()
+                        && let Ok(f) = screen.capture()
+                    {
+                        live.offer(ctl, &f);
+                    }
+                    let now = Instant::now();
+                    if now >= until {
+                        break;
+                    }
+                    std::thread::sleep((until - now).min(Duration::from_millis(5)));
+                }
             }
         }
     }
@@ -1069,22 +1122,26 @@ enum Press {
 ///
 /// [`Screen::click_checked`] asks whether to call the click off until the press (also while it
 /// waits for the user's mouse to be still) and runs `still_wanted`, then `recheck` on a frame
-/// captured, right before pressing.
+/// captured, right before pressing (that frame also goes to the `live` view).
 fn press<W: GameWindow>(
     screen: &mut W,
     ctl: &Ctl,
     xy: (u32, u32),
     recheck: &Recheck,
     still_wanted: &dyn Fn() -> Result<(), String>,
+    live: &mut Live,
 ) -> Result<(), Press> {
     let mode = screen.mode();
     let cancel = || ctl.stopped() || ctl.mode_changed(mode);
     let mut held = None;
-    let mut check = |fresh: &Frame| match still_wanted().and_then(|()| recheck.check(fresh)) {
-        Ok(()) => true,
-        Err(why) => {
-            held = Some(why);
-            false
+    let mut check = |fresh: &Frame| {
+        live.offer(ctl, fresh);
+        match still_wanted().and_then(|()| recheck.check(fresh)) {
+            Ok(()) => true,
+            Err(why) => {
+                held = Some(why);
+                false
+            }
         }
     };
     let res = screen.click_checked(xy.0, xy.1, &cancel, &mut check);
@@ -1246,8 +1303,8 @@ fn preview_boxes(
         .collect()
 }
 
-/// A new live-view picture at most this often (15 a second).
-const PREVIEW_EVERY: Duration = Duration::from_millis(66);
+/// A new live-view picture this often (20 a second).
+pub const PREVIEW_EVERY: Duration = Duration::from_millis(50);
 
 /// The live view, on the bot thread. Every captured frame is offered (while a click waits for
 /// the game, while a dialog slides in, between looks), so the picture moves with the game
@@ -1268,17 +1325,31 @@ impl Live {
         self.size = r.size;
     }
 
-    /// Run `work` (a look at the screen: tens of milliseconds) on a helper thread, meanwhile
-    /// publishing fresh frames from `screen`, so the picture doesn't freeze while the bot reads.
+    /// Run `work` (a look at the screen: tens of milliseconds) on the reading threads
+    /// ([`vision::pool`]), meanwhile publishing fresh frames from `screen`, so the picture
+    /// doesn't freeze while the bot reads.
     fn while_busy<T: Send>(
         &mut self,
         ctl: &Ctl,
         screen: &mut impl GameWindow,
         work: impl FnOnce() -> T + Send,
     ) -> T {
-        std::thread::scope(|s| {
-            let job = s.spawn(work);
-            while !job.is_finished() {
+        /// Marks the work finished even if it panics (the scope then passes the panic on).
+        struct Done<'a>(&'a AtomicBool);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let done = AtomicBool::new(false);
+        let mut out = None;
+        vision::pool().in_place_scope(|s| {
+            let (done, out) = (&done, &mut out);
+            s.spawn(move |_| {
+                let _done = Done(done);
+                *out = Some(work());
+            });
+            while !done.load(Ordering::Acquire) {
                 if self.due()
                     && let Ok(f) = screen.capture()
                 {
@@ -1286,11 +1357,8 @@ impl Live {
                 }
                 std::thread::sleep(Duration::from_millis(4));
             }
-            match job.join() {
-                Ok(v) => v,
-                Err(e) => std::panic::resume_unwind(e),
-            }
-        })
+        });
+        out.expect("the work ran to the end")
     }
 
     /// Time for another picture.
@@ -1298,12 +1366,18 @@ impl Live {
         self.sent.is_none_or(|t| t.elapsed() >= PREVIEW_EVERY)
     }
 
-    /// Publish `frame` unless one went out less than [`PREVIEW_EVERY`] ago.
+    /// Publish `frame` unless one went out less than [`PREVIEW_EVERY`] ago. The next one is due
+    /// a steady [`PREVIEW_EVERY`] after this one was (a little late now and then doesn't slow
+    /// the pace); after a longer gap, counting from now.
     fn offer(&mut self, ctl: &Ctl, frame: &Frame) {
         if !self.due() {
             return;
         }
-        self.sent = Some(Instant::now());
+        let now = Instant::now();
+        self.sent = Some(match self.sent {
+            Some(t) if now.duration_since(t) < PREVIEW_EVERY * 2 => t + PREVIEW_EVERY,
+            _ => now,
+        });
         self.id += 1;
         publish_preview(ctl, frame_preview(self.id, frame, &self.seen, self.size));
     }
@@ -3399,6 +3473,13 @@ pub mod vision {
 
         /// Area-average resize (good for shrinking; plain sampling when growing).
         pub fn resize(&self, w: u32, h: u32) -> Self {
+            self.resize_on(w, h, true)
+        }
+
+        /// [`Image::resize`], with a big image shared out to the reading threads ([`pool`])
+        /// when `share`. Never share inside a lock the reading threads may wait on: a thread
+        /// waiting for the pool picks up other reading work meanwhile, which may want that lock.
+        fn resize_on(&self, w: u32, h: u32, share: bool) -> Self {
             let (sw, sh) = (self.w as usize, self.h as usize);
             let (w, h) = (w as usize, h as usize);
             // Source span [start, end) of output column/row i.
@@ -3432,8 +3513,8 @@ pub mod vision {
                 }
             };
             // A whole frame is worth a few threads (templates and crops are not).
-            let threads = if sw * sh >= 200_000 && h >= 64 {
-                std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+            let threads = if share && sw * sh >= 200_000 && h >= 64 {
+                pool().current_num_threads().min(4)
             } else {
                 1
             };
@@ -3441,10 +3522,10 @@ pub mod vision {
                 rows(0, &mut px);
             } else {
                 let per = h.div_ceil(threads);
-                std::thread::scope(|s| {
+                pool().in_place_scope(|s| {
                     for (i, chunk) in px.chunks_mut(per * w).enumerate() {
                         let rows = &rows;
-                        s.spawn(move || rows(i * per, chunk));
+                        s.spawn(move |_| rows(i * per, chunk));
                     }
                 });
             }
@@ -3885,6 +3966,15 @@ pub mod vision {
 
         /// Prepare a frame from a game whose HUD is drawn `hud` times the usual size.
         pub fn with_hud(orig: Image, hud: f32) -> Self {
+            Self::build(orig, hud, true)
+        }
+
+        /// [`Canvas::new`] on this thread alone (see [`Image::resize_on`]).
+        fn alone(orig: Image) -> Self {
+            Self::build(orig, 1.0, false)
+        }
+
+        fn build(orig: Image, hud: f32, share: bool) -> Self {
             let (w, h) = work_size(orig.w, orig.h);
             let (w, h) = (
                 ((w as f32 / hud).round() as u32).max(1),
@@ -3893,7 +3983,7 @@ pub mod vision {
             let work = if (orig.w, orig.h) == (w, h) {
                 orig.clone()
             } else {
-                orig.resize(w, h)
+                orig.resize_on(w, h, share)
             };
             Self {
                 orig,
@@ -5098,7 +5188,7 @@ pub mod vision {
                 if c.hud == 1.0 {
                     c
                 } else {
-                    world_canvas.get_or_init(|| Canvas::new(c.orig.clone()))
+                    world_canvas.get_or_init(|| Canvas::alone(c.orig.clone()))
                 }
             };
             let k = c.hud;
@@ -6006,7 +6096,25 @@ pub mod vision {
     /// Threads used to read one frame (the game itself needs CPU too).
     const WORKERS: usize = 8;
 
-    /// Run every job, on up to [`WORKERS`] threads (this one included).
+    /// The threads that read frames (up to [`WORKERS`]), started once and kept. Not a thread
+    /// per read: some graphics drivers (NVIDIA's OpenGL, which the app window uses) keep
+    /// memory for every thread the app ever starts, and reading unknown screens for a night
+    /// that way used up all the memory there was.
+    pub fn pool() -> &'static rayon::ThreadPool {
+        static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+        POOL.get_or_init(|| {
+            let n = std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .min(WORKERS);
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(n)
+                .thread_name(|i| format!("coinkeeper-read-{i}"))
+                .build()
+                .expect("starting the reading threads")
+        })
+    }
+
+    /// Run every job, on the [`pool`] (this thread helping).
     fn run_parallel(jobs: &[Box<dyn Fn() + Sync + '_>]) {
         let next = std::sync::atomic::AtomicUsize::new(0);
         let work = || {
@@ -6015,12 +6123,10 @@ pub mod vision {
                 job();
             }
         };
-        let n = std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
-            .min(WORKERS);
-        std::thread::scope(|s| {
-            for _ in 1..n {
-                s.spawn(work);
+        let pool = pool();
+        pool.in_place_scope(|s| {
+            for _ in 1..pool.current_num_threads() {
+                s.spawn(|_| work());
             }
             work();
         });
