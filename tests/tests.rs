@@ -544,7 +544,37 @@ mod game {
 mod update {
 
     use coinkeeper::types::BotStatus;
-    use coinkeeper::update::{self, asset_name, is_newer, parse_release};
+    use coinkeeper::update::{self, Note, asset_name, is_newer, parse_release};
+
+    #[test]
+    fn release_notes_show_what_changed_in_plain_words() {
+        // The body CI publishes (v0.2.2's), install instructions first.
+        let body = "**Install:** download the file for your system and open it -\n\
+            `coinKeeper-windows-x86_64-setup.exe` (Windows) - or run one line:\n\n\
+            ```sh\ncurl -fsSL https://example.com/install.sh | sh\n```\n\n\
+            Already installed? coinKeeper updates itself from inside the app.\n\n\n\
+            ## What's Changed\n\
+            * v0.2.2: stop getting **stuck** on a large HUD by @someone in https://github.com/x/y/pull/5\n\
+            - See [the guide](https://example.com/guide) for `more`\n\n\n\
+            **Full Changelog**: https://github.com/x/y/compare/v0.2.1...v0.2.2";
+        assert_eq!(
+            update::release_notes(body),
+            vec![
+                Note::Heading("What's Changed".into()),
+                Note::Bullet("v0.2.2: stop getting stuck on a large HUD".into()),
+                Note::Bullet("See the guide for more".into()),
+            ]
+        );
+        // Notes without that heading are shown whole.
+        assert_eq!(
+            update::release_notes("# Big one\nFaster [reads](u).\n"),
+            vec![
+                Note::Heading("Big one".into()),
+                Note::Text("Faster reads.".into())
+            ]
+        );
+        assert!(update::release_notes("").is_empty());
+    }
 
     #[test]
     fn version_comparison() {
@@ -2812,9 +2842,11 @@ mod live_settings {
         open: AtomicBool,
         /// Launching opens the window again.
         opens: AtomicBool,
-        /// Every other frame is a little brighter (an animation).
+        /// The picture gets a little brighter and darker every millisecond (an animation).
         flicker: AtomicBool,
         user_idle: Mutex<Duration>,
+        /// A new frame at most this often, like a real game's frame rate (zero: at once).
+        frame_gap: Mutex<Duration>,
     }
 
     #[derive(Clone)]
@@ -2836,6 +2868,7 @@ mod live_settings {
                 opens: AtomicBool::new(true),
                 flicker: AtomicBool::new(false),
                 user_idle: Mutex::new(Duration::MAX),
+                frame_gap: Mutex::new(Duration::ZERO),
             }))
         }
 
@@ -2886,7 +2919,7 @@ mod live_settings {
                 fake: self.0.clone(),
                 mode,
                 blank_until: None,
-                frames: 0,
+                last_frame: None,
             })
         }
 
@@ -2908,7 +2941,7 @@ mod live_settings {
         fake: Arc<Fake>,
         mode: PlayMode,
         blank_until: Option<Instant>,
-        frames: u64,
+        last_frame: Option<Instant>,
     }
 
     impl GameWindow for FakeWindow {
@@ -2920,7 +2953,15 @@ mod live_settings {
             if !self.is_open() {
                 return Err("closed".into());
             }
-            self.frames += 1;
+            // Wait for the next frame, as capturing a real window does.
+            let gap = *self.fake.frame_gap.lock().unwrap();
+            if let Some(due) = self.last_frame.map(|t| t + gap) {
+                let now = Instant::now();
+                if due > now {
+                    std::thread::sleep(due - now);
+                }
+            }
+            self.last_frame = Some(Instant::now());
             let screens = &self.fake.screens;
             let s = &screens[self.fake.shown.load(Ordering::SeqCst) % screens.len()];
             let mut rgba = if self.blank_until.is_some_and(|t| Instant::now() < t) {
@@ -2928,8 +2969,15 @@ mod live_settings {
             } else {
                 s.rgba.clone()
             };
-            if self.fake.flicker.load(Ordering::SeqCst) && self.frames.is_multiple_of(2) {
-                rgba.iter_mut().for_each(|v| *v = v.saturating_add(10));
+            if self.fake.flicker.load(Ordering::SeqCst) {
+                // Brightness moves with time, not with each capture, like a real game: extra
+                // looks (the live view's) don't change what the bot's next look sees.
+                let ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis();
+                let lift = (ms % 10) as u8 + 1;
+                rgba.iter_mut().for_each(|v| *v = v.saturating_add(lift));
             }
             Ok(Frame {
                 width: s.width,
@@ -2976,6 +3024,65 @@ mod live_settings {
             self.blank_until = Some(Instant::now() + Duration::from_millis(300));
             Ok(())
         }
+    }
+
+    /// Live-view pictures handed to the GUI while the bot serves customers in a game that
+    /// animates at 60 frames a second: (pictures per second, median gap, 95th-percentile gap,
+    /// longest gap), gaps in ms.
+    fn live_view_pace(secs: u64) -> (f64, u128, u128, u128) {
+        let fake = FakeGame::script(&["sell_1280x673", "craft_running_1280x673"]);
+        fake.0.flicker.store(true, Ordering::SeqCst);
+        *fake.0.frame_gap.lock().unwrap() = Duration::from_millis(16);
+        let bot = Bot::start_with(
+            Settings {
+                stuck_restart_secs: 0,
+                ..Settings::default()
+            },
+            fake.clone(),
+        );
+        let times = Arc::new(Mutex::new(Vec::<Instant>::new()));
+        let t = times.clone();
+        bot.on_preview(move || t.lock().unwrap().push(Instant::now()));
+        std::thread::sleep(Duration::from_secs(secs));
+        let st = bot.stats();
+        println!(
+            "bot: {:.1} looks/s, {:.0} ms each, {} clicks",
+            st.fps, st.frame_ms, st.clicks
+        );
+        bot.stop();
+        let times = times.lock().unwrap().clone();
+        // From the first picture on (the bot starting up doesn't count).
+        let mut gaps: Vec<u128> = times
+            .windows(2)
+            .map(|w| (w[1] - w[0]).as_millis())
+            .collect();
+        gaps.sort_unstable();
+        let at = |q: f64| gaps[((gaps.len() - 1) as f64 * q) as usize];
+        let span = (*times.last().unwrap() - times[0]).as_secs_f64();
+        (
+            (times.len() - 1) as f64 / span,
+            at(0.5),
+            at(0.95),
+            *gaps.last().unwrap(),
+        )
+    }
+
+    #[test]
+    fn live_view_keeps_moving_while_the_bot_works() {
+        // Fresh pictures while the bot reads, waits for a click to land and so on: not only
+        // once it settles on a decision (that was under 2 a second, with gaps near 1 s).
+        let (fps, _, _, max) = live_view_pace(4);
+        assert!(fps >= 5.0, "{fps:.1} pictures/s");
+        assert!(max < 1_000, "a {max} ms gap");
+    }
+
+    #[test]
+    #[ignore = "a measurement: run with --ignored --nocapture"]
+    fn measure_live_view_pace() {
+        let (fps, median, p95, max) = live_view_pace(10);
+        println!(
+            "live view: {fps:.1} pictures/s, gaps median {median} ms, 95% {p95} ms, max {max} ms"
+        );
     }
 
     /// Settings that click as fast as the game reacts and never restart the game.
@@ -4783,6 +4890,37 @@ mod live_view {
         );
         assert!(w.abs_diff(31) <= 1 && h.abs_diff(20) <= 1, "box {w}x{h}");
         // Red inside the box, dark just outside it: the picture under the box is the thing.
+        assert_eq!(pixel(&p, x + w / 2, y + h / 2), RED);
+        assert_eq!(pixel(&p, x.saturating_sub(3), y + h / 2), DARK);
+        assert_eq!(pixel(&p, x + w + 2, y + h / 2), DARK);
+    }
+
+    #[test]
+    fn a_captured_frame_shows_with_the_boxes_of_its_look() {
+        // The game at 1920x1080; the look that found the square read it at 960x540.
+        let (fw, fh) = (1920u32, 1080u32);
+        let mut rgba = vec![0u8; (fw * fh * 4) as usize];
+        for y in 0..fh {
+            for x in 0..fw {
+                let red = (602..726).contains(&x) && (398..480).contains(&y);
+                let c = if red { RED } else { DARK };
+                let i = ((y * fw + x) * 4) as usize;
+                rgba[i..i + 4].copy_from_slice(&[c[0], c[1], c[2], 255]);
+            }
+        }
+        let frame = coinkeeper::game::screen::Frame {
+            width: fw,
+            height: fh,
+            rgba,
+        };
+        let seen = vec![("Thing".to_string(), Rect::new(301, 199, 62, 41))];
+        let p = coinkeeper::bot::frame_preview(3, &frame, &seen, (960, 540));
+        assert_eq!((p.frame_id, p.width, p.height), (3, 480, 270));
+        let [x, y, w, h] = p.boxes[0].1;
+        assert!(
+            x.abs_diff(150) <= 1 && y.abs_diff(99) <= 1,
+            "box at {x},{y}"
+        );
         assert_eq!(pixel(&p, x + w / 2, y + h / 2), RED);
         assert_eq!(pixel(&p, x.saturating_sub(3), y + h / 2), DARK);
         assert_eq!(pixel(&p, x + w + 2, y + h / 2), DARK);

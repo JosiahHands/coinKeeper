@@ -149,17 +149,16 @@ struct LiveView {
     boxes: Vec<(String, [u32; 4])>,
 }
 
-/// The live view puts up a new picture at most this often (10 a second), in a repaint the bot
-/// asks for when it has one: a steady pace that doesn't depend on mouse movement or the status
-/// tick, and no repaint at all while the picture doesn't change.
-const LIVE_FRAME_GAP: Duration = Duration::from_millis(100);
+/// The live view puts up a new picture at most this often (20 a second; the bot sends up to 15,
+/// so each one shows as it comes), in a repaint the bot asks for when it has one: a pace that
+/// doesn't depend on mouse movement or the status tick, and no repaint while nothing comes.
+const LIVE_FRAME_GAP: Duration = Duration::from_millis(50);
 
-/// For [`Bot::on_preview`]: repaint for a new picture. Called on the bot thread for each one;
-/// egui merges the requests into one repaint within [`LIVE_FRAME_GAP`], which then shows the
-/// newest picture.
+/// For [`Bot::on_preview`]: repaint for a new picture, at once. Called on the bot thread for
+/// each one (see `poll_bot` for the pacing).
 fn live_view_waker(ctx: &egui::Context) -> impl Fn() + Send + 'static {
     let ctx = ctx.clone();
-    move || ctx.request_repaint_after(LIVE_FRAME_GAP)
+    move || ctx.request_repaint()
 }
 
 /// First-run checks, redone every [`RECHECK_EVERY`].
@@ -295,6 +294,8 @@ struct App {
     history: History,
     /// The Stats tab's time range.
     range: Range,
+    /// The "What's new" window (the available update's notes) is open.
+    show_notes: bool,
 }
 
 /// Time ranges on the Stats tab: label, length (0 = all), and chart bucket size, in seconds.
@@ -358,6 +359,7 @@ impl App {
         let app = Self {
             history,
             range: Range::Day,
+            show_notes: false,
             use_local_game: settings.game_path.is_some(),
             game_path_text: settings
                 .game_path
@@ -664,6 +666,68 @@ impl App {
         });
     }
 
+    /// "What's new": the available update's release notes, with Install and the release page.
+    fn notes_window(&mut self, ctx: &egui::Context) {
+        let UpdateState::Available(release) = self.update_state() else {
+            return;
+        };
+        if !self.show_notes {
+            return;
+        }
+        let mut open = true;
+        let mut install = false;
+        egui::Window::new(format!("What's new in v{}", release.version))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(460.0)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(320.0)
+                    .show(ui, |ui| {
+                        let notes = update::release_notes(&release.notes);
+                        if notes.is_empty() {
+                            ui.label(muted("This release came without notes."));
+                        }
+                        for note in notes {
+                            match note {
+                                update::Note::Heading(t) => {
+                                    ui.add_space(4.0);
+                                    ui.label(bold(t, 15.0).color(theme::TEXT));
+                                }
+                                update::Note::Bullet(t) => {
+                                    ui.horizontal_top(|ui| {
+                                        ui.label(RichText::new("•").color(theme::GOLD));
+                                        ui.add(
+                                            egui::Label::new(RichText::new(t).color(theme::TEXT))
+                                                .wrap(),
+                                        );
+                                    });
+                                }
+                                update::Note::Text(t) => {
+                                    ui.add(egui::Label::new(muted(t)).wrap());
+                                }
+                            }
+                        }
+                    });
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if release.download_url.is_some()
+                        && gold_button(ui, "Install update", 28.0).clicked()
+                    {
+                        install = true;
+                    }
+                    ui.hyperlink_to("Open the release page", &release.page_url);
+                });
+            });
+        if install {
+            open = false;
+            self.install_update(ctx, release, false);
+        }
+        self.show_notes = open;
+    }
+
     fn update_bar(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         ui.horizontal(|ui| {
@@ -688,7 +752,9 @@ impl App {
                 }
                 UpdateState::Available(release) => {
                     ui.label(bold(format!("v{} is out", release.version), 14.0).color(theme::GOLD));
-                    ui.hyperlink_to("What's new", &release.page_url);
+                    if ui.link("What's new").clicked() {
+                        self.show_notes = true;
+                    }
                     if release.download_url.is_some() {
                         if gold_button(ui, "Install update", 26.0).clicked() {
                             self.install_update(&ctx, release, false);
@@ -1928,6 +1994,8 @@ impl eframe::App for App {
                         }
                     });
             });
+
+        self.notes_window(ctx);
 
         // Every setting is live: the running bot plays by the edits from its next step on (the
         // stop hotkey is synced above, the update choice is the GUI's own).

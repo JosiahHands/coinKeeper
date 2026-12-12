@@ -332,12 +332,14 @@ impl Ctl {
     /// Wait out the click delay since `last_click` plus `jitter` (per mille of the random
     /// extra wait). Re-reads both settings while waiting, so a new value applies at once.
     /// Gives up when stopping, or when the user wants a play mode other than `mode` (the
-    /// click decided on is then dropped, and the window re-attached first).
+    /// click decided on is then dropped, and the window re-attached first). Calls `meanwhile`
+    /// between naps (to keep the live view moving).
     fn click_gap(
         &self,
         last_click: Option<Instant>,
         jitter: u64,
         mode: PlayMode,
+        mut meanwhile: impl FnMut(),
     ) -> Result<(), Press> {
         let start = Instant::now();
         loop {
@@ -357,7 +359,11 @@ impl Ctl {
             if now >= due {
                 return Ok(());
             }
-            std::thread::sleep((due - now).min(Duration::from_millis(20)));
+            meanwhile();
+            let now = Instant::now();
+            if now < due {
+                std::thread::sleep((due - now).min(Duration::from_millis(20)));
+            }
         }
     }
 
@@ -602,9 +608,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
     let mut pending: Option<Pending> = None;
     let mut last_click: Option<Instant> = None;
     let mut rate = Rate::default();
-    let mut frame_id = 0u64;
-    // The last frame read, waiting to be shown once the bot acts on it (see `publish_preview`).
-    let mut staged: Option<Preview> = None;
+    let mut live = Live::default();
     let mut retry: Option<SwitchRetry> = None;
     // How big the game draws its HUD (see `vision::HUD_SIZES`); found from what reads.
     let mut hud = 1.0;
@@ -763,6 +767,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                 ctl.log(format!("No reaction to: {}", p.why));
                 pending = None;
             } else {
+                live.offer(ctl, &frame);
                 // (A short breather in case capture hands back the same frame at once.)
                 ctl.sleep(Duration::from_millis(5));
                 continue;
@@ -774,13 +779,15 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
         // second look.)
         let changed = last.as_ref().is_none_or(|(t, _)| *t != thumb) || hud_votes == 1;
         let reading = if changed {
-            let mut canvas = Canvas::from_frame_hud(&frame, hud);
-            let mut reading = lib.read(&canvas);
-            let other = if reading.shop {
-                None
-            } else {
-                other_hud(lib, &frame, hud, &reading)
-            };
+            let (mut reading, other) = live.while_busy(ctl, &mut screen, || {
+                let reading = lib.read(&Canvas::from_frame_hud(&frame, hud));
+                let other = if reading.shop {
+                    None
+                } else {
+                    other_hud(lib, &frame, hud, &reading)
+                };
+                (reading, other)
+            });
             // The shop at another size settles it at once. Anything else (a dialog) counts only
             // until the shop has been seen at this size (e.g. starting on a dialog), and only on
             // a second frame in a row, so a stray match while the screen animates never does.
@@ -789,7 +796,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                 Some((_, r, _)) if !r.shop && !hud_sure => hud_votes + 1,
                 _ => 0,
             };
-            if let Some((c, r, size)) = other
+            if let Some((_, r, size)) = other
                 && (r.shop || hud_votes >= 2)
             {
                 hud_votes = 0;
@@ -804,10 +811,9 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                         "back to the usual size"
                     }
                 ));
-                (hud, canvas, reading) = (size, c, r);
+                (hud, reading) = (size, r);
             }
-            frame_id += 1;
-            staged = Some(preview_of(frame_id, &canvas, &reading));
+            live.read(&reading);
             let stable = last.as_ref().is_some_and(|(_, r)| r.same_ui(&reading));
             unstable = if stable { 0 } else { unstable + 1 };
             reading
@@ -818,12 +824,10 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
         };
         brain.observe(&reading);
         last = Some((thumb.clone(), reading.clone()));
+        live.offer(ctl, &frame);
         if unstable > 0 && unstable < MAX_UNSTABLE_FRAMES {
             // Buttons still moving (a dialog sliding in): look again before acting.
             continue;
-        }
-        if let Some(p) = staged.take() {
-            publish_preview(ctl, p);
         }
 
         // decide
@@ -866,7 +870,15 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                 }
                 ctl.set(BotStatus::Running(why.clone()));
                 // Click no faster than a person would, with a little randomness.
-                match ctl.click_gap(last_click, rng.below(1001), screen.mode()) {
+                let mode = screen.mode();
+                let mut meanwhile = || {
+                    if live.due()
+                        && let Ok(f) = screen.capture()
+                    {
+                        live.offer(ctl, &f);
+                    }
+                };
+                match ctl.click_gap(last_click, rng.below(1001), mode, &mut meanwhile) {
                     Ok(()) => {}
                     Err(Press::Stopped) => break,
                     Err(_) => {
@@ -1118,13 +1130,31 @@ pub fn preview_of(frame_id: u64, canvas: &Canvas, r: &Reading) -> Preview {
         .iter()
         .flat_map(|p| [p[0], p[1], p[2], 255])
         .collect();
-    let s = |v: u32, max: u32| ((v as f32 / k).round() as u32).min(max);
-    let boxes = r
-        .seen
-        .iter()
+    Preview {
+        frame_id,
+        width: w,
+        height: h,
+        rgba,
+        boxes: preview_boxes(&r.seen, (work.w, work.h), (w, h)),
+    }
+}
+
+/// `seen` (rectangles in a `from`-sized picture) as boxes in a `to`-sized one: edges scaled,
+/// then kept inside it.
+fn preview_boxes(
+    seen: &[(String, vision::Rect)],
+    from: (u32, u32),
+    (w, h): (u32, u32),
+) -> Vec<(String, [u32; 4])> {
+    let (kx, ky) = (
+        from.0.max(1) as f32 / w as f32,
+        from.1.max(1) as f32 / h as f32,
+    );
+    let s = |v: u32, k: f32, max: u32| ((v as f32 / k).round() as u32).min(max);
+    seen.iter()
         .map(|(label, b)| {
-            let (x, y) = (s(b.x, w - 1), s(b.y, h - 1));
-            let (x1, y1) = (s(b.x + b.w, w), s(b.y + b.h, h));
+            let (x, y) = (s(b.x, kx, w - 1), s(b.y, ky, h - 1));
+            let (x1, y1) = (s(b.x + b.w, kx, w), s(b.y + b.h, ky, h));
             (
                 label.clone(),
                 [
@@ -1135,20 +1165,126 @@ pub fn preview_of(frame_id: u64, canvas: &Canvas, r: &Reading) -> Preview {
                 ],
             )
         })
-        .collect();
+        .collect()
+}
+
+/// A new live-view picture at most this often (15 a second).
+const PREVIEW_EVERY: Duration = Duration::from_millis(66);
+
+/// The live view, on the bot thread. Every captured frame is offered (while a click waits for
+/// the game, while a dialog slides in, between looks), so the picture moves with the game
+/// instead of only when the bot settles on a decision; the boxes are what the latest look
+/// found.
+#[derive(Default)]
+struct Live {
+    /// What the latest look recognized, in its work-space picture of this size.
+    seen: Vec<(String, vision::Rect)>,
+    size: (u32, u32),
+    id: u64,
+    sent: Option<Instant>,
+}
+
+impl Live {
+    fn read(&mut self, r: &Reading) {
+        self.seen.clone_from(&r.seen);
+        self.size = r.size;
+    }
+
+    /// Run `work` (a look at the screen: tens of milliseconds) on a helper thread, meanwhile
+    /// publishing fresh frames from `screen`, so the picture doesn't freeze while the bot reads.
+    fn while_busy<T: Send>(
+        &mut self,
+        ctl: &Ctl,
+        screen: &mut impl GameWindow,
+        work: impl FnOnce() -> T + Send,
+    ) -> T {
+        std::thread::scope(|s| {
+            let job = s.spawn(work);
+            while !job.is_finished() {
+                if self.due()
+                    && let Ok(f) = screen.capture()
+                {
+                    self.offer(ctl, &f);
+                }
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            match job.join() {
+                Ok(v) => v,
+                Err(e) => std::panic::resume_unwind(e),
+            }
+        })
+    }
+
+    /// Time for another picture.
+    fn due(&self) -> bool {
+        self.sent.is_none_or(|t| t.elapsed() >= PREVIEW_EVERY)
+    }
+
+    /// Publish `frame` unless one went out less than [`PREVIEW_EVERY`] ago.
+    fn offer(&mut self, ctl: &Ctl, frame: &Frame) {
+        if !self.due() {
+            return;
+        }
+        self.sent = Some(Instant::now());
+        self.id += 1;
+        publish_preview(ctl, frame_preview(self.id, frame, &self.seen, self.size));
+    }
+}
+
+/// The live-view picture of a captured `frame` at [`PREVIEW_W`] wide, with `seen` (what a look
+/// recognized, in its work-space picture of `size`) boxed in the picture's pixels.
+pub fn frame_preview(
+    frame_id: u64,
+    frame: &Frame,
+    seen: &[(String, vision::Rect)],
+    size: (u32, u32),
+) -> Preview {
+    let (w, h, rgba) = preview_image(frame);
     Preview {
         frame_id,
         width: w,
         height: h,
         rgba,
-        boxes,
+        boxes: preview_boxes(seen, size, (w, h)),
     }
 }
 
-/// Hand `p` to the GUI and wake it. Only frames the bot acts on are published: a frame read
-/// while the UI is still moving (a dialog fading or sliding in) waits in `play` until the bot
-/// settles on it, and is dropped if a newer one replaces it first. So the live view steps from
-/// one settled picture to the next, with the boxes that were found in that very picture.
+/// `frame` at [`PREVIEW_W`] wide (RGBA), each pixel the average of four spread over the area it
+/// covers: about 1 ms for a 1600x900 frame.
+fn preview_image(frame: &Frame) -> (u32, u32, Vec<u8>) {
+    let (fw, fh) = (frame.width.max(1), frame.height.max(1));
+    let w = PREVIEW_W.min(fw);
+    let h = ((u64::from(fh) * u64::from(w) / u64::from(fw)) as u32).max(1);
+    // Sample at 1/4 and 3/4 across each output pixel's area.
+    let at = |i: u32, q: u64, n: u32, total: u32| {
+        ((u64::from(i) * 4 + q) * u64::from(total) / (u64::from(n) * 4)) as usize
+    };
+    let xs: Vec<[usize; 2]> = (0..w)
+        .map(|x| [at(x, 1, w, fw) * 4, at(x, 3, w, fw) * 4])
+        .collect();
+    let row = fw as usize * 4;
+    let mut out = Vec::with_capacity((w * h * 4) as usize);
+    if frame.rgba.len() < row * fh as usize {
+        out.resize((w * h * 4) as usize, 0);
+        return (w, h, out);
+    }
+    for y in 0..h {
+        let rows = [at(y, 1, h, fh) * row, at(y, 3, h, fh) * row];
+        for [x0, x1] in &xs {
+            for c in 0..3 {
+                let sum: u32 = [rows[0] + x0, rows[0] + x1, rows[1] + x0, rows[1] + x1]
+                    .iter()
+                    .map(|&i| u32::from(frame.rgba[i + c]))
+                    .sum();
+                out.push((sum / 4) as u8);
+            }
+            out.push(255);
+        }
+    }
+    (w, h, out)
+}
+
+/// Hand `p` to the GUI and wake it.
 fn publish_preview(ctl: &Ctl, p: Preview) {
     *lock(&ctl.shared.preview) = Some(Arc::new(p));
     if let Some(wake) = &*lock(&ctl.shared.preview_wake) {
