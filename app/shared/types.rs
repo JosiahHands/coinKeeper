@@ -40,7 +40,7 @@ pub enum Tuning {
 pub struct AutoScope {
     /// When to surcharge and discount customers.
     pub selling: bool,
-    /// Whether to visit the market.
+    /// Whether to visit the market, and how well a request must pay to be filled.
     pub market: bool,
     /// The wait after each click.
     pub timing: bool,
@@ -78,6 +78,18 @@ pub struct Settings {
     /// Use the market once the shop reaches `market_level`.
     pub use_market: bool,
     pub market_level: u32,
+    /// Fill a buyer's request on the market (from stock, for gold) only when it pays at least
+    /// this % of the item's value. Auto may change it (see `stats::Knob::RequestPay`).
+    pub request_min_pct: u32,
+    /// Keep at least this many of an item for customers: a request is filled, and an offer
+    /// put up, only with as many left after.
+    pub market_keep: u32,
+    /// Market offers are priced at this % of the item's base value (100 = the game's own
+    /// suggestion), never under 100 nor over [`MARKUP_MAX_PCT`]. Auto may tune it.
+    pub market_markup_pct: u16,
+    /// Buy another market trade slot (gold only, within the building limits) while one costs
+    /// at most this much gold. 0 = never.
+    pub market_slot_max_price: u64,
     /// Surcharge a customer when energy is at least this % of max (0 = never).
     pub surcharge_at_energy_pct: u8,
     /// Sell with a discount (which gives energy back) when energy is below this % (0 = never).
@@ -197,6 +209,10 @@ pub enum BuildTask {
     Upgrade(Furniture),
     /// Expand the shop (more furniture space).
     Expand,
+    /// One more market trade slot. Not a build the modes choose: bought (gold only) while it
+    /// costs no more than [`Settings::market_slot_max_price`], within the same spending limits
+    /// (see [`Settings::build_wants`]).
+    TradeSlot,
 }
 
 impl BuildTask {
@@ -212,6 +228,7 @@ impl BuildTask {
         match self {
             BuildTask::Upgrade(k) => format!("Upgrade {}", k.name().to_lowercase()),
             BuildTask::Expand => "Expand the shop".into(),
+            BuildTask::TradeSlot => "Buy a market trade slot".into(),
         }
     }
 }
@@ -248,6 +265,8 @@ impl BuildWeights {
             BuildTask::Upgrade(Furniture::Storage) => self.storage,
             BuildTask::Upgrade(Furniture::Bin) => self.bin,
             BuildTask::Expand => self.expand,
+            // (Never scored: see `Settings::build_wants`.)
+            BuildTask::TradeSlot => 0.0,
         }
     }
 }
@@ -272,13 +291,50 @@ impl Settings {
     }
 
     /// Would the bot spend `price` of its `gold` on `task`? The mode's own choice, within
-    /// [`Self::build_affordable`].
+    /// [`Self::build_affordable`]. A trade slot: whenever it costs at most
+    /// [`Self::market_slot_max_price`] (and the market is used and building isn't off).
     pub fn build_wants(&self, task: BuildTask, price: u64, gold: u64) -> bool {
         self.build_affordable(price, gold) && self.build_considers(task, price, gold)
     }
 
+    /// Would the bot look into buying a trade slot at all (whatever it costs)?
+    pub fn slot_may(&self) -> bool {
+        self.use_market && self.build_mode != BuildMode::Off && self.market_slot_max_price > 0
+    }
+
+    /// The gold price to list an item of base value `base` at: the markup on it, never under
+    /// the base value nor over [`MARKUP_MAX_PCT`] of it.
+    pub fn offer_price(&self, base: u64) -> u64 {
+        let pct = self.market_markup_pct.clamp(MARKUP_MIN_PCT, MARKUP_MAX_PCT) as u64;
+        base.saturating_mul(pct) / 100
+    }
+
+    /// Would the bot fill a market request that pays `gain` gold for an item worth `value`,
+    /// with `stock` of it on hand? `Err` says why not. (One item per request.)
+    pub fn request_worth(&self, gain: u64, value: u64, stock: u64) -> Result<(), String> {
+        let want = value
+            .saturating_mul(self.request_min_pct.into())
+            .div_ceil(100);
+        if value == 0 || gain < want {
+            return Err(format!(
+                "it pays {gain} gold, under {}% of the item's {value} value",
+                self.request_min_pct
+            ));
+        }
+        if stock <= u64::from(self.market_keep) {
+            return Err(format!(
+                "only {stock} in stock (keeping {})",
+                self.market_keep
+            ));
+        }
+        Ok(())
+    }
+
     /// The mode's choice alone, before the spending limits.
     fn build_considers(&self, task: BuildTask, price: u64, gold: u64) -> bool {
+        if task == BuildTask::TradeSlot {
+            return self.slot_may() && price <= self.market_slot_max_price;
+        }
         match self.build_mode {
             BuildMode::Off => false,
             BuildMode::List => self.build_list.contains(&task),
@@ -288,6 +344,7 @@ impl Settings {
                         && (self.build_prefer.is_empty() || self.build_prefer.contains(&k))
                 }
                 BuildTask::Expand => self.build_expand,
+                BuildTask::TradeSlot => false,
             },
             BuildMode::Auto => {
                 self.build_weights.of(task) > 0.0
@@ -319,6 +376,12 @@ impl Default for Settings {
             mode: PlayMode::Background,
             use_market: true,
             market_level: 10,
+            request_min_pct: 150,
+            market_keep: 1,
+            // The game suggests the base value; other players' offers sit well above it (the
+            // price step showed a "Trade Min. Value" of over 3x). 1.3x still sells.
+            market_markup_pct: 130,
+            market_slot_max_price: 1_000_000,
             // Energy keeps coming in while the bot plays (it rose while the bot only waited, and
             // sat full at 290/290), and whatever arrives on a full bar is lost: surcharging from
             // 40% spends it before it fills. Discounts trade gold for energy, so only as a floor.
@@ -352,6 +415,11 @@ impl Default for Settings {
         }
     }
 }
+
+/// The lowest and highest markup a market offer gets (% of the item's base value). The
+/// highest is kept well under the 10x a misread could make of a price.
+pub const MARKUP_MIN_PCT: u16 = 100;
+pub const MARKUP_MAX_PCT: u16 = 300;
 
 /// Stop-hotkey choices offered in the GUI, in `global_hotkey::HotKey` syntax; the first is the
 /// default. None is an everyday shortcut, since it is taken system-wide while the bot plays.
@@ -464,6 +532,12 @@ pub struct BotStats {
     /// Finished market trades collected, and new offers put up.
     pub trades_collected: u32,
     pub offers_listed: u32,
+    /// Market trade slots bought (with gold).
+    pub slots_bought: u32,
+    /// Buyers' requests filled from stock, and the gold the market brought in: trades
+    /// collected (as their cards read) plus requests filled. Also part of `gold_earned`.
+    pub requests_filled: u32,
+    pub market_gold: u64,
     /// City buildings whose finished upgrade ("COMPLETE") was collected.
     pub buildings_completed: u32,
     /// Hero parties sent on quests, and finished quests collected.
