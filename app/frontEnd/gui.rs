@@ -975,6 +975,18 @@ impl App {
                     if !self.log.is_empty() && ui.small_button("Copy").clicked() {
                         ui.ctx().copy_text(self.log.join("\n"));
                     }
+                    if ui
+                        .small_button("Open folder")
+                        .on_hover_text(
+                            "The full activity log (activity.log), with times, and pictures of \
+                             screens the bot didn't recognize (screens)",
+                        )
+                        .clicked()
+                    {
+                        let dir = coinkeeper::bot::record_dir();
+                        let _ = std::fs::create_dir_all(&dir);
+                        open_path(&dir);
+                    }
                 });
             });
             egui::Frame::new()
