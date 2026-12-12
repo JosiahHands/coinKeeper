@@ -1272,6 +1272,11 @@ mod bot {
     //!   (3,300).
     //! - offer_duration_big_hud_960x540: its duration step at 4,800 gold: 12 Hours, Tax 10%,
     //!   You Receive 4,320; offer_duration_48h_big_hud_960x540 at 48 Hours (Tax 15%, 4,080).
+    //! - offer_summary_big_hud_960x540: its summary, as captured live: Quantity 6, After Tax
+    //!   (Each) 3,780 with the gold coin, Duration 12 Hours, Back and Confirm.
+    //! - quest_complete_big_hud_960x540: "QUEST COMPLETE!" (Aurora Caves Easy) with the free
+    //!   purple Collect and the crowned gold "Collect All" (a paid perk, never pressed), in one
+    //!   piece. Unrecognized in v0.4.0 betas, so the game was restarted.
 
     use coinkeeper::bot::vision::{
         self, Bubble, BubbleKind, Button, Canvas, Dir, Image, Library, OfferForm, OfferStep,
@@ -1435,6 +1440,11 @@ mod bot {
             477,
             450,
         ),
+        ("offer_summary_big_hud_960x540", 40731, 0, 0, 110, 62),
+        ("offer_summary_big_hud_960x540", 40793, 520, 0, 440, 62),
+        ("offer_summary_big_hud_960x540", 40855, 243, 54, 477, 450),
+        // A finished quest's loot at the large HUD: title, rewards and both Collect buttons.
+        ("quest_complete_big_hud_960x540", 41305, 240, 40, 480, 495),
     ];
 
     pub(super) fn fixture(name: &str) -> Image {
@@ -3131,8 +3141,8 @@ mod bot {
         r
     }
 
-    /// The new offer's summary (only a usual-HUD capture of it exists) as it would read for
-    /// `qty` at `each` gold after tax, 12 hours, gold coin.
+    /// The new offer's summary (a usual-HUD capture; offer_summary_big_hud_960x540 is the real
+    /// large-HUD one) as it would read for `qty` at `each` gold after tax, 12 hours, gold coin.
     fn summary(qty: u64, each: u64) -> Reading {
         let mut r = read("offer_confirm_960x540.png");
         r.offer = Some(OfferForm {
@@ -3451,6 +3461,142 @@ mod bot {
     }
 
     #[test]
+    fn reads_the_offer_summary_with_a_large_hud() {
+        // 6 Studded Armor at 3,780 gold each after tax, the gold coin, 12 Hours. (Each row is
+        // printed flush right, so where the coin and the number start depends on its width.)
+        let r = big("offer_summary_big_hud_960x540");
+        let form = r.offer.expect("the summary");
+        assert_eq!(
+            (form.step, form.value, form.info[0], form.gold, form.hours),
+            (OfferStep::Summary, Some(6), Some(3_780), true, Some(12))
+        );
+        assert!(r.button(Button::Confirm).is_some());
+        // A price in gems (the coin's gold gone) isn't one in gold.
+        let mut img = fixture("offer_summary_big_hud_960x540");
+        for p in &mut img.px {
+            let [r, g, b] = p.map(i32::from);
+            if r > 190 && g > 80 && r - b > 120 {
+                *p = [60, 160, 230];
+            }
+        }
+        let r = Library::get().read(&Canvas::with_hud(img, vision::HUD_SIZES[1]));
+        let form = r.offer.expect("the summary");
+        assert!(!form.gold && form.info[0] == Some(3_780), "{form:?}");
+    }
+
+    #[test]
+    fn confirms_an_offer_only_when_its_whole_summary_reads_as_set() {
+        let t0 = Instant::now();
+        let s = |ms: u64| t0 + Duration::from_millis(ms);
+        // An offer of 6 Studded Armor (21 in stock) at 4,200 gold: 3,780 after the 10% tax.
+        // `stock` is what the quantity step's "In Inventory" reads.
+        let set_up = |settings: Settings, stock: u64| {
+            let mut b = real_brain(settings);
+            let mut quantity = big("offer_quantity_max_big_hud_960x540");
+            quantity.offer.as_mut().unwrap().info[0] = Some(stock);
+            let mut duration = big("offer_duration_big_hud_960x540");
+            duration.offer.as_mut().unwrap().info[1] = Some(3_780);
+            for (r, ms) in [
+                (listings(), 0),
+                (big("create_listing_big_hud_960x540"), 2_000),
+                (big("offer_picker_big_hud_960x540"), 4_000),
+                (big("offer_quantity_big_hud_960x540"), 6_000),
+                (quantity, 7_000),
+                (
+                    with_value(big("offer_price_up_big_hud_960x540"), 4_200),
+                    9_000,
+                ),
+                (duration, 11_000),
+            ] {
+                clicked(b.decide(&r, s(ms)));
+            }
+            b
+        };
+        let summary = big("offer_summary_big_hud_960x540");
+        let confirm = summary.button(Button::Confirm);
+        let close = summary.button(Button::Close);
+        // The real large-HUD summary, every row as set: Confirm.
+        let mut b = set_up(Settings::default(), 21);
+        let (at, why, intent) = match b.decide(&summary, s(13_000)) {
+            Action::Click { at, why, intent } => (at, why, intent),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!((Some(at), intent), (confirm, Intent::ListOffer), "{why}");
+        assert!(why.contains("6 at 4200 gold each"), "{why}");
+        // A row that doesn't read: no Confirm on a guess; a moment later it is closed.
+        for unread in [
+            |f: &mut OfferForm| f.value = None,
+            |f: &mut OfferForm| f.info[0] = None,
+            |f: &mut OfferForm| f.hours = None,
+        ] {
+            let mut r = summary.clone();
+            unread(r.offer.as_mut().unwrap());
+            let mut b = set_up(Settings::default(), 21);
+            assert!(matches!(b.decide(&r, s(13_000)), Action::Wait(_)));
+            assert!(matches!(b.decide(&r, s(15_000)), Action::Wait(_)));
+            let (at, why) = clicked(b.decide(&r, s(20_000)));
+            assert_eq!(Some(at), close, "{why}");
+        }
+        // Read, but not as set: no gold coin, another price, quantity or duration.
+        for wrong in [
+            |f: &mut OfferForm| f.gold = false,
+            |f: &mut OfferForm| f.info[0] = Some(4_320),
+            |f: &mut OfferForm| f.value = Some(5),
+            |f: &mut OfferForm| f.hours = Some(48),
+        ] {
+            let mut r = summary.clone();
+            wrong(r.offer.as_mut().unwrap());
+            let mut b = set_up(Settings::default(), 21);
+            let (at, why) = clicked(b.decide(&r, s(13_000)));
+            assert_eq!(Some(at), close, "{why}");
+            assert!(b.take_notes().iter().any(|n| n.contains("summary")));
+        }
+        // The stock kept for customers raised meanwhile: 6 of 21 would leave only 15 of 16.
+        let mut b = set_up(Settings::default(), 21);
+        b.set_settings(Settings {
+            market_keep: 16,
+            ..Settings::default()
+        });
+        let (at, why) = clicked(b.decide(&summary, s(13_000)));
+        assert_eq!(Some(at), close, "{why}");
+        // "In Inventory" misread high (30): the card's 21 counts, the smaller of the two.
+        let mut b = set_up(Settings::default(), 30);
+        b.set_settings(Settings {
+            market_keep: 16,
+            ..Settings::default()
+        });
+        let (at, why) = clicked(b.decide(&summary, s(13_000)));
+        assert_eq!(Some(at), close, "{why}");
+        // And the other way round: "In Inventory" 20, under the card's 21, counts.
+        let mut b = set_up(Settings::default(), 20);
+        b.set_settings(Settings {
+            market_keep: 15,
+            ..Settings::default()
+        });
+        let (at, why) = clicked(b.decide(&summary, s(13_000)));
+        assert_eq!(Some(at), close, "{why}");
+    }
+
+    #[test]
+    fn collects_a_quests_loot_with_a_large_hud() {
+        // "QUEST COMPLETE!" with the HUD large: its Collect sits low on the screen. The free
+        // purple Collect, never the crowned gold "Collect All" beside it.
+        let r = at_big("quest_complete_big_hud_960x540");
+        assert!(r.recognized());
+        let at = r.button(Button::CollectLoot).expect("Collect");
+        assert!(near(px_of(&r, at), (605, 805), 30), "{:?}", px_of(&r, at));
+        let t0 = Instant::now();
+        let mut b = real_brain(Settings::default());
+        let (got, intent) = click_of(b.decide(&r, t0));
+        assert_eq!((got, intent), (at, Intent::QuestCollect));
+        assert!(!near(px_of(&r, got), (1000, 805), 150), "Collect All");
+        assert!(!b.wants_restart(t0 + Duration::from_secs(600)));
+        // Only there: a masterpiece's Collect (the same purple button) is its own.
+        let m = at_big("masterpiece_big_hud_960x540");
+        assert_eq!(m.button(Button::CollectLoot), None);
+    }
+
+    #[test]
     fn buys_trade_slots_with_gold_only_within_the_limits() {
         use coinkeeper::bot::{Recheck, Spend};
         use coinkeeper::types::{BuildMode, BuildTask};
@@ -3509,6 +3655,21 @@ mod bot {
                 .check(&frame)
                 .is_err()
         );
+        // Pressed: the dialog closes onto the market, whose X sits elsewhere than the dialog's.
+        // That is the purchase going through (counted, its gold spent), not a popup saying no;
+        // and the new slot is filled straight away.
+        b.clicked(at, s(2_000));
+        b.reacted(at);
+        let market = listings();
+        let (x, dialog_x) = (market.button(Button::Close), dialog.button(Button::Close));
+        assert!(
+            !near(x.unwrap(), dialog_x.unwrap(), 25),
+            "{x:?} {dialog_x:?}"
+        );
+        let (next, why) = clicked(b.decide(&market, s(3_000)));
+        assert_eq!(b.take_done(), Some(Intent::BuySlot));
+        assert_eq!(b.take_spent(), Some(250_000));
+        assert_eq!(Some(next), market.button(Button::MarketSlot), "{why}");
         // Not within the limits: its X. Over the price limit, over the share of gold building
         // may spend, below the gold always kept, building off, or a dialog the bot didn't open.
         for settings in [
@@ -4246,8 +4407,15 @@ missing_requirements_960x540 1.6 |
                 "market_collect_big_hud_960x540 1.6",
                 "AddSlot@200,163 Close@429,66 CollectMarket@202,270 RequestsTab@346,101",
             ),
-            ("market_requests_again_big_hud_960x540 1.6", "Close@429,66"),
-            ("market_requests_big_hud_960x540 1.6", "Close@429,66"),
+            // (With the Your Listings tab the bot goes back to before leaving.)
+            (
+                "market_requests_again_big_hud_960x540 1.6",
+                "Close@429,66 ListingsTab@193,101",
+            ),
+            (
+                "market_requests_big_hud_960x540 1.6",
+                "Close@429,66 ListingsTab@193,101",
+            ),
             // (M1: offers and trade slots.)
             (
                 "create_listing_big_hud_960x540 1.6",
@@ -4289,6 +4457,12 @@ missing_requirements_960x540 1.6 |
                 "slot_purchase_big_hud_960x540 1.6",
                 "Close@429,108 SlotGold@236,236",
             ),
+            // The offer's summary and a quest's loot, at the large HUD.
+            (
+                "offer_summary_big_hud_960x540 1.6",
+                "Close@434,62 Confirm@363,277",
+            ),
+            ("quest_complete_big_hud_960x540 1.6", "CollectLoot@227,303"),
         ];
         let mut want: std::collections::BTreeMap<String, String> = V030_BUTTONS
             .lines()
@@ -4654,14 +4828,64 @@ missing_requirements_960x540 1.6 |
             (low.button(Button::Close), Intent::Close)
         );
         assert!(why.contains("270"), "{why}");
-        // Every card opened: the market is closed, and the tab not looked at again for now.
-        let (at, intent, _) = press(&mut b, &tab, t(10));
+        // Every card opened: back to Your Listings (the game reopens the market on the tab it
+        // was closed on), and the Requests tab not looked at again for now.
+        let (at, intent, why) = press(&mut b, &tab, t(10));
         assert_eq!(
             (Some(at), intent),
-            (tab.button(Button::Close), Intent::Close)
+            (tab.button(Button::ListingsTab), Intent::Navigate),
+            "{why}"
         );
         let (at, _, _) = press(&mut b, &listings, t(12));
         assert_ne!(Some(at), listings.button(Button::RequestsTab));
+    }
+
+    #[test]
+    fn every_market_visit_gets_back_to_your_listings() {
+        let t = |s| Instant::now() + Duration::from_secs(s);
+        let tab = at_big("market_requests_big_hud_960x540");
+        let low = at_big("fulfill_lowball_big_hud_960x540");
+        // The Your Listings tab (its signpost) on the Requests tab, under the market's title.
+        let go = tab.button(Button::ListingsTab).expect("Your Listings tab");
+        assert!(
+            near(px_of(&tab, go), (515, 270), 20),
+            "{:?}",
+            px_of(&tab, go)
+        );
+        for name in [
+            "market_listings_big_hud_960x540",
+            "market_collect_big_hud_960x540",
+            "fulfill_request_big_hud_960x540",
+            "buy_offer_gems_big_hud_960x540",
+        ] {
+            assert_eq!(at_big(name).button(Button::ListingsTab), None, "{name}");
+        }
+        // A look through the requests (both cards closed)...
+        let mut b = real_brain(Settings::default());
+        for (r, s) in [(&tab, 0), (&low, 2), (&tab, 4), (&low, 6)] {
+            press(&mut b, r, t(s));
+        }
+        // ...ends on Your Listings, never closing the market on Requests.
+        let (at, intent, why) = press(&mut b, &tab, t(8));
+        assert_eq!((Some(at), intent), (Some(go), Intent::Navigate), "{why}");
+        // A later visit the game reopened on Requests, with the requests not due again yet:
+        // straight to Your Listings, where trades are collected and slots filled or bought.
+        let (at, intent, why) = press(&mut b, &tab, t(120));
+        assert_eq!((Some(at), intent), (Some(go), Intent::Navigate), "{why}");
+        let fresh = || real_brain(Settings::default());
+        let listings = at_big("market_listings_big_hud_960x540");
+        let (at, intent, _) = press(&mut fresh(), &listings, t(0));
+        assert_eq!(
+            (Some(at), intent),
+            (listings.button(Button::CollectMarket), Intent::Collect)
+        );
+        // With the market off it is only closed.
+        let mut off = real_brain(Settings {
+            use_market: false,
+            ..Settings::default()
+        });
+        let (at, _, _) = press(&mut off, &tab, t(0));
+        assert_eq!(Some(at), tab.button(Button::Close));
     }
 
     #[test]

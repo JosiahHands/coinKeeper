@@ -2137,6 +2137,8 @@ const LISTING_MAX: Duration = Duration::from_secs(3 * 60);
 /// After an arrow press, wait this long for the number to change before pressing again; one
 /// that hasn't changed by then did nothing (the end of its range).
 const ARROW_WAIT: Duration = Duration::from_millis(1500);
+/// A summary whose rows haven't all read for this long (not just mid-slide) is closed.
+const SUMMARY_READ_MAX: Duration = Duration::from_secs(6);
 /// Arrow presses on one offer, at most.
 const ARROW_PRESSES_MAX: u32 = 60;
 /// The game's tax on an offer up for 12 hours: what comes in is the price less this %.
@@ -2154,11 +2156,16 @@ struct Listing {
     since: Instant,
     /// The card picked: how many the shop had, and the item's value.
     pick: Option<(u64, u64)>,
+    /// How many the shop has: the smaller of the card's count and the quantity step's "In
+    /// Inventory" (set with the quantity).
+    have: Option<u64>,
     /// The quantity and gold price settled on (each when its step's Next was pressed).
     qty: Option<u64>,
     price: Option<u64>,
     /// "⏭" was pressed on the quantity step.
     maxed: bool,
+    /// When the summary first showed with a row that didn't read.
+    unread: Option<Instant>,
     /// The last arrow press: when, and the number showing then. And presses so far.
     press: Option<(Instant, Option<u64>)>,
     presses: u32,
@@ -2169,9 +2176,11 @@ impl Listing {
         Self {
             since: now,
             pick: None,
+            have: None,
             qty: None,
             price: None,
             maxed: false,
+            unread: None,
             press: None,
             presses: 0,
         }
@@ -2714,7 +2723,12 @@ impl Brain {
             // customer's dialog may open right after, without the shop in between.
             a.gone = true;
         }
+        // A trade slot bought: "Trade Slot Purchase" closes onto the market it was opened from,
+        // whose own X sits elsewhere than the dialog's. That X is no popup.
+        let back_on_market =
+            a.intent == Intent::BuySlot && r.market && r.button(Button::SlotGold).is_none();
         let popup = !r.selling()
+            && !back_on_market
             && r.button(Button::Close)
                 .is_some_and(|x| a.close.is_none_or(|c| !near(c, x)));
         if popup || (late && !r.recognized()) {
@@ -3354,8 +3368,9 @@ impl Brain {
     ///   base value ([`Settings::offer_price`]), never under the base value nor over
     ///   [`MARKUP_MAX_PCT`] of it. The base value must be the one the card showed.
     /// - Duration: 12 hours, and what comes in after tax must be the price less 10%.
-    /// - Summary: Confirm, if its quantity and after-tax price (where they read) are the ones
-    ///   set.
+    /// - Summary: Confirm, only once its quantity, after-tax price, gold coin and hours all
+    ///   read and are the ones set, and the quantity still leaves [`Settings::market_keep`]
+    ///   (as it is now) of the smaller of the card's count and "In Inventory".
     ///
     /// Anything off stops the offer (its X closes it) until the next visit. Each Next and the
     /// Confirm is decided on a reading of that very screen, and checked again on a fresh frame
@@ -3459,7 +3474,9 @@ impl Brain {
                 let Some(q) = form.value else {
                     return wait("Reading the quantity");
                 };
-                let Some(have) = form.info[0].or(l.pick.map(|p| p.0)) else {
+                // The smaller of the two counts, should one be misread high.
+                let card = l.pick.map(|p| p.0);
+                let Some(have) = [form.info[0], card].into_iter().flatten().min() else {
                     return wait("Reading how many the shop has");
                 };
                 let spare = have.saturating_sub(keep);
@@ -3487,6 +3504,7 @@ impl Brain {
                     return press(self, l, Button::OfferLess, q, "Keeping some for customers");
                 }
                 l.qty = Some(q);
+                l.have = Some(have);
                 l.press = None;
                 click(
                     self,
@@ -3580,16 +3598,27 @@ impl Brain {
                 )
             }
             OfferStep::Summary => {
-                let (Some(q), Some(price)) = (l.qty, l.price) else {
+                let (Some(q), Some(have), Some(price)) = (l.qty, l.have, l.price) else {
                     return self
                         .stop_listing(now, "its summary came before its quantity and price");
                 };
+                // Every row must read, and read as set: nothing is confirmed on a guess.
+                let (Some(shown), Some(each), Some(h)) = (form.value, form.info[0], form.hours)
+                else {
+                    let since = *l.unread.get_or_insert(now);
+                    if now.duration_since(since) >= SUMMARY_READ_MAX {
+                        return self.stop_listing(now, "its summary couldn't be read");
+                    }
+                    self.listing = Some(l);
+                    return wait("Reading the offer's summary");
+                };
                 let after_tax = price * (100 - OFFER_TAX_PCT) / 100;
-                if form.value.is_some_and(|v| v != q)
-                    || form.info[0].is_some_and(|each| !about(each, after_tax) || !form.gold)
-                    || form.hours.is_some_and(|h| h != OFFER_HOURS)
-                {
+                if shown != q || !about(each, after_tax) || !form.gold || h != OFFER_HOURS {
                     return self.stop_listing(now, "its summary isn't what was set");
+                }
+                // The stock kept for customers as it is now (the setting may have changed).
+                if q > have.saturating_sub(keep) {
+                    return self.stop_listing(now, "it would leave too few for customers");
                 }
                 let at = r.button(Button::Confirm)?;
                 click(
@@ -3656,7 +3685,7 @@ impl Brain {
             // (The market opens on the tab it was left on.)
             if self.requests.is_none() {
                 if !due {
-                    return None;
+                    return self.back_to_listings(r, now);
                 }
                 self.arm(Timer::Requests, Some(now + MARKET_EVERY));
                 self.requests = Some(RequestLook {
@@ -3682,9 +3711,9 @@ impl Brain {
                     Intent::Navigate,
                 );
             }
-            // Done with them (the market is closed next, see step 8).
+            // Done with them: back to the listings (the market is closed from there).
             self.requests = None;
-            return None;
+            return self.back_to_listings(r, now);
         }
         // The market on another tab, with nothing else to do there: its Requests tab.
         if due
@@ -3706,6 +3735,24 @@ impl Brain {
             );
         }
         None
+    }
+
+    /// On the market's Requests tab with nothing (more) to do there: its Your Listings tab.
+    /// The game reopens the market on the tab it was closed on, and finished trades, free slots
+    /// and the "+" only show on the listings: closed on Requests, later visits would find
+    /// nothing to do. (If that tab is cooling down, the market is closed as before.)
+    fn back_to_listings(&mut self, r: &Reading, now: Instant) -> Option<Action> {
+        if !self.market_allowed(r) {
+            return None;
+        }
+        let tab = r
+            .button(Button::ListingsTab)
+            .filter(|&at| !self.cooling(at, now))?;
+        Some(Action::Click {
+            at: tab,
+            why: "Back to the market's listings".into(),
+            intent: Intent::Navigate,
+        })
     }
 
     /// Building, with gold only and as [`Settings::build_wants`] decides (it also keeps to the
@@ -5118,6 +5165,10 @@ pub mod vision {
         /// The market's Requests tab (its cyan arrow), while another of its tabs is showing.
         /// Only reported under the market's title.
         RequestsTab,
+        /// The market's "Your Listings" tab (its signpost), while another of its tabs is
+        /// showing. Only reported under the market's title. The game reopens the market on the
+        /// tab it was left on, so the bot always comes back here before leaving.
+        ListingsTab,
         /// "Gold Gain" on "Fulfill From Inventory" (a buyer's request, filled from stock for
         /// gold). Only reported under that title; "Gems Gain" beside it is never pressed, nor
         /// anything on "Buy From Market" (same layout, a gem price beside).
@@ -5465,6 +5516,8 @@ pub mod vision {
         // "Buy With Gold" label.
         ("slot_title", 0, 1293, 142, 20),
         ("slot_gold", 143, 1293, 60, 14),
+        // The market's "Your Listings" tab while another tab shows (its signpost icon).
+        ("market_listings_tab", 204, 1293, 22, 20),
     ];
 
     /// Text templates and what they say: the characters the text reader knows.
@@ -5955,10 +6008,11 @@ pub mod vision {
                         Button::SkipBattle,
                         Ui::new(&["quest_skip"], true, Zone::BottomRight, 0.85),
                     ),
-                    // In colour: the gold "Collect All" next to it says "Collect" too.
+                    // In colour: the gold "Collect All" next to it says "Collect" too. Anywhere:
+                    // with the HUD large it sits below the middle two thirds.
                     (
                         Button::CollectLoot,
-                        Ui::new(&["quest_collect"], false, Zone::Center, 0.9),
+                        Ui::new(&["quest_collect"], false, Zone::Whole, 0.9),
                     ),
                     // The market's own listings and the steps of a new offer. In colour where a
                     // neighbour differs mostly in colour ("Create Request" has a blue arrow;
@@ -6007,6 +6061,10 @@ pub mod vision {
                     (
                         Button::RequestsTab,
                         Ui::new(&["market_requests_tab"], false, Zone::Center, 0.85),
+                    ),
+                    (
+                        Button::ListingsTab,
+                        Ui::new(&["market_listings_tab"], false, Zone::Center, 0.85),
                     ),
                     (
                         Button::FillRequest,
@@ -6280,12 +6338,15 @@ pub mod vision {
                     if (*b == Button::ConfirmRefuse && !warning)
                         || (*b == Button::GiftConfirm && !gift)
                         || (*b == Button::Masterpiece && !masterpiece)
+                        // (Its Collect is the same purple button as a quest's loot's.)
+                        || (*b == Button::CollectLoot && masterpiece)
                         || (matches!(b, Button::UpgradeGold | Button::UpgradeNext)
                             && !upgrade_dialog)
                         || (*b == Button::ExpandGold && !expand)
                         || (*b == Button::SlotGold && !slot_dialog)
                         || (*b == Button::RequestsTab
                             && (market.is_none() || requests_on.is_some()))
+                        || (*b == Button::ListingsTab && market.is_none())
                         || (*b == Button::FillRequest && fulfill.is_none())
                         || (warning && covered(*b))
                     {
@@ -6783,7 +6844,7 @@ pub mod vision {
                     step: OfferStep::Summary,
                     value: number(SUMMARY_QUANTITY),
                     info: [number(SUMMARY_EACH), None],
-                    gold: gold_coin(c.image(), rect(SUMMARY_COIN)),
+                    gold: gold_pixels(c.image(), rect(SUMMARY_EACH)) >= SUMMARY_COIN_PX,
                     hours: number(SUMMARY_HOURS),
                 };
                 return (form.value.is_some() || form.info[0].is_some()).then_some(form);
@@ -6842,12 +6903,15 @@ pub mod vision {
     const OFFER_MORE_DX: i32 = 19;
     const OFFER_MAX_DX: i32 = 50;
     const OFFER_ARROW_HALF: u32 = 12;
-    /// The summary, from its Confirm's centre: the quantity, the gold each brings after tax
-    /// (with its coin) and the hours.
-    const SUMMARY_QUANTITY: (i32, i32, u32, u32) = (-25, -114, 40, 12);
-    const SUMMARY_EACH: (i32, i32, u32, u32) = (-17, -95, 37, 12);
-    const SUMMARY_COIN: (i32, i32, u32, u32) = (-29, -94, 10, 10);
-    const SUMMARY_HOURS: (i32, i32, u32, u32) = (-8, -76, 40, 12);
+    /// The summary, from its Confirm's centre: its three rows, the quantity, the gold each
+    /// brings after tax (its coin left of it) and the hours ("12 Hours", an hourglass left of
+    /// it). Each is printed flush right (by the price's "i"), so it starts further left the
+    /// longer it is: a row is read from well left of its longest number up to that edge, and
+    /// the coin is any gold in the price's row, of at least this many pixels.
+    const SUMMARY_QUANTITY: (i32, i32, u32, u32) = (-78, -112, 92, 14);
+    const SUMMARY_EACH: (i32, i32, u32, u32) = (-78, -94, 92, 14);
+    const SUMMARY_HOURS: (i32, i32, u32, u32) = (-78, -75, 92, 14);
+    const SUMMARY_COIN_PX: usize = 30;
 
     /// A lit step tab's yellow.
     fn is_tab_yellow([r, g, b]: [u8; 3]) -> bool {
@@ -6856,14 +6920,18 @@ pub mod vision {
 
     /// Is `r` of `img` mostly the gold coin (orange-yellow)? A gem's blue, or nothing, isn't.
     fn gold_coin(img: &Image, r: Rect) -> bool {
-        let gold = (r.y..r.y + r.h)
+        r.w * r.h > 0 && gold_pixels(img, r) * 4 >= (r.w * r.h) as usize
+    }
+
+    /// How many pixels of `r` in `img` are the gold coin's orange-yellow.
+    fn gold_pixels(img: &Image, r: Rect) -> usize {
+        (r.y..r.y + r.h)
             .flat_map(|y| (r.x..r.x + r.w).map(move |x| (x, y)))
             .filter(|&(x, y)| {
                 let [r, g, b] = img.get(x, y).map(|v| v as i32);
                 r > 190 && g > 80 && r - b > 120
             })
-            .count();
-        r.w * r.h > 0 && gold * 4 >= (r.w * r.h) as usize
+            .count()
     }
 
     // ---------------------------------------------------------------------------------------
