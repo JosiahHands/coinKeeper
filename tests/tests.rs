@@ -1218,6 +1218,44 @@ mod bot {
     }
 
     #[test]
+    fn notices_a_price_button_greying_out() {
+        // Discounting greys out Discount and Surcharge: too little for the thumbnail, plain in
+        // the pixels right around the click; nothing changes around Sell.
+        use coinkeeper::bot::Patch;
+        let as_frame = |img: &Image| Frame {
+            width: img.w,
+            height: img.h,
+            rgba: img
+                .px
+                .iter()
+                .flat_map(|p| [p[0], p[1], p[2], 255])
+                .collect(),
+        };
+        let before = as_frame(&fixture("sell_1280x673"));
+        let after = as_frame(&fixture("sell_discounted_1280x673"));
+        let r = read("sell_1280x673.png");
+        let frac = |b: Button| {
+            let at = r.button(b).unwrap();
+            (at.0 as f32 / r.size.0 as f32, at.1 as f32 / r.size.1 as f32)
+        };
+        for b in [Button::Discount, Button::Surcharge] {
+            let at = frac(b);
+            assert!(
+                !Thumb::new(&after).reacted(&Thumb::new(&before), at),
+                "{b:?}"
+            );
+            let change = Patch::new(&after, at).change(&Patch::new(&before, at));
+            assert!(change >= Patch::REACTED, "{b:?}: {change}");
+        }
+        let at = frac(Button::Sell);
+        assert!(Patch::new(&after, at).change(&Patch::new(&before, at)) < Patch::REACTED);
+        assert_eq!(
+            Patch::new(&before, at).change(&Patch::new(&before, at)),
+            0.0
+        );
+    }
+
+    #[test]
     fn a_reaction_allows_clicking_the_same_spot_again() {
         // The next line of a dialog is tapped as soon as the game showed the previous one.
         let r = read("dialog_1280x673.png");
@@ -1599,6 +1637,30 @@ mod bot {
         ] {
             assert!(read(name).more.is_none(), "{name}");
         }
+    }
+
+    #[test]
+    fn taps_the_middle_of_a_letterboxed_scene() {
+        // "Click to open the gift!": black bars, the gift between them, no text box. Tapping
+        // the bar above does nothing; the gift opens from the middle.
+        let mut img = Image {
+            w: 960,
+            h: 540,
+            px: vec![[120, 60, 40]; 960 * 540],
+        };
+        for y in (0..51).chain(472..540) {
+            for x in 0..960 {
+                img.px[(y * 960 + x) as usize] = [0, 0, 0];
+            }
+        }
+        assert_eq!(vision::story_box(&img), Some((480, 270)));
+        // A screen fading to black is no scene.
+        let black = Image {
+            w: 960,
+            h: 540,
+            px: vec![[0, 0, 0]; 960 * 540],
+        };
+        assert_eq!(vision::story_box(&black), None);
     }
 
     #[test]
@@ -2287,6 +2349,28 @@ mod bot {
     }
 
     #[test]
+    fn the_quick_shop_check_never_misses_the_shop() {
+        // Looking for the shop at another HUD size, the bot first checks only for its bottom
+        // bar: wherever a whole read finds the shop, so does that check.
+        let lib = Library::get();
+        let names = SCREENS
+            .iter()
+            .map(|s| s.0)
+            .chain(PIECES.iter().map(|p| p.0));
+        for name in names {
+            for hud in vision::HUD_SIZES {
+                let c = Canvas::with_hud(fixture(name), hud);
+                if lib.read(&c).shop {
+                    assert!(lib.shop_bar(&c), "{name} at {hud}");
+                }
+            }
+        }
+        let big = Canvas::with_hud(fixture("shop_big_hud_960x540"), vision::HUD_SIZES[1]);
+        assert!(lib.shop_bar(&big));
+        assert!(!lib.shop_bar(&Canvas::new(fixture("shop_big_hud_960x540"))));
+    }
+
+    #[test]
     fn gift_confirm_counts_only_under_its_title() {
         // Green buttons elsewhere are never taken for the gift's Confirm.
         let names = SCREENS
@@ -2427,6 +2511,8 @@ mod live_settings {
         /// `game_path` of every look for the game.
         found: Vec<Option<PathBuf>>,
         launches: u32,
+        /// For every press, how long its screen had been showing.
+        since_shown: Vec<Duration>,
         closes: u32,
     }
 
@@ -2519,6 +2605,7 @@ mod live_settings {
                 mode,
                 blank_until: None,
                 frames: 0,
+                shown_at: Instant::now(),
             })
         }
 
@@ -2541,6 +2628,8 @@ mod live_settings {
         mode: PlayMode,
         blank_until: Option<Instant>,
         frames: u64,
+        /// When the screen showing now appeared (after the blank following a press).
+        shown_at: Instant,
     }
 
     impl GameWindow for FakeWindow {
@@ -2603,9 +2692,14 @@ mod live_settings {
             if cancel() {
                 return Err(screen::CLICK_CANCELLED_ERR.into());
             }
-            fake.seen.lock().unwrap().clicks.push(self.mode);
+            let shown = self.shown_at.elapsed();
+            let mut seen = fake.seen.lock().unwrap();
+            seen.clicks.push(self.mode);
+            seen.since_shown.push(shown);
+            drop(seen);
             fake.shown.fetch_add(1, Ordering::SeqCst);
             self.blank_until = Some(Instant::now() + Duration::from_millis(300));
+            self.shown_at = Instant::now() + Duration::from_millis(300);
             Ok(())
         }
     }
@@ -2746,6 +2840,23 @@ mod live_settings {
             bot.log()
         );
         bot.stop();
+    }
+
+    #[test]
+    fn lets_a_dialog_finish_opening_before_pressing() {
+        // A dialog ignores taps while it opens: each press waits for its screen to have held
+        // still a moment (the bot's own reads are far quicker than that).
+        let fake = FakeGame::showing("sell_1280x673");
+        let bot = Bot::start_with(quick(), fake.clone());
+        wait_for("three presses", || fake.seen().since_shown.len() >= 3);
+        bot.stop();
+        for shown in fake.seen().since_shown {
+            // (The settle time, then the stand-in's moment before a press lands.)
+            assert!(
+                shown >= Duration::from_millis(340),
+                "pressed after {shown:?}"
+            );
+        }
     }
 
     #[test]
