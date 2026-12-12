@@ -18,6 +18,31 @@ mod settings {
     }
 
     #[test]
+    fn fills_market_requests_only_when_they_pay_and_stock_is_kept() {
+        let s = Settings::default();
+        assert_eq!((s.request_min_pct, s.market_keep), (150, 1));
+        assert_eq!(s.request_worth(5_000, 500, 23), Ok(()));
+        // At least 150% of the value: 750 for a 500 item.
+        assert_eq!(s.request_worth(750, 500, 2), Ok(()));
+        assert!(s.request_worth(749, 500, 23).unwrap_err().contains("150%"));
+        assert!(s.request_worth(92, 270, 5).is_err());
+        assert!(s.request_worth(5_000, 0, 23).is_err());
+        // One is kept by default; none in stock is never filled.
+        assert!(
+            s.request_worth(5_000, 500, 1)
+                .unwrap_err()
+                .contains("stock")
+        );
+        assert!(s.request_worth(5_000, 500, 0).is_err());
+        let keep = Settings {
+            market_keep: 23,
+            ..Settings::default()
+        };
+        assert!(keep.request_worth(5_000, 500, 23).is_err());
+        assert_eq!(keep.request_worth(5_000, 500, 24), Ok(()));
+    }
+
+    #[test]
     fn old_settings_files_get_advanced_defaults() {
         let s: Settings = toml::from_str("use_market = false\nmarket_level = 3").unwrap();
         let d = Settings::default();
@@ -25,6 +50,51 @@ mod settings {
         assert_eq!(s.market_level, 3);
         assert_eq!(s.tick_ms, d.tick_ms);
         assert_eq!(s.pixel_tolerance, d.pixel_tolerance);
+    }
+
+    #[test]
+    fn market_offers_are_marked_up_within_bounds_and_slots_bought_within_limits() {
+        use coinkeeper::types::{BuildMode, BuildTask, MARKUP_MAX_PCT};
+        let with = |markup: u16| Settings {
+            market_markup_pct: markup,
+            ..Settings::default()
+        };
+        assert_eq!(Settings::default().offer_price(3150), 4095);
+        // Never under the base value, never over 3x it (well under the 10x of a misread).
+        assert_eq!(with(50).offer_price(3150), 3150);
+        assert_eq!(with(1000).offer_price(3150), 9450);
+        const { assert!(MARKUP_MAX_PCT < 1000) };
+        // A trade slot: up to its price limit, within building's limits, never with building
+        // off or the market unused.
+        let s = Settings::default();
+        let gold = 30_360_000;
+        assert!(s.build_wants(BuildTask::TradeSlot, 250_000, gold));
+        assert!(!s.build_wants(BuildTask::TradeSlot, 1_500_000, gold));
+        assert!(!s.build_wants(BuildTask::TradeSlot, 250_000, 2_000_000));
+        for off in [
+            Settings {
+                build_mode: BuildMode::Off,
+                ..Settings::default()
+            },
+            Settings {
+                use_market: false,
+                ..Settings::default()
+            },
+            Settings {
+                market_slot_max_price: 0,
+                ..Settings::default()
+            },
+        ] {
+            assert!(!off.slot_may());
+            assert!(!off.build_wants(BuildTask::TradeSlot, 250_000, gold));
+        }
+        // Not something the build modes pick themselves.
+        assert!(!BuildTask::all().any(|t| t == BuildTask::TradeSlot));
+        let list = Settings {
+            build_mode: BuildMode::List,
+            ..Settings::default()
+        };
+        assert!(list.build_wants(BuildTask::TradeSlot, 250_000, gold));
     }
 
     #[test]
@@ -412,6 +482,43 @@ mod stats {
     }
 
     #[test]
+    fn auto_tunes_the_offer_markup_under_the_market_scope_and_its_cap() {
+        let market_only = AutoScope {
+            selling: false,
+            market: true,
+            building: false,
+            timing: false,
+        };
+        assert!(Knob::Markup.allowed(&market_only));
+        assert!(!Knob::Markup.allowed(&only(true, true)));
+        // Gold per hour that keeps rising with the markup: Auto raises it, never past 2x
+        // (its own range; the setting itself is capped at 3x).
+        let mut h = History::default();
+        let mut s = Settings {
+            auto_scope: market_only,
+            use_market: true,
+            ..auto()
+        };
+        let mut shop = Shop::new();
+        shop.stats.shop_level = Some(30);
+        shop.play(&mut h, &mut s, 24 * 3600, |s| {
+            1_000_000.0 + s.market_markup_pct as f64 * 5_000.0
+        });
+        assert!(
+            h.changes.iter().any(|c| c.knob == Knob::Markup),
+            "{:?}",
+            h.changes
+        );
+        let d = Settings::default();
+        assert!(
+            s.market_markup_pct > d.market_markup_pct,
+            "{}",
+            s.market_markup_pct
+        );
+        assert!(s.market_markup_pct <= 200, "{}", s.market_markup_pct);
+    }
+
+    #[test]
     fn auto_tunes_the_building_budget_only_when_building_is_left_to_it() {
         use coinkeeper::types::BuildMode;
         let only_building = AutoScope {
@@ -553,6 +660,66 @@ mod stats {
                 .is_empty()
         );
         assert_eq!(h.played_secs(start, shop.now), 2 * 3600 - SAMPLE_SECS);
+    }
+
+    #[test]
+    fn market_gold_is_charted_on_its_own() {
+        let mut h = History::default();
+        let mut s = Settings::default();
+        let mut shop = Shop::new();
+        let start = shop.now;
+        for _ in 0..3600 / 10 {
+            shop.now += 10;
+            shop.stats.session_secs += 10;
+            shop.stats.gold_earned += 300;
+            shop.stats.market_gold += 100;
+            shop.stats.requests_filled += 1;
+            h.tick(shop.now, &shop.stats, true, &mut s);
+        }
+        let market = h.rate(Metric::MarketGold, start, shop.now).unwrap();
+        assert!((market - 36_000.0).abs() < 1.0, "{market}");
+        let gold = h.rate(Metric::Gold, start, shop.now).unwrap();
+        assert!((gold - 108_000.0).abs() < 1.0, "{gold}");
+        assert!(
+            h.samples
+                .iter()
+                .all(|x| x.requests as u64 == SAMPLE_SECS / 10)
+        );
+    }
+
+    #[test]
+    fn auto_may_tune_how_well_a_request_must_pay() {
+        let mut s = Settings::default();
+        assert_eq!(Knob::RequestPay.get(&s), 150);
+        Knob::RequestPay.set(&mut s, 200);
+        assert_eq!(s.request_min_pct, 200);
+        assert_eq!(Knob::RequestPay.show(200), "200% of value");
+        assert!(Knob::RequestPay.allowed(&AutoScope::FULL));
+        let no_market = AutoScope {
+            market: false,
+            ..AutoScope::FULL
+        };
+        assert!(!Knob::RequestPay.allowed(&no_market));
+        // Only while the bot visits the market: with it off, Auto leaves the setting alone.
+        let mut h = History::default();
+        let mut s = Settings {
+            use_market: false,
+            auto_scope: AutoScope {
+                selling: false,
+                market: true,
+                timing: false,
+                building: false,
+            },
+            ..auto()
+        };
+        let mut shop = Shop::new();
+        shop.stats.shop_level = Some(30);
+        shop.play(&mut h, &mut s, 6 * 3600, flat);
+        assert!(
+            h.changes.iter().all(|c| c.knob != Knob::RequestPay),
+            "{:?}",
+            h.changes
+        );
     }
 
     fn only(timing: bool, building: bool) -> AutoScope {
@@ -1073,6 +1240,19 @@ mod bot {
     //! - missing_requirements_960x540: what Sell there brings up: "Missing requirements - 1/1"
     //!   with Market and Craft (never pressed) and a red X, over that dialog.
     //!
+    //! The market at the Large HUD size, in pieces (the dialog and the level-31 badge):
+    //! - market_collect_big_hud_960x540: Your Listings with a free slot's "+" (buys a slot) and
+    //!   two finished offers, "x378" and "x18k" gold, COLLECT!.
+    //! - market_requests_big_hud_960x540: the Requests tab; Precious Gem (5,000 gold, 23 owned)
+    //!   and a wood (1,000, 4 owned) highlighted among six.
+    //! - market_requests_again_big_hud_960x540: the same tab later, reordered.
+    //! - fulfill_request_big_hud_960x540: "Fulfill From Inventory" for the Precious Gem: base
+    //!   value 500, 23 in inventory, Gold Gain 5,000, Gems Gain "-" (never pressed).
+    //! - fulfill_lowball_big_hud_960x540: the same for a Mintyleaf Herb: value 270, none in
+    //!   inventory, Gold Gain 92.
+    //! - buy_offer_gems_big_hud_960x540: "Buy From Market" (an offer): Gold Price 1,200 and
+    //!   Gems Price 2 (never pressed, nor anything else on it).
+    //!
     //! The market at the large HUD size, kept in pieces the same way (level-31 shop, gold
     //! 30.36M, December 2026):
     //! - market_listings_big_hud_960x540: Your Listings: the "+" card that buys a trade slot,
@@ -1092,12 +1272,10 @@ mod bot {
     //!   (3,300).
     //! - offer_duration_big_hud_960x540: its duration step at 4,800 gold: 12 Hours, Tax 10%,
     //!   You Receive 4,320; offer_duration_48h_big_hud_960x540 at 48 Hours (Tax 15%, 4,080).
-    //! - market_buy_big_hud_960x540: another player's offer opened from the Offers tab: "Buy
-    //!   From Market" with Gold Price 1,200 and Gems Price 2 (neither ever pressed).
 
     use coinkeeper::bot::vision::{
-        self, Bubble, BubbleKind, Button, Canvas, Dir, Image, Library, Reading, Rect, parse_amount,
-        parse_energy, work_size,
+        self, Bubble, BubbleKind, Button, Canvas, Dir, Image, Library, OfferForm, OfferStep,
+        Reading, Rect, parse_amount, parse_energy, work_size,
     };
     use coinkeeper::bot::{Action, Brain, Intent, Rng, Thumb, to_window};
     use coinkeeper::game::screen::Frame;
@@ -1183,42 +1361,80 @@ mod bot {
         ("market_trade_done_960x540", 19438, 340, 150, 285, 265),
         ("sell_hero_960x540", 19703, 250, 170, 460, 265),
         ("missing_requirements_960x540", 19968, 250, 170, 460, 265),
+        // The market's requests, Large HUD: the dialog, and the level badge top left.
+        ("market_requests_big_hud_960x540", 32113, 250, 75, 465, 430),
+        ("market_requests_big_hud_960x540", 34693, 0, 0, 110, 65),
+        (
+            "market_requests_again_big_hud_960x540",
+            32543,
+            250,
+            75,
+            465,
+            430,
+        ),
+        (
+            "market_requests_again_big_hud_960x540",
+            34758,
+            0,
+            0,
+            110,
+            65,
+        ),
+        ("fulfill_request_big_hud_960x540", 32973, 250, 75, 465, 430),
+        ("fulfill_request_big_hud_960x540", 34823, 0, 0, 110, 65),
+        ("fulfill_lowball_big_hud_960x540", 33403, 250, 75, 465, 430),
+        ("fulfill_lowball_big_hud_960x540", 34888, 0, 0, 110, 65),
+        ("buy_offer_gems_big_hud_960x540", 33833, 250, 75, 465, 430),
+        ("buy_offer_gems_big_hud_960x540", 34953, 0, 0, 110, 65),
+        ("market_collect_big_hud_960x540", 34263, 250, 75, 465, 430),
+        ("market_collect_big_hud_960x540", 35018, 0, 0, 110, 65),
         // The market with the HUD set large (see the list above): the level badge, the
         // counters, and the market's dialog (or the offer picker's cards and its X).
-        ("market_listings_big_hud_960x540", 32113, 0, 0, 110, 62),
-        ("market_listings_big_hud_960x540", 32175, 520, 0, 440, 62),
-        ("market_listings_big_hud_960x540", 32237, 243, 54, 477, 450),
-        ("slot_purchase_big_hud_960x540", 32687, 0, 0, 110, 62),
-        ("slot_purchase_big_hud_960x540", 32749, 520, 0, 440, 62),
-        ("slot_purchase_big_hud_960x540", 32811, 243, 54, 477, 450),
-        ("create_listing_big_hud_960x540", 33261, 0, 0, 110, 62),
-        ("create_listing_big_hud_960x540", 33323, 520, 0, 440, 62),
-        ("create_listing_big_hud_960x540", 33385, 243, 54, 477, 450),
-        ("offer_picker_big_hud_960x540", 33835, 0, 0, 110, 62),
-        ("offer_picker_big_hud_960x540", 33897, 520, 0, 440, 62),
-        ("offer_picker_big_hud_960x540", 33959, 860, 62, 100, 80),
-        ("offer_picker_big_hud_960x540", 34039, 0, 262, 960, 278),
-        ("offer_quantity_big_hud_960x540", 34317, 0, 0, 110, 62),
-        ("offer_quantity_big_hud_960x540", 34379, 520, 0, 440, 62),
-        ("offer_quantity_big_hud_960x540", 34441, 243, 54, 477, 450),
-        ("offer_quantity_max_big_hud_960x540", 34891, 0, 0, 110, 62),
-        ("offer_quantity_max_big_hud_960x540", 34953, 520, 0, 440, 62),
-        ("offer_quantity_max_big_hud_960x540", 35015, 243, 54, 477, 450),
-        ("offer_price_big_hud_960x540", 35465, 0, 0, 110, 62),
-        ("offer_price_big_hud_960x540", 35527, 520, 0, 440, 62),
-        ("offer_price_big_hud_960x540", 35589, 243, 54, 477, 450),
-        ("offer_price_up_big_hud_960x540", 36039, 0, 0, 110, 62),
-        ("offer_price_up_big_hud_960x540", 36101, 520, 0, 440, 62),
-        ("offer_price_up_big_hud_960x540", 36163, 243, 54, 477, 450),
-        ("offer_duration_big_hud_960x540", 36613, 0, 0, 110, 62),
-        ("offer_duration_big_hud_960x540", 36675, 520, 0, 440, 62),
-        ("offer_duration_big_hud_960x540", 36737, 243, 54, 477, 450),
-        ("offer_duration_48h_big_hud_960x540", 37187, 0, 0, 110, 62),
-        ("offer_duration_48h_big_hud_960x540", 37249, 520, 0, 440, 62),
-        ("offer_duration_48h_big_hud_960x540", 37311, 243, 54, 477, 450),
-        ("market_buy_big_hud_960x540", 37761, 0, 0, 110, 62),
-        ("market_buy_big_hud_960x540", 37823, 520, 0, 440, 62),
-        ("market_buy_big_hud_960x540", 37885, 243, 54, 477, 450),
+        ("market_listings_big_hud_960x540", 35083, 0, 0, 110, 62),
+        ("market_listings_big_hud_960x540", 35145, 520, 0, 440, 62),
+        ("market_listings_big_hud_960x540", 35207, 243, 54, 477, 450),
+        ("slot_purchase_big_hud_960x540", 35657, 0, 0, 110, 62),
+        ("slot_purchase_big_hud_960x540", 35719, 520, 0, 440, 62),
+        ("slot_purchase_big_hud_960x540", 35781, 243, 54, 477, 450),
+        ("create_listing_big_hud_960x540", 36231, 0, 0, 110, 62),
+        ("create_listing_big_hud_960x540", 36293, 520, 0, 440, 62),
+        ("create_listing_big_hud_960x540", 36355, 243, 54, 477, 450),
+        ("offer_picker_big_hud_960x540", 36805, 0, 0, 110, 62),
+        ("offer_picker_big_hud_960x540", 36867, 520, 0, 440, 62),
+        ("offer_picker_big_hud_960x540", 36929, 860, 62, 100, 80),
+        ("offer_picker_big_hud_960x540", 37009, 0, 262, 960, 278),
+        ("offer_quantity_big_hud_960x540", 37287, 0, 0, 110, 62),
+        ("offer_quantity_big_hud_960x540", 37349, 520, 0, 440, 62),
+        ("offer_quantity_big_hud_960x540", 37411, 243, 54, 477, 450),
+        ("offer_quantity_max_big_hud_960x540", 37861, 0, 0, 110, 62),
+        ("offer_quantity_max_big_hud_960x540", 37923, 520, 0, 440, 62),
+        (
+            "offer_quantity_max_big_hud_960x540",
+            37985,
+            243,
+            54,
+            477,
+            450,
+        ),
+        ("offer_price_big_hud_960x540", 38435, 0, 0, 110, 62),
+        ("offer_price_big_hud_960x540", 38497, 520, 0, 440, 62),
+        ("offer_price_big_hud_960x540", 38559, 243, 54, 477, 450),
+        ("offer_price_up_big_hud_960x540", 39009, 0, 0, 110, 62),
+        ("offer_price_up_big_hud_960x540", 39071, 520, 0, 440, 62),
+        ("offer_price_up_big_hud_960x540", 39133, 243, 54, 477, 450),
+        ("offer_duration_big_hud_960x540", 39583, 0, 0, 110, 62),
+        ("offer_duration_big_hud_960x540", 39645, 520, 0, 440, 62),
+        ("offer_duration_big_hud_960x540", 39707, 243, 54, 477, 450),
+        ("offer_duration_48h_big_hud_960x540", 40157, 0, 0, 110, 62),
+        ("offer_duration_48h_big_hud_960x540", 40219, 520, 0, 440, 62),
+        (
+            "offer_duration_48h_big_hud_960x540",
+            40281,
+            243,
+            54,
+            477,
+            450,
+        ),
     ];
 
     pub(super) fn fixture(name: &str) -> Image {
@@ -1759,11 +1975,13 @@ mod bot {
         let (at, why) = clicked(b.decide(&market, t0 + Duration::from_secs(6)));
         assert!(near(at, (383, 329), 6), "{at:?}");
         assert!(why.contains("sale"), "{why}");
-        // With every slot taken it is closed again...
+        // With every slot taken: buyers' requests, then it is closed again...
         let mut b = real_brain(Settings::default());
         let mut full = market.clone();
         full.buttons.retain(|(k, _)| *k != Button::MarketSlot);
-        let (at, _) = clicked(b.decide(&full, t0));
+        let (at, why) = clicked(b.decide(&full, t0));
+        assert_eq!(Some(at), full.button(Button::RequestsTab), "{why}");
+        let (at, _) = clicked(b.decide(&full, t0 + Duration::from_secs(1)));
         assert!(near(at, (614, 151), 6), "{at:?}");
         // ...and with nothing (else) to do in the city, back to the shop.
         let mut b = real_brain(Settings {
@@ -2891,49 +3109,487 @@ mod bot {
         assert_eq!(intent, Intent::QuestCollect);
     }
 
+    // ---- Market offers and trade slots (Large HUD captures) ----
+
+    /// A large-HUD market screenshot as read, cached.
+    fn big(name: &str) -> Reading {
+        static CACHE: OnceLock<Mutex<HashMap<String, Reading>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(Default::default);
+        if let Some(r) = cache.lock().unwrap().get(name) {
+            return r.clone();
+        }
+        let r = at_big(name);
+        cache.lock().unwrap().insert(name.into(), r.clone());
+        r
+    }
+
+    /// The listings with their finished trade taken away (collected first, see
+    /// `collects_finished_market_trades`), so only the free slot and the "+" are left.
+    fn listings() -> Reading {
+        let mut r = big("market_listings_big_hud_960x540");
+        r.buttons.retain(|(b, _)| *b != Button::CollectMarket);
+        r
+    }
+
+    /// The new offer's summary (only a usual-HUD capture of it exists) as it would read for
+    /// `qty` at `each` gold after tax, 12 hours, gold coin.
+    fn summary(qty: u64, each: u64) -> Reading {
+        let mut r = read("offer_confirm_960x540.png");
+        r.offer = Some(OfferForm {
+            step: OfferStep::Summary,
+            value: Some(qty),
+            info: [Some(each), None],
+            gold: true,
+            hours: Some(12),
+        });
+        r
+    }
+
+    /// A reading of the offer's dialog with its number box showing `v`.
+    fn with_value(mut r: Reading, v: u64) -> Reading {
+        if let Some(f) = &mut r.offer {
+            f.value = Some(v);
+            if f.step == OfferStep::Duration {
+                f.hours = Some(v);
+            }
+        }
+        r
+    }
+
     #[test]
-    fn puts_an_offer_on_the_market() {
-        let t0 = Instant::now();
-        let mut b = real_brain(Settings::default());
-        let step = |b: &mut Brain, name: &str, s: u64| {
-            click_of(b.decide(&read(name), t0 + Duration::from_secs(s)))
-        };
-        // A free trade slot ("Ready"; never the "+" that buys one)...
-        let (at, _) = step(&mut b, "market_1280x673.png", 0);
-        assert!(near(at, (383, 329), 6), "{at:?}");
-        // ...an offer (not a request)...
-        let (at, _) = step(&mut b, "market_create_960x540.png", 2);
-        assert!(near(at, (415, 227), 6), "{at:?}");
-        // ...of the equipment the shop has most of...
-        let (at, _) = step(&mut b, "offer_items_960x540.png", 4);
-        assert!(near(at, (52, 431), 6), "{at:?}");
-        // ...past quantity, price (the game's suggestion, in gold) and duration...
-        let (at, _) = step(&mut b, "offer_quantity_960x540.png", 6);
-        assert!(near(at, (543, 378), 6), "{at:?}");
-        let (at, _) = step(&mut b, "offer_quantity_960x540.png", 8);
-        assert!(near(at, (543, 378), 6), "{at:?}");
-        // ...confirmed.
-        let (at, intent) = step(&mut b, "offer_confirm_960x540.png", 10);
-        assert!(near(at, (543, 378), 6), "{at:?}");
-        assert_eq!(intent, Intent::ListOffer);
-        // Only one per visit, and none with the market off.
-        let a = b.decide(&read("market_1280x673.png"), t0 + Duration::from_secs(12));
+    fn reads_the_market_offer_screens_with_a_large_hud() {
+        // The listings: a free slot, the "+" that buys one (never Edit Shop's plot there).
+        let r = big("market_listings_big_hud_960x540");
+        assert!(r.market);
+        assert!(r.button(Button::MarketSlot).is_some());
+        assert!(r.button(Button::AddSlot).is_some());
+        assert_eq!(r.button(Button::ExpandPlot), None);
+        // Trade Slot Purchase: the gold button and its price; the gem one is never a button.
+        let r = big("slot_purchase_big_hud_960x540");
+        assert_eq!(r.slot_price, Some(250_000));
+        let gold = r.button(Button::SlotGold).expect("Buy With Gold");
         assert!(
-            matches!(
-                a,
-                Action::Click {
-                    intent: Intent::Close,
-                    ..
-                }
-            ),
-            "{a:?}"
+            near(px_of(&r, gold), (630, 630), 30),
+            "{:?}",
+            px_of(&r, gold)
         );
+        assert_eq!(r.gold, Some(30_360_000));
+        // The picker: every whole card's count and value (one count too small to read here).
+        let r = big("offer_picker_big_hud_960x540");
+        let cards: Vec<(Option<u64>, Option<u64>)> =
+            r.offer_cards.iter().map(|c| (c.count, c.value)).collect();
+        assert_eq!(
+            cards,
+            [
+                (Some(22), Some(420)),
+                (Some(21), Some(3150)),
+                (None, Some(530)),
+                (Some(5), Some(2000)),
+                (Some(4), Some(5700)),
+            ]
+        );
+        // The steps: which one, the number, the two above it, the gold coin.
+        let form = |name: &str| big(name).offer.unwrap_or_else(|| panic!("{name}"));
+        let q = form("offer_quantity_big_hud_960x540");
+        assert_eq!(
+            (q.step, q.value, q.info),
+            (OfferStep::Quantity, Some(1), [Some(21), Some(99)])
+        );
+        assert_eq!(form("offer_quantity_max_big_hud_960x540").value, Some(6));
+        let p = form("offer_price_big_hud_960x540");
+        assert_eq!(
+            (p.step, p.value, p.info, p.gold),
+            (
+                OfferStep::Price,
+                Some(3150),
+                [Some(3150), Some(10_650)],
+                true
+            )
+        );
+        assert_eq!(form("offer_price_up_big_hud_960x540").value, Some(3300));
+        let d = form("offer_duration_big_hud_960x540");
+        assert_eq!(
+            (d.step, d.hours, d.info),
+            (OfferStep::Duration, Some(12), [Some(10), Some(4320)])
+        );
+        assert_eq!(form("offer_duration_48h_big_hud_960x540").hours, Some(48));
+        // The arrows sit by the number ("⏭" only where there is a most to go to).
+        let r = big("offer_price_big_hud_960x540");
+        let more = r.button(Button::OfferMore).expect("▶");
+        assert!(
+            near(px_of(&r, more), (1019, 620), 25),
+            "{:?}",
+            px_of(&r, more)
+        );
+        let max = r.button(Button::OfferMax).expect("⏭");
+        assert!(
+            near(px_of(&r, max), (1100, 620), 25),
+            "{:?}",
+            px_of(&r, max)
+        );
+        let less = r.button(Button::OfferLess).expect("◀");
+        assert!(
+            near(px_of(&r, less), (580, 620), 25),
+            "{:?}",
+            px_of(&r, less)
+        );
+        assert_eq!(
+            big("offer_duration_big_hud_960x540").button(Button::OfferMax),
+            None
+        );
+        // Nothing else reads as an offer, a slot's price or its gold button.
+        let names = SCREENS
+            .iter()
+            .map(|s| s.0)
+            .chain(PIECES.iter().map(|p| p.0));
+        for name in names {
+            for hud in vision::HUD_SIZES {
+                let r = Library::get().read(&Canvas::with_hud(fixture(name), hud));
+                let usual = matches!(name, "offer_quantity_960x540" | "offer_confirm_960x540");
+                let large = name.starts_with("offer_")
+                    && name.ends_with("_big_hud_960x540")
+                    && !matches!(
+                        name,
+                        "offer_big_hud_960x540"
+                            | "offer_warning_big_hud_960x540"
+                            | "offer_picker_big_hud_960x540"
+                    );
+                if !(usual && hud == 1.0 || large && hud > 1.0) {
+                    assert_eq!(r.offer, None, "{name} at {hud}");
+                }
+                if !name.contains("slot_purchase") {
+                    assert_eq!(r.slot_price, None, "{name} at {hud}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn market_numbers_parse_like_the_game_prints_them() {
+        use coinkeeper::bot::vision::parse_number;
+        assert_eq!(parse_number("?22"), Some(22));
+        assert_eq!(parse_number("3,150"), Some(3150));
+        assert_eq!(parse_number("12?????"), Some(12));
+        assert_eq!(parse_number("10?"), Some(10));
+        assert_eq!(parse_number("100?"), Some(100));
+        assert_eq!(parse_number(",,250,000"), Some(250_000));
+        // A digit lost or a group cut short reads as nothing, never as a smaller number.
+        assert_eq!(parse_number("3,15"), None);
+        assert_eq!(parse_number("31,5000"), None);
+        assert_eq!(parse_number("????"), None);
+        assert_eq!(parse_number("0"), None);
+    }
+
+    #[test]
+    fn fills_free_trade_slots_with_the_most_valuable_stacks() {
+        let t0 = Instant::now();
+        let s = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut b = real_brain(Settings::default());
+        let mut step = |r: &Reading, ms: u64| match b.decide(r, s(ms)) {
+            Action::Click { at, why, intent } => (at, why, intent),
+            other => panic!("expected a click, got {other:?}"),
+        };
+        let at_px = |name: &str, at| px_of(&big(name), at);
+        // A free trade slot ("Ready"; not the "+")...
+        let (at, _, _) = step(&listings(), 0);
+        assert!(near(
+            at_px("market_listings_big_hud_960x540", at),
+            (727, 430),
+            30
+        ));
+        // ...an offer (not a request)...
+        let r = big("create_listing_big_hud_960x540");
+        let (at, _, _) = step(&r, 2_000);
+        assert_eq!(Some(at), r.button(Button::CreateOffer));
+        // ...of the stack worth most beyond the one kept for customers: Studded Armor, 20 x
+        // 3,150 (not the 22 Black Robes at 420, nor the 4 Balisongs at 5,700)...
+        let r = big("offer_picker_big_hud_960x540");
+        let (at, why, _) = step(&r, 4_000);
+        assert_eq!(at, r.offer_cards[1].at, "{why}");
+        // ...as many as the game takes ("⏭": 6 of the 21)...
+        let r = big("offer_quantity_big_hud_960x540");
+        let (at, _, _) = step(&r, 6_000);
+        assert_eq!(Some(at), r.button(Button::OfferMax));
+        let r = big("offer_quantity_max_big_hud_960x540");
+        let (at, why, _) = step(&r, 7_000);
+        assert_eq!(Some(at), r.button(Button::Next), "{why}");
+        assert!(why.contains("Offering 6"), "{why}");
+        // ...priced up from the base value 3,150 ("▶", each once the last one showed)...
+        let r = big("offer_price_big_hud_960x540");
+        let (at, _, _) = step(&r, 9_000);
+        assert_eq!(Some(at), r.button(Button::OfferMore));
+        let up = big("offer_price_up_big_hud_960x540");
+        let (at, _, _) = step(&up, 10_000);
+        assert_eq!(Some(at), up.button(Button::OfferMore));
+        // (Still 3,300 a moment later: the press hasn't shown yet.)
+        assert!(matches!(b.decide(&up, s(10_500)), Action::Wait(_)));
+        let mut step = |r: &Reading, ms: u64| match b.decide(r, s(ms)) {
+            Action::Click { at, why, intent } => (at, why, intent),
+            other => panic!("expected a click, got {other:?}"),
+        };
+        // ...to at least 130% of it (4,095): 4,800 goes...
+        let (at, why, _) = step(&with_value(up.clone(), 4800), 12_000);
+        assert_eq!(Some(at), up.button(Button::Next), "{why}");
+        assert!(why.contains("4800 gold each (152%"), "{why}");
+        // ...for 12 hours, 4,320 coming in after the 10% tax...
+        let r = big("offer_duration_big_hud_960x540");
+        let (at, _, _) = step(&r, 14_000);
+        assert_eq!(Some(at), r.button(Button::Next));
+        // ...confirmed when the summary shows the same.
+        let r = summary(6, 4320);
+        let (at, why, intent) = step(&r, 16_000);
+        assert_eq!(
+            (Some(at), intent),
+            (r.button(Button::Confirm), Intent::ListOffer)
+        );
+        assert!(why.contains("6 at 4800 gold each"), "{why}");
+        // Then the next free slot, straight away.
+        let (at, _, _) = step(&listings(), 18_000);
+        assert_eq!(Some(at), listings().button(Button::MarketSlot));
+    }
+
+    #[test]
+    fn an_offer_that_isnt_as_set_is_closed_not_listed() {
+        let t0 = Instant::now();
+        let s = |ms: u64| t0 + Duration::from_millis(ms);
+        // A brain with an offer under way, at its price step (quantity 6 set).
+        let started = |settings: Settings| {
+            let mut b = real_brain(settings);
+            for (r, ms) in [
+                (listings(), 0),
+                (big("create_listing_big_hud_960x540"), 2_000),
+                (big("offer_picker_big_hud_960x540"), 4_000),
+                (big("offer_quantity_big_hud_960x540"), 6_000),
+                (big("offer_quantity_max_big_hud_960x540"), 7_000),
+            ] {
+                clicked(b.decide(&r, s(ms)));
+            }
+            b
+        };
+        let closes = |b: &mut Brain, r: &Reading, ms: u64| {
+            let (at, why) = clicked(b.decide(r, s(ms)));
+            assert_eq!(Some(at), r.button(Button::Close), "{why}");
+        };
+        // A price not in gold.
+        let mut r = big("offer_price_big_hud_960x540");
+        r.offer.as_mut().unwrap().gold = false;
+        let mut b = started(Settings::default());
+        closes(&mut b, &r, 9_000);
+        assert!(b.take_notes().iter().any(|n| n.contains("isn't in gold")));
+        // A base value that isn't the value the item card showed (a misread).
+        let mut r = big("offer_price_big_hud_960x540");
+        r.offer.as_mut().unwrap().info[0] = Some(31_500);
+        closes(&mut started(Settings::default()), &r, 9_000);
+        // A price over 3x the base value comes down ("◀"), never goes up.
+        let r = with_value(big("offer_price_big_hud_960x540"), 9_600);
+        let (at, _) = clicked(started(Settings::default()).decide(&r, s(9_000)));
+        assert_eq!(Some(at), r.button(Button::OfferLess));
+        // Even a markup set far too high stops at 3x.
+        let mut b = started(Settings {
+            market_markup_pct: 1000,
+            ..Settings::default()
+        });
+        let (at, why) = clicked(b.decide(&with_value(r.clone(), 9_450), s(9_000)));
+        assert_eq!(Some(at), r.button(Button::Next), "{why}");
+        assert!(why.contains("(300%"), "{why}");
+        // 48 hours comes back to 12 ("◀").
+        let r = big("offer_duration_48h_big_hud_960x540");
+        let mut b = started(Settings::default());
+        clicked(b.decide(
+            &with_value(big("offer_price_up_big_hud_960x540"), 4800),
+            s(9_000),
+        ));
+        let (at, _) = clicked(b.decide(&r, s(11_000)));
+        assert_eq!(Some(at), r.button(Button::OfferLess));
+        // What comes in after tax not matching the price (4,320 is 90% of 4,800, not 4,200).
+        let mut b = started(Settings::default());
+        clicked(b.decide(
+            &with_value(big("offer_price_up_big_hud_960x540"), 4200),
+            s(9_000),
+        ));
+        closes(&mut b, &big("offer_duration_big_hud_960x540"), 11_000);
+        // A summary with another quantity or price.
+        for wrong in [summary(5, 4320), summary(6, 3000)] {
+            let mut b = started(Settings::default());
+            for (r, ms) in [
+                (
+                    with_value(big("offer_price_up_big_hud_960x540"), 4800),
+                    9_000,
+                ),
+                (big("offer_duration_big_hud_960x540"), 11_000),
+            ] {
+                clicked(b.decide(&r, s(ms)));
+            }
+            closes(&mut b, &wrong, 13_000);
+        }
+        // Nothing to spare beyond what's kept for customers: the picker is closed.
+        let mut b = real_brain(Settings {
+            market_keep: 30,
+            ..Settings::default()
+        });
+        clicked(b.decide(&listings(), s(0)));
+        clicked(b.decide(&big("create_listing_big_hud_960x540"), s(2_000)));
+        closes(&mut b, &big("offer_picker_big_hud_960x540"), 4_000);
+        // ...and not tried again this visit.
+        let (at, _) = clicked(b.decide(&listings(), s(6_000)));
+        assert_ne!(Some(at), listings().button(Button::MarketSlot));
+        // An offer the bot didn't start is closed (never Next or Confirm).
+        for (name, r) in [
+            ("quantity", big("offer_quantity_big_hud_960x540")),
+            ("summary", summary(6, 4320)),
+        ] {
+            let (at, why) = clicked(real_brain(Settings::default()).decide(&r, s(0)));
+            assert_eq!(Some(at), r.button(Button::Close), "{name}: {why}");
+        }
+        // The market off: no offers at all.
         let mut off = real_brain(Settings {
             use_market: false,
             ..Settings::default()
         });
-        let (_, intent) = click_of(off.decide(&read("market_1280x673.png"), t0));
-        assert_eq!(intent, Intent::Close);
+        let (at, _) = clicked(off.decide(&listings(), s(0)));
+        assert_ne!(Some(at), listings().button(Button::MarketSlot));
+    }
+
+    #[test]
+    fn buys_trade_slots_with_gold_only_within_the_limits() {
+        use coinkeeper::bot::{Recheck, Spend};
+        use coinkeeper::types::{BuildMode, BuildTask};
+        let t0 = Instant::now();
+        let s = |ms: u64| t0 + Duration::from_millis(ms);
+        // Every slot in use: the "+", then the gold button.
+        let mut full = listings();
+        full.buttons.retain(|(b, _)| *b != Button::MarketSlot);
+        let dialog = big("slot_purchase_big_hud_960x540");
+        let buy = |settings: Settings| {
+            let mut b = real_brain(settings);
+            b.observe(&full);
+            b.observe(&full);
+            let a = b.decide(&full, s(0));
+            b.observe(&dialog);
+            (b, a)
+        };
+        let (mut b, a) = buy(Settings::default());
+        let (at, _) = clicked(a);
+        assert_eq!(Some(at), full.button(Button::AddSlot));
+        let (at, why) = match b.decide(&dialog, s(2_000)) {
+            Action::Click { at, why, intent } => {
+                assert_eq!(intent, Intent::BuySlot);
+                (at, why)
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(Some(at), dialog.button(Button::SlotGold), "{why}");
+        let spend = Spend {
+            task: BuildTask::TradeSlot,
+            price: 250_000,
+            gold: 30_360_000,
+        };
+        assert_eq!(b.spending(), Some(spend));
+        // Right before the press: the same price and gold on a fresh frame, nothing priced in
+        // gems at the spot. Aimed at "Buy With Gems" it would be held back.
+        let img = fixture("slot_purchase_big_hud_960x540");
+        let frame = Frame {
+            width: img.w,
+            height: img.h,
+            rgba: img
+                .px
+                .iter()
+                .flat_map(|p| [p[0], p[1], p[2], 255])
+                .collect(),
+        };
+        let big_hud = vision::HUD_SIZES[1];
+        let check = Recheck::new(&frame, &dialog, big_hud, at).spending(Some(spend));
+        assert_eq!(check.check(&frame), Ok(()));
+        let gems = (at.0 + 127, at.1);
+        let work = Canvas::with_hud(img.clone(), big_hud);
+        assert!(vision::costly_at(work.image(), gems), "Buy With Gems");
+        assert!(!vision::costly_at(work.image(), at), "Buy With Gold");
+        assert!(
+            Recheck::new(&frame, &dialog, big_hud, gems)
+                .check(&frame)
+                .is_err()
+        );
+        // Not within the limits: its X. Over the price limit, over the share of gold building
+        // may spend, below the gold always kept, building off, or a dialog the bot didn't open.
+        for settings in [
+            Settings {
+                market_slot_max_price: 200_000,
+                ..Settings::default()
+            },
+            Settings {
+                build_max_pct: 0,
+                ..Settings::default()
+            },
+            Settings {
+                build_keep_gold: 30_200_000,
+                ..Settings::default()
+            },
+        ] {
+            let (mut b, _) = buy(settings);
+            let (at, why) = clicked(b.decide(&dialog, s(2_000)));
+            assert_eq!(Some(at), dialog.button(Button::Close), "{why}");
+        }
+        let (at, _) = clicked(real_brain(Settings::default()).decide(&dialog, s(0)));
+        assert_eq!(Some(at), dialog.button(Button::Close));
+        // Never even looked at with building off, or no slot buying.
+        for settings in [
+            Settings {
+                build_mode: BuildMode::Off,
+                ..Settings::default()
+            },
+            Settings {
+                market_slot_max_price: 0,
+                ..Settings::default()
+            },
+        ] {
+            let (_, a) = buy(settings);
+            let (at, _) = clicked(a);
+            assert_ne!(Some(at), full.button(Button::AddSlot));
+        }
+        // With a slot free, that is filled instead.
+        let (at, _) = clicked(real_brain(Settings::default()).decide(&listings(), s(0)));
+        assert_eq!(Some(at), listings().button(Button::MarketSlot));
+    }
+
+    #[test]
+    fn no_gem_button_is_ever_clicked() {
+        // On every screenshot, at both HUD sizes: nothing read as a button is priced in gems,
+        // and whatever a brain decides to click there isn't either: a fresh one, one in the
+        // middle of an offer, and one that just opened a trade slot's purchase.
+        let t0 = Instant::now();
+        let s = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut full = listings();
+        full.buttons.retain(|(b, _)| *b != Button::MarketSlot);
+        let brains = || {
+            let fresh = real_brain(Settings::default());
+            let mut offering = real_brain(Settings::default());
+            clicked(offering.decide(&listings(), s(0)));
+            let mut buying = real_brain(Settings::default());
+            buying.observe(&full);
+            buying.observe(&full);
+            clicked(buying.decide(&full, s(0)));
+            [fresh, offering, buying]
+        };
+        let names = SCREENS
+            .iter()
+            .map(|s| s.0)
+            .chain(PIECES.iter().map(|p| p.0));
+        for name in names {
+            for hud in vision::HUD_SIZES {
+                let c = Canvas::with_hud(fixture(name), hud);
+                let r = Library::get().read(&c);
+                for (b, at) in &r.buttons {
+                    assert!(!vision::costly_at(c.image(), *at), "{name} {hud}: {b:?}");
+                }
+                for mut b in brains() {
+                    b.observe(&r);
+                    b.observe(&r);
+                    if let Action::Click { at, why, .. } = b.decide(&r, s(2_000)) {
+                        assert!(!vision::costly_at(c.image(), at), "{name} {hud}: {why}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -3548,12 +4204,91 @@ missing_requirements_960x540 1.6 |
     #[test]
     fn the_new_screens_change_nothing_the_bot_saw_before() {
         // Every screenshot reads the same buttons as in v0.3.0 at both HUD sizes, except the
-        // ones v0.3.1 learned to get out of. And none but the pet's reads as the pet's.
+        // ones v0.3.1 learned to get out of and v0.4.0's market requests. And none but the
+        // pet's reads as the pet's.
         let changed = [
             ("pet_view_big_hud_960x540 1.6", "Back@390,304"),
             ("hero_level_up_big_hud_960x540 1.6", "Continue@429,295"),
             ("steam_error_960x540 1", "Retry@480,378"),
             ("steam_error_960x540 1.6", "Close@429,108 Retry@300,236"),
+            // v0.4.0: the market's Requests tab, and its new screens (nothing at the usual
+            // HUD size: they were captured at the larger one).
+            (
+                "market_1280x673 1",
+                "AddSlot@383,248 Close@613,150 MarketSlot@383,329 RequestsTab@530,185",
+            ),
+            (
+                "market_trade_done_960x540 1",
+                "AddSlot@380,264 Close@609,167 CollectMarket@455,289 RequestsTab@526,202",
+            ),
+            // v0.4.0: offers and trade slots: the quantity step's arrows (placed from its Next),
+            // and Trade Slot Purchase's gold button (never the gem one).
+            (
+                "offer_quantity_960x540 1",
+                "Close@614,163 Next@543,378 OfferLess@397,333 OfferMax@593,333 OfferMore@562,333",
+            ),
+            (
+                "trade_slot_purchase_960x540 1",
+                "Close@609,209 SlotGold@416,337",
+            ),
+        ];
+        let new_screens = [
+            ("buy_offer_gems_big_hud_960x540 1.6", "Close@432,67"),
+            (
+                "fulfill_lowball_big_hud_960x540 1.6",
+                "Close@432,67 FillRequest@237,278",
+            ),
+            (
+                "fulfill_request_big_hud_960x540 1.6",
+                "Close@432,67 FillRequest@237,278",
+            ),
+            (
+                "market_collect_big_hud_960x540 1.6",
+                "AddSlot@200,163 Close@429,66 CollectMarket@202,270 RequestsTab@346,101",
+            ),
+            ("market_requests_again_big_hud_960x540 1.6", "Close@429,66"),
+            ("market_requests_big_hud_960x540 1.6", "Close@429,66"),
+            // (M1: offers and trade slots.)
+            (
+                "create_listing_big_hud_960x540 1.6",
+                "Close@434,62 CreateOffer@235,126",
+            ),
+            (
+                "market_listings_big_hud_960x540 1.6",
+                "AddSlot@200,163 Close@429,66 CollectMarket@202,270 MarketSlot@273,162 RequestsTab@346,101",
+            ),
+            (
+                "offer_duration_48h_big_hud_960x540 1.6",
+                "Close@434,62 Next@363,277 OfferLess@217,232 OfferMore@382,232",
+            ),
+            (
+                "offer_duration_big_hud_960x540 1.6",
+                "Close@434,62 Next@363,277 OfferLess@217,232 OfferMore@382,232",
+            ),
+            (
+                "offer_picker_big_hud_960x540 1.6",
+                "Close@574,61 OfferItem@52,229",
+            ),
+            (
+                "offer_price_big_hud_960x540 1.6",
+                "Close@434,62 Next@363,277 OfferLess@217,232 OfferMax@413,232 OfferMore@382,232",
+            ),
+            (
+                "offer_price_up_big_hud_960x540 1.6",
+                "Close@434,62 Next@363,277 OfferLess@217,232 OfferMax@413,232 OfferMore@382,232",
+            ),
+            (
+                "offer_quantity_big_hud_960x540 1.6",
+                "Close@434,62 Next@363,277 OfferLess@217,232 OfferMax@413,232 OfferMore@382,232",
+            ),
+            (
+                "offer_quantity_max_big_hud_960x540 1.6",
+                "Close@434,62 Next@363,277 OfferLess@217,232 OfferMax@413,232 OfferMore@382,232",
+            ),
+            (
+                "slot_purchase_big_hud_960x540 1.6",
+                "Close@429,108 SlotGold@236,236",
+            ),
         ];
         let mut want: std::collections::BTreeMap<String, String> = V030_BUTTONS
             .lines()
@@ -3564,6 +4299,11 @@ missing_requirements_960x540 1.6 |
             .collect();
         for (k, v) in changed {
             assert!(want.insert(k.to_string(), v.to_string()).is_some(), "{k}");
+        }
+        for (k, v) in new_screens {
+            let name = k.split(' ').next().unwrap_or_default();
+            want.insert(format!("{name} 1"), String::new());
+            assert!(want.insert(k.to_string(), v.to_string()).is_none(), "{k}");
         }
         let mut names: Vec<&str> = SCREENS
             .iter()
@@ -3593,7 +4333,7 @@ missing_requirements_960x540 1.6 |
             .chain(
                 got.keys()
                     .filter(|k| !want.contains_key(*k))
-                    .map(|k| format!("{k}: new")),
+                    .map(|k| format!("{k}: new, {:?}", got[k])),
             )
             .collect();
         assert!(diffs.is_empty(), "{}", diffs.join("\n"));
@@ -3757,6 +4497,233 @@ missing_requirements_960x540 1.6 |
             "1,000,000,000,000",
         ] {
             assert_eq!(parse_price(bad), None, "{bad}");
+        }
+    }
+
+    // ---- the market's requests (Large HUD) -------------------------------------------------
+
+    #[test]
+    fn reads_the_markets_requests_tab() {
+        // Its highlighted cards (items the shop has), in 1600x900 pixels.
+        for (name, want) in [
+            ("market_requests_big_hud_960x540", [(800, 430), (1040, 620)]),
+            (
+                "market_requests_again_big_hud_960x540",
+                [(1040, 430), (560, 620)],
+            ),
+        ] {
+            let r = at_big(name);
+            assert!(r.market && r.requests_tab, "{name}: {:?}", r.seen);
+            assert_eq!(r.button(Button::RequestsTab), None, "{name}");
+            let got: Vec<_> = r.request_cards.iter().map(|&p| px_of(&r, p)).collect();
+            assert_eq!(got.len(), 2, "{name}: {got:?}");
+            for (g, w) in got.iter().zip(want) {
+                assert!(near(*g, w, 30), "{name}: {got:?}");
+            }
+        }
+        // Your Listings: the Requests tab to switch to.
+        let r = at_big("market_collect_big_hud_960x540");
+        assert!(r.market && !r.requests_tab && r.request_cards.is_empty());
+        let tab = r.button(Button::RequestsTab).expect("Requests tab");
+        assert!(near(px_of(&r, tab), (924, 270), 20), "{:?}", px_of(&r, tab));
+        // Nothing of the requests anywhere else.
+        let names = SCREENS
+            .iter()
+            .map(|s| s.0)
+            .chain(PIECES.iter().map(|p| p.0));
+        for name in names.filter(|n| !n.contains("market") && !n.contains("fulfill")) {
+            for hud in vision::HUD_SIZES {
+                let r = Library::get().read(&Canvas::with_hud(fixture(name), hud));
+                assert!(
+                    !r.market && !r.requests_tab && r.request.is_none(),
+                    "{name} at {hud}"
+                );
+                assert!(r.request_cards.is_empty() && r.trade_gold.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn reads_the_gold_on_each_finished_trade() {
+        // Two finished offers: "x18k" (bottom left) first...
+        let r = at_big("market_collect_big_hud_960x540");
+        let at = r.button(Button::CollectMarket).expect("COLLECT!");
+        assert!(near(px_of(&r, at), (535, 720), 30), "{:?}", px_of(&r, at));
+        assert_eq!(r.trade_gold, Some(18_000));
+        // ...then, with that one collected (its card gone), "x378".
+        let mut img = fixture("market_collect_big_hud_960x540");
+        for y in 328..452 {
+            for x in 262..378 {
+                img.px[y * 960 + x] = [0; 3];
+            }
+        }
+        let r = Library::get().read(&Canvas::with_hud(img, vision::HUD_SIZES[1]));
+        let at = r.button(Button::CollectMarket).expect("COLLECT!");
+        assert!(near(px_of(&r, at), (727, 500), 30), "{:?}", px_of(&r, at));
+        assert_eq!(r.trade_gold, Some(378));
+        use vision::parse_trade;
+        assert_eq!(parse_trade("x378"), Some(378));
+        assert_eq!(parse_trade("??378"), Some(378));
+        assert_eq!(parse_trade("x1.5M"), Some(1_500_000));
+        for bad in ["378", "x", "xk", "x3?8", "3x18k", ""] {
+            assert_eq!(parse_trade(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn reads_a_buyers_request() {
+        let r = at_big("fulfill_request_big_hud_960x540");
+        let deal = r.request.expect("Fulfill From Inventory");
+        assert_eq!(
+            (deal.gain, deal.value, deal.stock),
+            (Some(5_000), Some(500), Some(23))
+        );
+        let gold = r.button(Button::FillRequest).expect("Gold Gain");
+        assert!(
+            near(px_of(&r, gold), (630, 740), 30),
+            "{:?}",
+            px_of(&r, gold)
+        );
+        assert!(!r.market);
+        let r = at_big("fulfill_lowball_big_hud_960x540");
+        let deal = r.request.expect("Fulfill From Inventory");
+        assert_eq!(
+            (deal.gain, deal.value, deal.stock),
+            (Some(92), Some(270), Some(0))
+        );
+        // "Buy From Market" (the same layout, buying, with a gem price): none of it.
+        let r = at_big("buy_offer_gems_big_hud_960x540");
+        assert_eq!((r.request, r.button(Button::FillRequest)), (None, None));
+        assert!(!r.market, "{:?}", r.seen);
+        use vision::parse_count;
+        assert_eq!(parse_count(".5,000"), Some(5_000));
+        assert_eq!(parse_count("0"), Some(0));
+        for bad in ["", ".", "5,00", "1,0000"] {
+            assert_eq!(parse_count(bad), None, "{bad}");
+        }
+    }
+
+    /// The brain's click on `r` at `t`, as the game took it.
+    fn press(b: &mut Brain, r: &Reading, t: Instant) -> ((u32, u32), Intent, String) {
+        match b.decide(r, t) {
+            Action::Click { at, intent, why } => {
+                b.clicked(at, t);
+                b.reacted(at);
+                (at, intent, why)
+            }
+            other => panic!("expected a click, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fills_requests_that_pay_well_and_closes_the_rest() {
+        let t = |s| Instant::now() + Duration::from_secs(s);
+        let mut b = real_brain(Settings::default());
+        let (listings, tab) = (
+            at_big("market_collect_big_hud_960x540"),
+            at_big("market_requests_big_hud_960x540"),
+        );
+        let (deal, low) = (
+            at_big("fulfill_request_big_hud_960x540"),
+            at_big("fulfill_lowball_big_hud_960x540"),
+        );
+        assert!(listings.shop_level.is_some() && deal.shop_level.is_some());
+        // Nothing else left on Your Listings (no trade to collect): the Requests tab.
+        let mut done = listings.clone();
+        done.buttons.retain(|(k, _)| *k != Button::CollectMarket);
+        let (at, intent, why) = press(&mut b, &done, t(0));
+        assert_eq!(Some(at), done.button(Button::RequestsTab), "{why}");
+        assert_eq!(intent, Intent::Navigate);
+        // The first highlighted card...
+        let (at, _, why) = press(&mut b, &tab, t(2));
+        assert_eq!(at, tab.request_cards[0], "{why}");
+        // ...pays 5,000 for a 500 item, 23 in stock: Gold Gain.
+        let (at, intent, why) = press(&mut b, &deal, t(4));
+        assert_eq!(intent, Intent::FillRequest, "{why}");
+        assert_eq!(Some(at), deal.button(Button::FillRequest));
+        assert!(why.contains("5000 gold"), "{why}");
+        // Back on the tab: filled, with its gold; then the next card.
+        let (at, _, _) = press(&mut b, &tab, t(6));
+        assert_eq!(b.take_done(), Some(Intent::FillRequest));
+        assert_eq!(b.take_market_gold(), Some(5_000));
+        assert_eq!(at, tab.request_cards[1]);
+        // 92 gold for a 270 item (none in stock either): closed.
+        let (at, intent, why) = press(&mut b, &low, t(8));
+        assert_eq!(
+            (Some(at), intent),
+            (low.button(Button::Close), Intent::Close)
+        );
+        assert!(why.contains("270"), "{why}");
+        // Every card opened: the market is closed, and the tab not looked at again for now.
+        let (at, intent, _) = press(&mut b, &tab, t(10));
+        assert_eq!(
+            (Some(at), intent),
+            (tab.button(Button::Close), Intent::Close)
+        );
+        let (at, _, _) = press(&mut b, &listings, t(12));
+        assert_ne!(Some(at), listings.button(Button::RequestsTab));
+    }
+
+    #[test]
+    fn keeps_the_stock_and_only_fills_requests_it_opened() {
+        let t = |s| Instant::now() + Duration::from_secs(s);
+        let deal = at_big("fulfill_request_big_hud_960x540");
+        // A request the bot didn't open: closed, whatever it pays.
+        let mut b = real_brain(Settings::default());
+        let (at, intent, _) = press(&mut b, &deal, t(0));
+        assert_eq!(
+            (Some(at), intent),
+            (deal.button(Button::Close), Intent::Close)
+        );
+        // Keeping 23 of each item: the 23rd isn't sold.
+        let mut b = real_brain(Settings {
+            market_keep: 23,
+            ..Settings::default()
+        });
+        let tab = at_big("market_requests_big_hud_960x540");
+        press(&mut b, &tab, t(0));
+        let (at, intent, why) = press(&mut b, &deal, t(2));
+        assert_eq!(
+            (Some(at), intent),
+            (deal.button(Button::Close), Intent::Close)
+        );
+        assert!(why.contains("23 in stock"), "{why}");
+        // Nor with the market off.
+        let mut b = real_brain(Settings {
+            use_market: false,
+            ..Settings::default()
+        });
+        assert!(matches!(
+            b.decide(&tab, t(0)),
+            Action::Click {
+                intent: Intent::Close,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn never_presses_a_gem_button_on_the_market() {
+        // "Buy From Market": its X, nothing else.
+        let r = at_big("buy_offer_gems_big_hud_960x540");
+        let (at, intent) = click_of(real_brain(Settings::default()).decide(&r, Instant::now()));
+        assert_eq!((Some(at), intent), (r.button(Button::Close), Intent::Close));
+        // Its Gems Price is costly (a click there would be held back); Gold Gain isn't.
+        let offer = Canvas::with_hud(fixture("buy_offer_gems_big_hud_960x540"), 1.6);
+        assert!(vision::costly_at(offer.image(), (363, 285)), "Gems Price");
+        for name in [
+            "fulfill_request_big_hud_960x540",
+            "market_requests_big_hud_960x540",
+            "market_collect_big_hud_960x540",
+        ] {
+            let c = Canvas::with_hud(fixture(name), 1.6);
+            let r = Library::get().read(&c);
+            for &(b, at) in r.buttons.iter() {
+                assert!(!vision::costly_at(c.image(), at), "{name}: {b:?}");
+            }
+            for &at in &r.request_cards {
+                assert!(!vision::costly_at(c.image(), at), "{name}: a card");
+            }
         }
     }
 

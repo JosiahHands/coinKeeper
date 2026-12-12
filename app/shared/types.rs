@@ -40,7 +40,7 @@ pub enum Tuning {
 pub struct AutoScope {
     /// When to surcharge and discount customers.
     pub selling: bool,
-    /// Whether to visit the market.
+    /// Whether to visit the market, and how well a request must pay to be filled.
     pub market: bool,
     /// The wait after each click.
     pub timing: bool,
@@ -78,11 +78,15 @@ pub struct Settings {
     /// Use the market once the shop reaches `market_level`.
     pub use_market: bool,
     pub market_level: u32,
+    /// Fill a buyer's request on the market (from stock, for gold) only when it pays at least
+    /// this % of the item's value. Auto may change it (see `stats::Knob::RequestPay`).
+    pub request_min_pct: u32,
+    /// Keep at least this many of an item for customers: a request is filled, and an offer
+    /// put up, only with as many left after.
+    pub market_keep: u32,
     /// Market offers are priced at this % of the item's base value (100 = the game's own
     /// suggestion), never under 100 nor over [`MARKUP_MAX_PCT`]. Auto may tune it.
     pub market_markup_pct: u16,
-    /// Keep at least this many of each item for customers: only the rest is offered.
-    pub market_keep: u32,
     /// Buy another market trade slot (gold only, within the building limits) while one costs
     /// at most this much gold. 0 = never.
     pub market_slot_max_price: u64,
@@ -305,6 +309,27 @@ impl Settings {
         base.saturating_mul(pct) / 100
     }
 
+    /// Would the bot fill a market request that pays `gain` gold for an item worth `value`,
+    /// with `stock` of it on hand? `Err` says why not. (One item per request.)
+    pub fn request_worth(&self, gain: u64, value: u64, stock: u64) -> Result<(), String> {
+        let want = value
+            .saturating_mul(self.request_min_pct.into())
+            .div_ceil(100);
+        if value == 0 || gain < want {
+            return Err(format!(
+                "it pays {gain} gold, under {}% of the item's {value} value",
+                self.request_min_pct
+            ));
+        }
+        if stock <= u64::from(self.market_keep) {
+            return Err(format!(
+                "only {stock} in stock (keeping {})",
+                self.market_keep
+            ));
+        }
+        Ok(())
+    }
+
     /// The mode's choice alone, before the spending limits.
     fn build_considers(&self, task: BuildTask, price: u64, gold: u64) -> bool {
         if task == BuildTask::TradeSlot {
@@ -351,10 +376,11 @@ impl Default for Settings {
             mode: PlayMode::Background,
             use_market: true,
             market_level: 10,
+            request_min_pct: 150,
+            market_keep: 1,
             // The game suggests the base value; other players' offers sit well above it (the
             // price step showed a "Trade Min. Value" of over 3x). 1.3x still sells.
             market_markup_pct: 130,
-            market_keep: 2,
             market_slot_max_price: 1_000_000,
             // Energy keeps coming in while the bot plays (it rose while the bot only waited, and
             // sat full at 290/290), and whatever arrives on a full bar is lost: surcharging from
@@ -508,6 +534,10 @@ pub struct BotStats {
     pub offers_listed: u32,
     /// Market trade slots bought (with gold).
     pub slots_bought: u32,
+    /// Buyers' requests filled from stock, and the gold the market brought in: trades
+    /// collected (as their cards read) plus requests filled. Also part of `gold_earned`.
+    pub requests_filled: u32,
+    pub market_gold: u64,
     /// City buildings whose finished upgrade ("COMPLETE") was collected.
     pub buildings_completed: u32,
     /// Hero parties sent on quests, and finished quests collected.

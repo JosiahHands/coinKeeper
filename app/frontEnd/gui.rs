@@ -8,8 +8,8 @@ use coinkeeper::bot::{self, Bot};
 use coinkeeper::game::{self, GameInstall, screen};
 use coinkeeper::stats::{self, History, Metric, Outcome};
 use coinkeeper::types::{
-    AUTO_EVERY_MINS, AutoScope, BotStats, BotStatus, BuildMode, BuildTask, Furniture, PlayMode,
-    Preview, STOP_HOTKEYS, Settings, Tuning,
+    AUTO_EVERY_MINS, AutoScope, BotStats, BotStatus, BuildMode, BuildTask, Furniture,
+    MARKUP_MAX_PCT, MARKUP_MIN_PCT, PlayMode, Preview, STOP_HOTKEYS, Settings, Tuning,
 };
 use coinkeeper::update::{self, Release};
 use eframe::egui::{
@@ -1009,6 +1009,9 @@ impl App {
                 ("Crafts started", compact(s.crafts_started.into())),
                 ("Trades collected", compact(s.trades_collected.into())),
                 ("Offers listed", compact(s.offers_listed.into())),
+                ("Requests filled", compact(s.requests_filled.into())),
+                ("Trade slots bought", compact(s.slots_bought.into())),
+                ("Gold from market", compact(s.market_gold)),
                 ("Buildings done", compact(s.buildings_completed.into())),
                 ("Quests started", compact(s.quests_started.into())),
                 ("Quests collected", compact(s.quests_collected.into())),
@@ -1407,7 +1410,10 @@ impl App {
                             &mut scope.selling,
                             "Selling: when to surcharge and discount",
                         );
-                        ui.checkbox(&mut scope.market, "Market: whether to visit it");
+                        ui.checkbox(
+                            &mut scope.market,
+                            "Market: whether to visit it, which requests to fill",
+                        );
                         ui.checkbox(&mut scope.timing, "Timing: the wait after each click");
                         ui.checkbox(
                             &mut scope.building,
@@ -1551,6 +1557,65 @@ impl App {
                             );
                         },
                     );
+                    setting_row(
+                        ui,
+                        "Fill buyers' requests paying at least",
+                        "Requests for items you have are filled for gold (never gems) only when \
+                         they pay this much of the item's value. Auto may change it.",
+                        |ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut s.request_min_pct)
+                                    .update_while_editing(false)
+                                    .range(100..=1000)
+                                    .suffix("% of value"),
+                            );
+                        },
+                    );
+                    setting_row(
+                        ui,
+                        "Keep at least",
+                        "For customers: a request is filled, and an offer put up, only with this \
+                         many of the item left after.",
+                        |ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut s.market_keep)
+                                    .update_while_editing(false)
+                                    .range(0..=1000)
+                                    .suffix(" of each item"),
+                            );
+                        },
+                    );
+                    setting_row(
+                        ui,
+                        "Price offers at",
+                        "Every free trade slot gets the stack worth most, as many as one offer \
+                         takes, for 12 hours, priced at this much of its base value (gold only; \
+                         at most 3x). Auto may change it.",
+                        |ui| {
+                            ui.add(
+                                egui::Slider::new(
+                                    &mut s.market_markup_pct,
+                                    MARKUP_MIN_PCT..=MARKUP_MAX_PCT,
+                                )
+                                .suffix("% of base value"),
+                            );
+                        },
+                    );
+                    setting_row(
+                        ui,
+                        "Buy trade slots costing up to",
+                        "With gold only (never gems), within Building's spending limits below, \
+                         and only while every slot is in use. 0 = never.",
+                        |ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut s.market_slot_max_price)
+                                    .update_while_editing(false)
+                                    .speed(10_000)
+                                    .range(0..=1_000_000_000)
+                                    .suffix(" gold"),
+                            );
+                        },
+                    );
                 });
             });
             ui.add_space(GAP);
@@ -1674,6 +1739,7 @@ impl App {
                     ("Gold per hour", rate(Metric::Gold)),
                     ("Customers per hour", rate(Metric::Customers)),
                     ("Crafts per hour", rate(Metric::Crafts)),
+                    ("Market gold per hour", rate(Metric::MarketGold)),
                     ("Time played", fmt_duration(played)),
                     ("Auto changes kept", format!("{kept} of {}", tested.len())),
                 ],
@@ -1701,6 +1767,10 @@ impl App {
         for (metric, title) in [
             (Metric::Gold, "Gold earned per hour"),
             (Metric::Customers, "Customers served per hour"),
+            (
+                Metric::MarketGold,
+                "Market gold per hour (trades collected, requests filled)",
+            ),
         ] {
             card(ui, |ui| {
                 card_title(
