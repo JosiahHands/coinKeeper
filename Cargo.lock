@@ -662,6 +662,7 @@ dependencies = [
  "core-graphics",
  "dirs",
  "eframe",
+ "egui-winit",
  "foreign-types",
  "global-hotkey",
  "image",

@@ -6,6 +6,8 @@
 pub mod bot;
 #[path = "backEnd/game.rs"]
 pub mod game;
+#[path = "shared/stats.rs"]
+pub mod stats;
 #[path = "shared/types.rs"]
 pub mod types;
 #[path = "backEnd/update.rs"]

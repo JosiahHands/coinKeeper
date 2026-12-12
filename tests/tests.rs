@@ -127,6 +127,411 @@ mod settings {
             assert!(!STOP_HOTKEYS[..i].contains(key), "{key} listed twice");
         }
     }
+
+    #[test]
+    fn reset_to_default_keeps_the_game_and_auto_choices() {
+        use coinkeeper::types::{AutoScope, Tuning};
+        let scope = AutoScope {
+            timing: false,
+            ..AutoScope::FULL
+        };
+        let mut s = Settings {
+            mode: PlayMode::Idle,
+            game_path: Some("D:/Games/ShopTitan.exe".into()),
+            setup_done: true,
+            auto_update: true,
+            surcharge_at_energy_pct: 95,
+            discount_below_energy_pct: 60,
+            use_market: false,
+            click_delay_ms: 999,
+            idle_after_secs: 900,
+            tuning: Tuning::Auto,
+            auto_every_mins: 240,
+            auto_scope: scope,
+            ..Settings::default()
+        };
+        s.reset_to_default();
+        let d = Settings::default();
+        assert_eq!(
+            (s.surcharge_at_energy_pct, s.discount_below_energy_pct),
+            (d.surcharge_at_energy_pct, d.discount_below_energy_pct)
+        );
+        assert_eq!(
+            (s.use_market, s.click_delay_ms),
+            (d.use_market, d.click_delay_ms)
+        );
+        assert_eq!(s.idle_after_secs, d.idle_after_secs);
+        assert_eq!(s.mode, PlayMode::Idle);
+        assert!(s.game_path.is_some() && s.setup_done && s.auto_update);
+        assert_eq!(
+            (s.tuning, s.auto_every_mins, s.auto_scope),
+            (Tuning::Auto, 240, scope)
+        );
+    }
+
+    #[test]
+    fn defaults_start_manual_with_full_access_for_auto() {
+        use coinkeeper::types::{AUTO_EVERY_MINS, Tuning};
+        let d = Settings::default();
+        assert_eq!(d.tuning, Tuning::Manual);
+        assert!(d.auto_scope.is_full());
+        assert!(AUTO_EVERY_MINS.contains(&d.auto_every_mins));
+        // Surcharging spends energy before a full bar wastes what comes in; discounts only as
+        // a floor, well under it.
+        assert!(d.discount_below_energy_pct < d.surcharge_at_energy_pct);
+        let old: Settings = toml::from_str("surcharge_at_energy_pct = 70").unwrap();
+        assert_eq!(old.tuning, Tuning::Manual);
+        assert!(old.auto_scope.is_full());
+    }
+}
+
+mod stats {
+    use coinkeeper::stats::{self, History, Knob, Metric, Outcome, SAMPLE_SECS};
+    use coinkeeper::types::{AutoScope, BotStats, Settings, Tuning};
+
+    #[test]
+    fn student_t_tail_matches_tables() {
+        // Cauchy (1 degree of freedom): P(T > 1) = 1/4 exactly.
+        assert!((stats::t_above(1.0, 1.0) - 0.25).abs() < 1e-9);
+        // Tables: t = 1.812 and 2.228 with 10 degrees of freedom are the 5% and 2.5% points.
+        assert!((stats::t_above(1.812, 10.0) - 0.05).abs() < 5e-4);
+        assert!((stats::t_above(2.228, 10.0) - 0.025).abs() < 5e-4);
+        assert!((stats::t_above(0.0, 7.0) - 0.5).abs() < 1e-12);
+        assert!((stats::t_above(-2.228, 10.0) - 0.975).abs() < 5e-4);
+    }
+
+    #[test]
+    fn welch_tells_a_real_gain_from_noise() {
+        let a = [100.0, 104.0, 98.0, 101.0];
+        let better = [110.0, 113.0, 108.0, 112.0];
+        let same = [99.0, 103.0, 100.0, 102.0];
+        let (_, _, p) = stats::welch(&a, &better).unwrap();
+        assert!(p < 0.001, "{p}");
+        let (_, _, p) = stats::welch(&a, &same).unwrap();
+        assert!(p > 0.2, "{p}");
+        let (_, _, p) = stats::welch(&better, &a).unwrap();
+        assert!(p > 0.99, "{p}");
+        assert!(stats::welch(&[1.0], &better).is_none());
+    }
+
+    #[test]
+    fn gold_earned_counts_rises_not_spending_or_misreads() {
+        let mut s = BotStats::default();
+        for g in [
+            30_240_000, 30_250_000, 30_250_000, 30_270_000, // +30k
+            3_027_000,  // a dropped digit: not trusted
+            30_280_000, // +10k
+            30_080_000, // 200k spent: not earned
+            30_090_000, // +10k
+        ] {
+            s.see_gold(Some(g));
+        }
+        s.see_gold(None);
+        assert_eq!(s.gold_earned, 50_000);
+        assert_eq!(s.gold, Some(30_090_000));
+        // A real big change shows twice in a row and is then believed.
+        s.see_gold(Some(40_000_000));
+        s.see_gold(Some(40_000_000));
+        s.see_gold(Some(40_010_000));
+        assert_eq!(s.gold_earned, 60_000);
+    }
+
+    /// A stand-in shop: `gold_per_hour` by the settings, give or take 15% every 10 s.
+    struct Shop {
+        stats: BotStats,
+        now: u64,
+        seed: u64,
+    }
+
+    impl Shop {
+        fn new() -> Self {
+            Self {
+                stats: BotStats::default(),
+                now: 1_800_000_000,
+                seed: 7,
+            }
+        }
+
+        fn noise(&mut self) -> f64 {
+            self.seed = self
+                .seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.seed >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0
+        }
+
+        fn play(
+            &mut self,
+            h: &mut History,
+            s: &mut Settings,
+            secs: u64,
+            gold_per_hour: impl Fn(&Settings) -> f64,
+        ) {
+            for _ in 0..secs / 10 {
+                self.now += 10;
+                self.stats.session_secs += 10;
+                let rate = gold_per_hour(s) * (1.0 + 0.15 * self.noise());
+                self.stats.gold_earned += (rate * 10.0 / 3600.0) as u64;
+                self.stats.customers_served += 1;
+                h.tick(self.now, &self.stats, true, s);
+            }
+        }
+    }
+
+    /// Best at surcharging from 20% energy; nothing else matters.
+    fn by_surcharge(s: &Settings) -> f64 {
+        let off = (f64::from(s.surcharge_at_energy_pct) - 20.0) / 100.0;
+        1_000_000.0 * (1.0 - 5.0 * off * off)
+    }
+
+    fn auto() -> Settings {
+        Settings {
+            tuning: Tuning::Auto,
+            ..Settings::default()
+        }
+    }
+
+    #[test]
+    fn manual_records_stats_and_never_changes_a_setting() {
+        let mut h = History::default();
+        let mut s = Settings::default();
+        let mut shop = Shop::new();
+        shop.play(&mut h, &mut s, 3 * 3600, by_surcharge);
+        assert_eq!(s, Settings::default());
+        assert!(h.changes.is_empty() && h.test.is_none());
+        // One sample per 5 minutes of play (the first look starts the first one).
+        assert_eq!(h.samples.len() as u64, 3 * 3600 / SAMPLE_SECS - 1);
+        assert!(h.samples.iter().all(|x| x.secs == SAMPLE_SECS && !x.auto));
+        let gph = h.rate(Metric::Gold, 0, shop.now).unwrap();
+        let want = by_surcharge(&s);
+        assert!((gph - want).abs() < want * 0.05, "{gph} vs {want}");
+        let cph = h.rate(Metric::Customers, 0, shop.now).unwrap();
+        assert!((cph - 360.0).abs() < 1.0, "{cph}");
+    }
+
+    #[test]
+    fn auto_finds_the_better_setting_and_keeps_only_real_gains() {
+        let mut h = History::default();
+        let mut s = Settings {
+            auto_scope: AutoScope {
+                market: false,
+                timing: false,
+                ..AutoScope::FULL
+            },
+            ..auto()
+        };
+        let mut shop = Shop::new();
+        shop.play(&mut h, &mut s, 16 * 3600, by_surcharge);
+        assert_eq!(s.surcharge_at_energy_pct, 20, "{:#?}", h.changes);
+        let kept: Vec<_> = h
+            .changes
+            .iter()
+            .filter(|c| c.outcome == Outcome::Kept)
+            .collect();
+        assert!(
+            kept.iter()
+                .any(|c| c.knob == Knob::Surcharge && (c.from, c.to) == (40, 30)),
+            "{:#?}",
+            h.changes
+        );
+        for c in &kept {
+            assert!(
+                c.gain.unwrap() > 0.0 && c.p.unwrap() < stats::SIGNIFICANCE,
+                "{c:?}"
+            );
+        }
+        // Discounts make no difference here: changes to them aren't kept (at the 5% level,
+        // allow one fluke).
+        let discount_kept = kept.iter().filter(|c| c.knob == Knob::Discount).count();
+        assert!(discount_kept <= 1, "{:#?}", h.changes);
+        // Only what Auto may change changed.
+        let d = Settings::default();
+        assert_eq!(
+            (s.click_delay_ms, s.use_market),
+            (d.click_delay_ms, d.use_market)
+        );
+        assert_eq!(
+            (s.tick_ms, s.click_jitter_ms),
+            (d.tick_ms, d.click_jitter_ms)
+        );
+    }
+
+    #[test]
+    fn auto_stays_inside_its_scope() {
+        let mut h = History::default();
+        let mut s = Settings {
+            auto_scope: AutoScope {
+                selling: false,
+                market: false,
+                building: false,
+                timing: true,
+            },
+            ..auto()
+        };
+        let mut shop = Shop::new();
+        shop.stats.shop_level = Some(30);
+        shop.play(&mut h, &mut s, 6 * 3600, |s| {
+            1_000_000.0 - s.click_delay_ms as f64 * 2_000.0
+        });
+        assert!(!h.changes.is_empty());
+        assert!(h.changes.iter().all(|c| c.knob == Knob::ClickDelay));
+        let d = Settings::default();
+        assert_eq!(
+            (
+                s.surcharge_at_energy_pct,
+                s.discount_below_energy_pct,
+                s.use_market
+            ),
+            (
+                d.surcharge_at_energy_pct,
+                d.discount_below_energy_pct,
+                d.use_market
+            )
+        );
+        assert!(s.click_delay_ms < d.click_delay_ms, "{}", s.click_delay_ms);
+        assert!(s.click_delay_ms >= 80);
+    }
+
+    #[test]
+    fn auto_tunes_the_building_budget_only_when_building_is_left_to_it() {
+        use coinkeeper::types::BuildMode;
+        let only_building = AutoScope {
+            selling: false,
+            market: false,
+            timing: false,
+            building: true,
+        };
+        // Building left to Auto: a bigger budget that earns more is kept.
+        let mut h = History::default();
+        let mut s = Settings {
+            auto_scope: only_building,
+            build_mode: BuildMode::Auto,
+            ..auto()
+        };
+        let mut shop = Shop::new();
+        shop.play(&mut h, &mut s, 6 * 3600, |s| {
+            1_000_000.0 + s.build_max_pct as f64 * 20_000.0
+        });
+        assert!(!h.changes.is_empty());
+        assert!(h.changes.iter().all(|c| c.knob == Knob::BuildBudget));
+        assert!(s.build_max_pct > 10, "{}", s.build_max_pct);
+        assert!(s.build_max_pct <= 30);
+        // Building as the user set it: left alone.
+        let mut h = History::default();
+        let mut s = Settings {
+            auto_scope: only_building,
+            ..auto()
+        };
+        shop.play(&mut h, &mut s, 6 * 3600, |s| {
+            1_000_000.0 + s.build_max_pct as f64 * 20_000.0
+        });
+        assert!(h.changes.is_empty());
+        assert_eq!(s.build_max_pct, Settings::default().build_max_pct);
+    }
+
+    #[test]
+    fn a_change_that_earns_much_less_is_put_back_early() {
+        let mut h = History::default();
+        let mut s = auto();
+        let mut shop = Shop::new();
+        // Surcharging from 30% instead of 40% would halve the gold.
+        let rate = |s: &Settings| {
+            if s.surcharge_at_energy_pct < 40 {
+                300_000.0
+            } else {
+                1_000_000.0
+            }
+        };
+        shop.play(&mut h, &mut s, 3600, rate);
+        let first = &h.changes[0];
+        assert_eq!(
+            (first.knob, first.from, first.to),
+            (Knob::Surcharge, 40, 30)
+        );
+        assert_eq!(first.outcome, Outcome::Reverted, "{first:?}");
+        assert!(first.note.contains("early"), "{first:?}");
+        assert_eq!(s.surcharge_at_energy_pct, 40);
+    }
+
+    #[test]
+    fn a_setting_changed_by_hand_ends_its_test_and_stands() {
+        let mut h = History::default();
+        let mut s = auto();
+        let mut shop = Shop::new();
+        shop.play(&mut h, &mut s, 400, by_surcharge);
+        let t = h.test.clone().expect("a test running");
+        assert_eq!(t.knob, Knob::Surcharge);
+        s.surcharge_at_energy_pct = 77;
+        shop.play(&mut h, &mut s, 10, by_surcharge);
+        assert_eq!(s.surcharge_at_energy_pct, 77);
+        let c = &h.changes[0];
+        assert_eq!(c.outcome, Outcome::Stopped);
+        assert!(c.note.contains("by hand"), "{c:?}");
+    }
+
+    #[test]
+    fn turning_auto_off_or_stopping_puts_the_setting_back() {
+        let mut h = History::default();
+        let mut s = auto();
+        let mut shop = Shop::new();
+        // The first block of a test plays the current value; the second the change.
+        shop.play(&mut h, &mut s, 120 + 450 + 100, by_surcharge);
+        assert_eq!(s.surcharge_at_energy_pct, 30);
+        // Stopping the bot: back to 40 until it plays again, and the last minutes are kept.
+        let samples = h.samples.len();
+        assert!(h.end_session(shop.now, &shop.stats, &mut s));
+        assert_eq!(s.surcharge_at_energy_pct, 40);
+        assert_eq!(h.samples.len(), samples + 1);
+        assert!(h.test.is_some());
+        // A new session picks the test up again; turning Auto off ends it at 40.
+        shop.stats = BotStats::default();
+        shop.play(&mut h, &mut s, 200, by_surcharge);
+        s.tuning = Tuning::Manual;
+        shop.play(&mut h, &mut s, 10, by_surcharge);
+        assert_eq!(s.surcharge_at_energy_pct, 40);
+        assert!(h.test.is_none());
+        assert_eq!(h.changes[0].outcome, Outcome::Stopped);
+    }
+
+    #[test]
+    fn history_survives_a_restart_and_puts_an_unfinished_test_back() {
+        let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("history-test.json");
+        let _ = std::fs::remove_file(&path);
+        let mut h = History::load_from(path.clone());
+        let mut s = auto();
+        let mut shop = Shop::new();
+        shop.play(&mut h, &mut s, 120 + 450 + 600, by_surcharge);
+        assert_eq!(s.surcharge_at_energy_pct, 30);
+        // The app closes in the middle of the test (settings saved as they were).
+        let mut again = History::load_from(path.clone());
+        assert_eq!(again.samples, h.samples);
+        assert_eq!(again.changes, h.changes);
+        assert!(again.recover(&mut s));
+        assert_eq!(s.surcharge_at_energy_pct, 40);
+        assert_eq!(again.test.as_ref().map(|t| t.blocks.len()), Some(2));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn charts_bucket_play_by_time() {
+        let mut h = History::default();
+        let mut s = Settings::default();
+        let mut shop = Shop::new();
+        let start = shop.now;
+        shop.play(&mut h, &mut s, 2 * 3600, |_| 600_000.0);
+        let series = h.series(Metric::Gold, start, shop.now, 3600);
+        assert_eq!(series.len(), 2, "{series:?}");
+        assert_eq!(series[0].0, start);
+        assert_eq!(series[1].0, start + 3600);
+        for (_, v) in &series {
+            assert!((v - 600_000.0).abs() < 600_000.0 * 0.05, "{v}");
+        }
+        assert!(
+            h.series(Metric::Gold, shop.now, shop.now + 10, 60)
+                .is_empty()
+        );
+        assert_eq!(h.played_secs(start, shop.now), 2 * 3600 - SAMPLE_SECS);
+    }
 }
 
 mod game {
@@ -221,7 +626,37 @@ mod game {
 mod update {
 
     use coinkeeper::types::BotStatus;
-    use coinkeeper::update::{self, asset_name, is_newer, parse_release};
+    use coinkeeper::update::{self, Note, asset_name, is_newer, parse_release};
+
+    #[test]
+    fn release_notes_show_what_changed_in_plain_words() {
+        // The body CI publishes (v0.2.2's), install instructions first.
+        let body = "**Install:** download the file for your system and open it -\n\
+            `coinKeeper-windows-x86_64-setup.exe` (Windows) - or run one line:\n\n\
+            ```sh\ncurl -fsSL https://example.com/install.sh | sh\n```\n\n\
+            Already installed? coinKeeper updates itself from inside the app.\n\n\n\
+            ## What's Changed\n\
+            * v0.2.2: stop getting **stuck** on a large HUD by @someone in https://github.com/x/y/pull/5\n\
+            - See [the guide](https://example.com/guide) for `more`\n\n\n\
+            **Full Changelog**: https://github.com/x/y/compare/v0.2.1...v0.2.2";
+        assert_eq!(
+            update::release_notes(body),
+            vec![
+                Note::Heading("What's Changed".into()),
+                Note::Bullet("v0.2.2: stop getting stuck on a large HUD".into()),
+                Note::Bullet("See the guide for more".into()),
+            ]
+        );
+        // Notes without that heading are shown whole.
+        assert_eq!(
+            update::release_notes("# Big one\nFaster [reads](u).\n"),
+            vec![
+                Note::Heading("Big one".into()),
+                Note::Text("Faster reads.".into())
+            ]
+        );
+        assert!(update::release_notes("").is_empty());
+    }
 
     #[test]
     fn version_comparison() {
@@ -1297,6 +1732,44 @@ mod bot {
     }
 
     #[test]
+    fn notices_a_price_button_greying_out() {
+        // Discounting greys out Discount and Surcharge: too little for the thumbnail, plain in
+        // the pixels right around the click; nothing changes around Sell.
+        use coinkeeper::bot::Patch;
+        let as_frame = |img: &Image| Frame {
+            width: img.w,
+            height: img.h,
+            rgba: img
+                .px
+                .iter()
+                .flat_map(|p| [p[0], p[1], p[2], 255])
+                .collect(),
+        };
+        let before = as_frame(&fixture("sell_1280x673"));
+        let after = as_frame(&fixture("sell_discounted_1280x673"));
+        let r = read("sell_1280x673.png");
+        let frac = |b: Button| {
+            let at = r.button(b).unwrap();
+            (at.0 as f32 / r.size.0 as f32, at.1 as f32 / r.size.1 as f32)
+        };
+        for b in [Button::Discount, Button::Surcharge] {
+            let at = frac(b);
+            assert!(
+                !Thumb::new(&after).reacted(&Thumb::new(&before), at),
+                "{b:?}"
+            );
+            let change = Patch::new(&after, at).change(&Patch::new(&before, at));
+            assert!(change >= Patch::REACTED, "{b:?}: {change}");
+        }
+        let at = frac(Button::Sell);
+        assert!(Patch::new(&after, at).change(&Patch::new(&before, at)) < Patch::REACTED);
+        assert_eq!(
+            Patch::new(&before, at).change(&Patch::new(&before, at)),
+            0.0
+        );
+    }
+
+    #[test]
     fn a_reaction_allows_clicking_the_same_spot_again() {
         // The next line of a dialog is tapped as soon as the game showed the previous one.
         let r = read("dialog_1280x673.png");
@@ -1678,6 +2151,30 @@ mod bot {
         ] {
             assert!(read(name).more.is_none(), "{name}");
         }
+    }
+
+    #[test]
+    fn taps_the_middle_of_a_letterboxed_scene() {
+        // "Click to open the gift!": black bars, the gift between them, no text box. Tapping
+        // the bar above does nothing; the gift opens from the middle.
+        let mut img = Image {
+            w: 960,
+            h: 540,
+            px: vec![[120, 60, 40]; 960 * 540],
+        };
+        for y in (0..51).chain(472..540) {
+            for x in 0..960 {
+                img.px[(y * 960 + x) as usize] = [0, 0, 0];
+            }
+        }
+        assert_eq!(vision::story_box(&img), Some((480, 270)));
+        // A screen fading to black is no scene.
+        let black = Image {
+            w: 960,
+            h: 540,
+            px: vec![[0, 0, 0]; 960 * 540],
+        };
+        assert_eq!(vision::story_box(&black), None);
     }
 
     #[test]
@@ -2366,6 +2863,28 @@ mod bot {
     }
 
     #[test]
+    fn the_quick_shop_check_never_misses_the_shop() {
+        // Looking for the shop at another HUD size, the bot first checks only for its bottom
+        // bar: wherever a whole read finds the shop, so does that check.
+        let lib = Library::get();
+        let names = SCREENS
+            .iter()
+            .map(|s| s.0)
+            .chain(PIECES.iter().map(|p| p.0));
+        for name in names {
+            for hud in vision::HUD_SIZES {
+                let c = Canvas::with_hud(fixture(name), hud);
+                if lib.read(&c).shop {
+                    assert!(lib.shop_bar(&c), "{name} at {hud}");
+                }
+            }
+        }
+        let big = Canvas::with_hud(fixture("shop_big_hud_960x540"), vision::HUD_SIZES[1]);
+        assert!(lib.shop_bar(&big));
+        assert!(!lib.shop_bar(&Canvas::new(fixture("shop_big_hud_960x540"))));
+    }
+
+    #[test]
     fn gift_confirm_counts_only_under_its_title() {
         // Green buttons elsewhere are never taken for the gift's Confirm.
         let names = SCREENS
@@ -2834,6 +3353,8 @@ mod live_settings {
         /// `game_path` of every look for the game.
         found: Vec<Option<PathBuf>>,
         launches: u32,
+        /// For every press, how long its screen had been showing.
+        since_shown: Vec<Duration>,
         closes: u32,
     }
 
@@ -2851,9 +3372,11 @@ mod live_settings {
         open: AtomicBool,
         /// Launching opens the window again.
         opens: AtomicBool,
-        /// Every other frame is a little brighter (an animation).
+        /// The picture gets a little brighter and darker every millisecond (an animation).
         flicker: AtomicBool,
         user_idle: Mutex<Duration>,
+        /// A new frame at most this often, like a real game's frame rate (zero: at once).
+        frame_gap: Mutex<Duration>,
     }
 
     #[derive(Clone)]
@@ -2875,6 +3398,7 @@ mod live_settings {
                 opens: AtomicBool::new(true),
                 flicker: AtomicBool::new(false),
                 user_idle: Mutex::new(Duration::MAX),
+                frame_gap: Mutex::new(Duration::ZERO),
             }))
         }
 
@@ -2925,7 +3449,8 @@ mod live_settings {
                 fake: self.0.clone(),
                 mode,
                 blank_until: None,
-                frames: 0,
+                shown_at: Instant::now(),
+                last_frame: None,
             })
         }
 
@@ -2947,7 +3472,9 @@ mod live_settings {
         fake: Arc<Fake>,
         mode: PlayMode,
         blank_until: Option<Instant>,
-        frames: u64,
+        /// When the screen showing now appeared (after the blank following a press).
+        shown_at: Instant,
+        last_frame: Option<Instant>,
     }
 
     impl GameWindow for FakeWindow {
@@ -2959,7 +3486,15 @@ mod live_settings {
             if !self.is_open() {
                 return Err("closed".into());
             }
-            self.frames += 1;
+            // Wait for the next frame, as capturing a real window does.
+            let gap = *self.fake.frame_gap.lock().unwrap();
+            if let Some(due) = self.last_frame.map(|t| t + gap) {
+                let now = Instant::now();
+                if due > now {
+                    std::thread::sleep(due - now);
+                }
+            }
+            self.last_frame = Some(Instant::now());
             let screens = &self.fake.screens;
             let s = &screens[self.fake.shown.load(Ordering::SeqCst) % screens.len()];
             let mut rgba = if self.blank_until.is_some_and(|t| Instant::now() < t) {
@@ -2967,8 +3502,15 @@ mod live_settings {
             } else {
                 s.rgba.clone()
             };
-            if self.fake.flicker.load(Ordering::SeqCst) && self.frames.is_multiple_of(2) {
-                rgba.iter_mut().for_each(|v| *v = v.saturating_add(10));
+            if self.fake.flicker.load(Ordering::SeqCst) {
+                // Brightness moves with time, not with each capture, like a real game: extra
+                // looks (the live view's) don't change what the bot's next look sees.
+                let ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis();
+                let lift = (ms % 10) as u8 + 1;
+                rgba.iter_mut().for_each(|v| *v = v.saturating_add(lift));
             }
             Ok(Frame {
                 width: s.width,
@@ -3010,11 +3552,75 @@ mod live_settings {
             if cancel() {
                 return Err(screen::CLICK_CANCELLED_ERR.into());
             }
-            fake.seen.lock().unwrap().clicks.push(self.mode);
+            let shown = self.shown_at.elapsed();
+            let mut seen = fake.seen.lock().unwrap();
+            seen.clicks.push(self.mode);
+            seen.since_shown.push(shown);
+            drop(seen);
             fake.shown.fetch_add(1, Ordering::SeqCst);
             self.blank_until = Some(Instant::now() + Duration::from_millis(300));
+            self.shown_at = Instant::now() + Duration::from_millis(300);
             Ok(())
         }
+    }
+
+    /// Live-view pictures handed to the GUI while the bot serves customers in a game that
+    /// animates at 60 frames a second: (pictures per second, median gap, 95th-percentile gap,
+    /// longest gap), gaps in ms.
+    fn live_view_pace(secs: u64) -> (f64, u128, u128, u128) {
+        let fake = FakeGame::script(&["sell_1280x673", "craft_running_1280x673"]);
+        fake.0.flicker.store(true, Ordering::SeqCst);
+        *fake.0.frame_gap.lock().unwrap() = Duration::from_millis(16);
+        let bot = Bot::start_with(
+            Settings {
+                stuck_restart_secs: 0,
+                ..Settings::default()
+            },
+            fake.clone(),
+        );
+        let times = Arc::new(Mutex::new(Vec::<Instant>::new()));
+        let t = times.clone();
+        bot.on_preview(move || t.lock().unwrap().push(Instant::now()));
+        std::thread::sleep(Duration::from_secs(secs));
+        let st = bot.stats();
+        println!(
+            "bot: {:.1} looks/s, {:.0} ms each, {} clicks",
+            st.fps, st.frame_ms, st.clicks
+        );
+        bot.stop();
+        let times = times.lock().unwrap().clone();
+        // From the first picture on (the bot starting up doesn't count).
+        let mut gaps: Vec<u128> = times
+            .windows(2)
+            .map(|w| (w[1] - w[0]).as_millis())
+            .collect();
+        gaps.sort_unstable();
+        let at = |q: f64| gaps[((gaps.len() - 1) as f64 * q) as usize];
+        let span = (*times.last().unwrap() - times[0]).as_secs_f64();
+        (
+            (times.len() - 1) as f64 / span,
+            at(0.5),
+            at(0.95),
+            *gaps.last().unwrap(),
+        )
+    }
+
+    #[test]
+    fn live_view_keeps_moving_while_the_bot_works() {
+        // Fresh pictures while the bot reads, waits for a click to land and so on: not only
+        // once it settles on a decision (that was under 2 a second, with gaps near 1 s).
+        let (fps, _, _, max) = live_view_pace(4);
+        assert!(fps >= 5.0, "{fps:.1} pictures/s");
+        assert!(max < 1_000, "a {max} ms gap");
+    }
+
+    #[test]
+    #[ignore = "a measurement: run with --ignored --nocapture"]
+    fn measure_live_view_pace() {
+        let (fps, median, p95, max) = live_view_pace(10);
+        println!(
+            "live view: {fps:.1} pictures/s, gaps median {median} ms, 95% {p95} ms, max {max} ms"
+        );
     }
 
     /// Settings that click as fast as the game reacts and never restart the game.
@@ -3153,6 +3759,23 @@ mod live_settings {
             bot.log()
         );
         bot.stop();
+    }
+
+    #[test]
+    fn lets_a_dialog_finish_opening_before_pressing() {
+        // A dialog ignores taps while it opens: each press waits for its screen to have held
+        // still a moment (the bot's own reads are far quicker than that).
+        let fake = FakeGame::showing("sell_1280x673");
+        let bot = Bot::start_with(quick(), fake.clone());
+        wait_for("three presses", || fake.seen().since_shown.len() >= 3);
+        bot.stop();
+        for shown in fake.seen().since_shown {
+            // (The settle time, then the stand-in's moment before a press lands.)
+            assert!(
+                shown >= Duration::from_millis(340),
+                "pressed after {shown:?}"
+            );
+        }
     }
 
     #[test]
@@ -4822,6 +5445,37 @@ mod live_view {
         );
         assert!(w.abs_diff(31) <= 1 && h.abs_diff(20) <= 1, "box {w}x{h}");
         // Red inside the box, dark just outside it: the picture under the box is the thing.
+        assert_eq!(pixel(&p, x + w / 2, y + h / 2), RED);
+        assert_eq!(pixel(&p, x.saturating_sub(3), y + h / 2), DARK);
+        assert_eq!(pixel(&p, x + w + 2, y + h / 2), DARK);
+    }
+
+    #[test]
+    fn a_captured_frame_shows_with_the_boxes_of_its_look() {
+        // The game at 1920x1080; the look that found the square read it at 960x540.
+        let (fw, fh) = (1920u32, 1080u32);
+        let mut rgba = vec![0u8; (fw * fh * 4) as usize];
+        for y in 0..fh {
+            for x in 0..fw {
+                let red = (602..726).contains(&x) && (398..480).contains(&y);
+                let c = if red { RED } else { DARK };
+                let i = ((y * fw + x) * 4) as usize;
+                rgba[i..i + 4].copy_from_slice(&[c[0], c[1], c[2], 255]);
+            }
+        }
+        let frame = coinkeeper::game::screen::Frame {
+            width: fw,
+            height: fh,
+            rgba,
+        };
+        let seen = vec![("Thing".to_string(), Rect::new(301, 199, 62, 41))];
+        let p = coinkeeper::bot::frame_preview(3, &frame, &seen, (960, 540));
+        assert_eq!((p.frame_id, p.width, p.height), (3, 480, 270));
+        let [x, y, w, h] = p.boxes[0].1;
+        assert!(
+            x.abs_diff(150) <= 1 && y.abs_diff(99) <= 1,
+            "box at {x},{y}"
+        );
         assert_eq!(pixel(&p, x + w / 2, y + h / 2), RED);
         assert_eq!(pixel(&p, x.saturating_sub(3), y + h / 2), DARK);
         assert_eq!(pixel(&p, x + w + 2, y + h / 2), DARK);

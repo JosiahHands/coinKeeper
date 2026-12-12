@@ -210,6 +210,65 @@ pub fn parse_release(json: &str) -> Result<Release, String> {
     })
 }
 
+/// A line of release notes, as the app shows them.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Note {
+    Heading(String),
+    Bullet(String),
+    Text(String),
+}
+
+/// What changed in a release, from its notes (GitHub markdown) as plain lines. The install
+/// instructions above "What's Changed" are left out (the app updates itself), and so are code
+/// blocks, the "Full Changelog" link, and the "by @user in <link>" after each change.
+pub fn release_notes(body: &str) -> Vec<Note> {
+    let start = body.lines().position(|l| {
+        l.trim_start_matches('#')
+            .trim()
+            .eq_ignore_ascii_case("what's changed")
+    });
+    let mut out = Vec::new();
+    let mut code = false;
+    for line in body.lines().skip(start.unwrap_or(0)) {
+        let t = line.trim();
+        if t.starts_with("```") {
+            code = !code;
+            continue;
+        }
+        if code || t.is_empty() || t.starts_with("**Full Changelog**") {
+            continue;
+        }
+        let note = if t.starts_with('#') {
+            Note::Heading(plain(t.trim_start_matches('#')))
+        } else if let Some(b) = t.strip_prefix("* ").or_else(|| t.strip_prefix("- ")) {
+            let b = b.rfind(" by @").map_or(b, |i| &b[..i]);
+            Note::Bullet(plain(b))
+        } else {
+            Note::Text(plain(t))
+        };
+        out.push(note);
+    }
+    out
+}
+
+/// Markdown `s` as plain text: no bold or code marks, `[text](link)` as its text.
+fn plain(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s.trim();
+    while let Some(open) = rest.find('[') {
+        let link = rest[open..].find("](").and_then(|mid| {
+            let close = rest[open + mid..].find(')')?;
+            Some((open + mid, open + mid + close))
+        });
+        let Some((mid, close)) = link else { break };
+        out.push_str(&rest[..open]);
+        out.push_str(&rest[open + 1..mid]);
+        rest = &rest[close + 1..];
+    }
+    out.push_str(rest);
+    out.replace("**", "").replace('`', "").trim().to_string()
+}
+
 /// The lowercase hex SHA-256 listed for `file` in `sha256sum` output (`<hash>  <name>`).
 pub fn expected_sha256(sums: &str, file: &str) -> Option<String> {
     sums.lines().find_map(|line| {
