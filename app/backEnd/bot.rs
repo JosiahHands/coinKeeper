@@ -2011,6 +2011,11 @@ const MARKET_EVERY: Duration = Duration::from_secs(15 * 60);
 /// Buyers' requests opened per look at them (the tab shows six), and the longest a look lasts.
 const REQUESTS_PER_LOOK: usize = 6;
 const REQUESTS_TRIP_MAX: Duration = Duration::from_secs(3 * 60);
+/// A buyer's request whose numbers haven't read for this long is closed as unreadable. Until
+/// then it is waited on: its dialog sliding in, or out after a fill (Gold Gain goes first).
+const REQUEST_READ_MAX: Duration = Duration::from_secs(3);
+/// Unread requests seen further apart than this are different dialogs (or showings).
+const REQUEST_UNREAD_GAP: Duration = Duration::from_secs(1);
 /// Go to the city (buildings, quests, market) at most this often while the shop is quiet.
 const CITY_EVERY: Duration = Duration::from_secs(5 * 60);
 /// After an attempt to start a quest that didn't get one going (no heroes free), wait this
@@ -2364,6 +2369,9 @@ struct Try {
     /// Gold it brings from the market, as read when it was decided on (a finished trade's
     /// amount, a request's Gold Gain).
     market_gold: Option<u64>,
+    /// The build it pays for (an `Upgrade`, `Expand` or `BuySlot` click): its gold counts as
+    /// spent once it went through.
+    spend: Option<Spend>,
 }
 
 impl Try {
@@ -2464,6 +2472,8 @@ pub struct Brain {
     /// way, and the gold a market click just brought in ([`Brain::take_market_gold`]).
     requests_next: Option<Instant>,
     requests: Option<RequestLook>,
+    /// An open request whose numbers don't read: first and last seen so (see [`REQUEST_READ_MAX`]).
+    request_unread: Option<(Instant, Instant)>,
     market_earned: Option<u64>,
 }
 
@@ -2544,6 +2554,7 @@ impl Brain {
             slot_next: None,
             requests_next: None,
             requests: None,
+            request_unread: None,
             market_earned: None,
         }
     }
@@ -2839,7 +2850,7 @@ impl Brain {
             self.next_customer();
         }
         if matches!(a.intent, Intent::Upgrade | Intent::Expand | Intent::BuySlot) {
-            self.spent = self.spending.take().map(|s| s.price);
+            self.spent = a.spend.map(|s| s.price);
         }
         if a.intent == Intent::FillRequest
             && let Some(look) = self.requests.as_mut()
@@ -2936,6 +2947,7 @@ impl Brain {
                     Intent::FillRequest => r.request.and_then(|q| q.gain),
                     _ => None,
                 },
+                spend: self.spending,
             }),
             Action::Wait(_) => None,
         };
@@ -2954,6 +2966,9 @@ impl Brain {
         self.listing_undo = None;
         self.unask_request();
         self.armed = None;
+        // A build's price and gold are checked again before its own press only: whatever is
+        // decided next (closing the dialog after the purchase...) isn't held to them.
+        self.spending = None;
         self.recent
             .retain(|&(_, t)| now.duration_since(t) < CLICK_COOLDOWN);
         let click = |at, why: &str, intent| Action::Click {
@@ -3741,12 +3756,31 @@ impl Brain {
         // A request is open: fill it, or close it.
         if let Some(deal) = r.request {
             let close = r.button(Button::Close)?;
-            let verdict = match (deal.gain, deal.value, deal.stock) {
-                (Some(gain), Some(value), Some(stock)) => self
+            let read = match (deal.gain, deal.value, deal.stock) {
+                (Some(gain), Some(value), Some(stock)) => Some((gain, value, stock)),
+                _ => None,
+            };
+            // Numbers that don't read yet: the dialog sliding in, or out after a fill (its
+            // Gold Gain gone before its title). Wait for them; only a request that stays
+            // unreadable is closed as such.
+            if read.is_none() {
+                let first = match self.request_unread {
+                    Some((first, last)) if now.duration_since(last) < REQUEST_UNREAD_GAP => first,
+                    _ => now,
+                };
+                self.request_unread = Some((first, now));
+                if now.duration_since(first) < REQUEST_READ_MAX {
+                    return Some(Action::Wait("Waiting for the request to read".into()));
+                }
+            } else {
+                self.request_unread = None;
+            }
+            let verdict = match read {
+                Some((gain, value, stock)) => self
                     .settings
                     .request_worth(gain, value, stock)
                     .map(|()| (gain, value)),
-                _ => Err("its numbers can't be read".into()),
+                None => Err("its numbers can't be read".into()),
             };
             if let Ok((gain, value)) = verdict
                 && self.requests.is_some()
@@ -3769,6 +3803,7 @@ impl Brain {
             };
             return click(close, why, Intent::Close);
         }
+        self.request_unread = None;
         let due = self.requests_next.is_none_or(|t| now >= t) && self.market_allowed(r);
         if r.requests_tab {
             // (The market opens on the tab it was left on.)
@@ -5181,7 +5216,7 @@ pub mod vision {
         /// Back out of a selected piece of furniture (red "Back" bottom right).
         Back,
         /// Dismiss a reward screen: green "Continue" ("Champion Coins Received!") or "OK"
-        /// ("ITEM RECEIVED!" after a gift).
+        /// ("ITEM RECEIVED!" after a gift, the Collection Book's "PAGE UNLOCKED").
         Continue,
         /// Collect a finished craft.
         CollectCraft,
@@ -5601,6 +5636,9 @@ pub mod vision {
         ("slot_gold", 143, 1293, 60, 14),
         // The market's "Your Listings" tab while another tab shows (its signpost icon).
         ("market_listings_tab", 204, 1293, 22, 20),
+        // The Collection Book's "PAGE UNLOCKED" (large HUD): its title and its green OK.
+        ("page_title", 0, 1313, 174, 27),
+        ("page_ok", 175, 1313, 106, 26),
     ];
 
     /// Text templates and what they say: the characters the text reader knows.
@@ -5759,6 +5797,10 @@ pub mod vision {
         gift_title: Ui,
         /// "MASTERPIECE!" over a craft that came out better.
         masterpiece_title: Ui,
+        /// The Collection Book's "PAGE UNLOCKED", and its green OK (reported as
+        /// [`Button::Continue`] only under that title; "Open Collection Book" beside it never).
+        page_title: Ui,
+        page_ok: Ui,
         /// Building: the kind labels under a piece's name in its upgrade dialog, the "Expand
         /// Shop" and "Furniture Upgrade" titles, "UPGRADE FINISHED!", and "COMPLETE" over a
         /// finished piece (world-sized, so looked for in the world plane).
@@ -6167,6 +6209,8 @@ pub mod vision {
                 warn_title: Ui::new(&["warn_title"], true, Zone::Middle, 0.85),
                 gift_title: Ui::new(&["gift_choose"], false, Zone::Center, 0.85),
                 masterpiece_title: Ui::new(&["masterpiece_title"], true, Zone::AboveBar, 0.85),
+                page_title: Ui::new(&["page_title"], false, Zone::AboveBar, 0.85),
+                page_ok: Ui::new(&["page_ok"], true, Zone::Bottom, 0.85).hint(is_bar_green),
                 furniture_kinds: [
                     (Furniture::Rack, "cat_rack"),
                     (Furniture::Storage, "cat_storage"),
@@ -6258,7 +6302,7 @@ pub mod vision {
             let (title, warning, picker) = (OnceLock::new(), OnceLock::new(), OnceLock::new());
             let (gift, masterpiece, pet) = (OnceLock::new(), OnceLock::new(), OnceLock::new());
             let (expand, busy, finished) = (OnceLock::new(), OnceLock::new(), OnceLock::new());
-            let slot_title = OnceLock::new();
+            let (slot_title, page) = (OnceLock::new(), OnceLock::new());
             let (kind, complete) = (OnceLock::new(), OnceLock::new());
             let (energy, level) = (OnceLock::new(), OnceLock::new());
             let (gold, gems) = (OnceLock::new(), OnceLock::new());
@@ -6304,6 +6348,10 @@ pub mod vision {
             }
             jobs.push(Box::new(|| {
                 let _ = more.set(self.more.find(c).map(|m| m.rect.center()));
+            }));
+            jobs.push(Box::new(|| {
+                let ok = self.page_title.find(c).and_then(|_| self.page_ok.click(c));
+                let _ = page.set(ok);
             }));
             for (ui, slot) in [
                 (&self.market_title, &market),
@@ -6459,6 +6507,12 @@ pub mod vision {
             {
                 r.buttons.retain(|(b, _)| *b != Button::Retry);
                 r.seen.retain(|(l, _)| l != "Retry");
+            }
+            // "PAGE UNLOCKED" (the Collection Book): its green OK dismisses it. (Never "Open
+            // Collection Book" beside it, which leaves for the book.)
+            if let Some((at, rect)) = page.into_inner().flatten() {
+                r.buttons.push((Button::Continue, at));
+                r.seen.push(("Continue".into(), rect));
             }
             // The city view itself (its bottom bar, nothing over it): finished upgrades.
             let city = r.button(Button::Shop).is_some() && r.button(Button::Market).is_some();

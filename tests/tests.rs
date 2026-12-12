@@ -1277,6 +1277,9 @@ mod bot {
     //! - quest_complete_big_hud_960x540: "QUEST COMPLETE!" (Aurora Caves Easy) with the free
     //!   purple Collect and the crowned gold "Collect All" (a paid perk, never pressed), in one
     //!   piece. Unrecognized in v0.4.0 betas, so the game was restarted.
+    //! - page_unlocked_big_hud_960x540: the Collection Book's "PAGE UNLOCKED" (a Studded Armor
+    //!   page) with "Open Collection Book" (never pressed) and the green OK, in two pieces: the
+    //!   title and the buttons. Unrecognized in v0.4.0.
 
     use coinkeeper::bot::vision::{
         self, Bubble, BubbleKind, Button, Canvas, Dir, Image, Library, OfferForm, OfferStep,
@@ -1445,6 +1448,9 @@ mod bot {
         ("offer_summary_big_hud_960x540", 40855, 243, 54, 477, 450),
         // A finished quest's loot at the large HUD: title, rewards and both Collect buttons.
         ("quest_complete_big_hud_960x540", 41305, 240, 40, 480, 495),
+        // The Collection Book's "PAGE UNLOCKED" at the large HUD: its title, and its buttons.
+        ("page_unlocked_big_hud_960x540", 41800, 320, 30, 320, 80),
+        ("page_unlocked_big_hud_960x540", 41880, 270, 450, 420, 85),
     ];
 
     pub(super) fn fixture(name: &str) -> Image {
@@ -3663,6 +3669,32 @@ mod bot {
     }
 
     #[test]
+    fn closes_page_unlocked_with_its_ok() {
+        // The Collection Book's "PAGE UNLOCKED" with the HUD large: its green OK, never "Open
+        // Collection Book" beside it (which leaves for the book).
+        let r = at_big("page_unlocked_big_hud_960x540");
+        assert!(r.recognized());
+        let at = r.button(Button::Continue).expect("OK");
+        assert!(near(px_of(&r, at), (968, 818), 30), "{:?}", px_of(&r, at));
+        let t0 = Instant::now();
+        let mut b = real_brain(Settings::default());
+        let (got, intent) = click_of(b.decide(&r, t0));
+        assert_eq!((got, intent), (at, Intent::Close));
+        let (x, _) = px_of(&r, got);
+        assert!(x > 820, "Open Collection Book ends at x 785: {x}");
+        assert!(!b.wants_restart(t0 + Duration::from_secs(600)));
+        // Read at the usual HUD size it makes no sense, so the larger one is tried.
+        assert!(!read("page_unlocked_big_hud_960x540").recognized());
+        // The green OK alone (no "PAGE UNLOCKED" over it) is no button.
+        let mut ok_only = fixture("page_unlocked_big_hud_960x540");
+        for p in &mut ok_only.px[..960 * 120] {
+            *p = [0; 3];
+        }
+        let r = Library::get().read(&Canvas::with_hud(ok_only, vision::HUD_SIZES[1]));
+        assert_eq!(r.button(Button::Continue), None, "{:?}", r.seen);
+    }
+
+    #[test]
     fn buys_trade_slots_with_gold_only_within_the_limits() {
         use coinkeeper::bot::{Recheck, Spend};
         use coinkeeper::types::{BuildMode, BuildTask};
@@ -3776,6 +3808,40 @@ mod bot {
         // With a slot free, that is filled instead.
         let (at, _) = clicked(real_brain(Settings::default()).decide(&listings(), s(0)));
         assert_eq!(Some(at), listings().button(Button::MarketSlot));
+    }
+
+    #[test]
+    fn only_the_purchase_itself_is_held_to_its_price() {
+        let t0 = Instant::now();
+        let s = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut full = listings();
+        full.buttons.retain(|(b, _)| *b != Button::MarketSlot);
+        let dialog = big("slot_purchase_big_hud_960x540");
+        let mut b = real_brain(Settings::default());
+        b.observe(&full);
+        b.observe(&full);
+        clicked(b.decide(&full, s(0)));
+        b.observe(&dialog);
+        let (at, intent) = click_of(b.decide(&dialog, s(2_000)));
+        assert_eq!(intent, Intent::BuySlot);
+        assert!(b.spending().is_some());
+        b.clicked(at, s(2_000));
+        b.reacted(at);
+        // "Trade Slot Purchase" still up after the purchase (closing, or showing the next
+        // slot's price): its X is no purchase, so the price and gold aren't checked again for
+        // it (in v0.4.0 it was held back: "the price no longer reads 250000 gold").
+        let (x, why) = clicked(b.decide(&dialog, s(2_500)));
+        assert_eq!(Some(x), dialog.button(Button::Close), "{why}");
+        assert_eq!(b.spending(), None);
+        b.clicked(x, s(2_500));
+        b.reacted(x);
+        // Back on the market: bought, with its gold spent; and nothing after it is held to it.
+        let market = listings();
+        let (next, _) = clicked(b.decide(&market, s(3_500)));
+        assert_eq!(b.take_done(), Some(Intent::BuySlot));
+        assert_eq!(b.take_spent(), Some(250_000));
+        assert_eq!(Some(next), market.button(Button::MarketSlot));
+        assert_eq!(b.spending(), None);
     }
 
     #[test]
@@ -4529,6 +4595,7 @@ missing_requirements_960x540 1.6 |
                 "Close@434,62 Confirm@363,277",
             ),
             ("quest_complete_big_hud_960x540 1.6", "CollectLoot@227,303"),
+            ("page_unlocked_big_hud_960x540 1.6", "Continue@363,307"),
         ];
         let mut want: std::collections::BTreeMap<String, String> = V030_BUTTONS
             .lines()
@@ -4914,6 +4981,51 @@ missing_requirements_960x540 1.6 |
         );
         let (at, _, _) = press(&mut b, &listings, t(16));
         assert_ne!(Some(at), listings.button(Button::RequestsTab));
+    }
+
+    #[test]
+    fn waits_for_a_requests_numbers_rather_than_closing_it() {
+        let t0 = Instant::now();
+        let t = |ms: u64| t0 + Duration::from_millis(ms);
+        let tab = at_big("market_requests_big_hud_960x540");
+        let deal = at_big("fulfill_request_big_hud_960x540");
+        // "Fulfill From Inventory" sliding in, or out after a fill: its title and X are there,
+        // its Gold Gain and numbers not (yet, or any more).
+        let mut moving = deal.clone();
+        moving.buttons.retain(|(k, _)| *k != Button::FillRequest);
+        moving.request = Some(Default::default());
+        let waits = |b: &mut Brain, ms| {
+            let a = b.decide(&moving, t(ms));
+            assert!(matches!(a, Action::Wait(_)), "at {ms} ms: {a:?}");
+        };
+        let mut b = real_brain(Settings::default());
+        let (at, _, _) = press(&mut b, &tab, t(0));
+        assert_eq!(at, tab.request_cards[0]);
+        // Sliding in: waited on, and filled once it reads (not closed as unreadable).
+        waits(&mut b, 300);
+        waits(&mut b, 600);
+        let (_, intent, why) = press(&mut b, &deal, t(900));
+        assert_eq!(intent, Intent::FillRequest, "{why}");
+        // Closing after the fill: the fill counts, and the dialog is left to close (in v0.4.0
+        // its X was pressed, logging "Not filling that request: its numbers can't be read").
+        for ms in [1_100, 1_400, 1_700, 2_000] {
+            waits(&mut b, ms);
+        }
+        assert_eq!(b.take_done(), Some(Intent::FillRequest));
+        assert_eq!(b.take_market_gold(), Some(5_000));
+        // The next request, as usual.
+        let (at, _, _) = press(&mut b, &tab, t(2_300));
+        assert_eq!(at, tab.request_cards[0]);
+        // One whose numbers never read is closed as such, after a while.
+        for ms in (2_600..5_600).step_by(500) {
+            waits(&mut b, ms);
+        }
+        let (at, intent, why) = press(&mut b, &moving, t(5_700));
+        assert_eq!(
+            (Some(at), intent),
+            (moving.button(Button::Close), Intent::Close)
+        );
+        assert!(why.contains("can't be read"), "{why}");
     }
 
     #[test]
