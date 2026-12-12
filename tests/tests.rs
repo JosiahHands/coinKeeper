@@ -3003,6 +3003,88 @@ mod bot {
     }
 
     #[test]
+    fn a_build_is_paid_for_only_if_a_fresh_frame_reads_the_same() {
+        use coinkeeper::bot::{Recheck, Spend};
+        use coinkeeper::types::BuildTask;
+        let big = vision::HUD_SIZES[1];
+        let img = fixture("upgrade_rack_big_hud_960x540");
+        let r = Library::get().read(&Canvas::with_hud(img.clone(), big));
+        let gold = r.gold.expect("gold");
+        let frame = Frame {
+            width: img.w,
+            height: img.h,
+            rgba: img
+                .px
+                .iter()
+                .flat_map(|p| [p[0], p[1], p[2], 255])
+                .collect(),
+        };
+        let at = r.button(Button::UpgradeGold).unwrap();
+        let spend = |price, gold| {
+            Some(Spend {
+                task: BuildTask::Upgrade(Furniture::Rack),
+                price,
+                gold,
+            })
+        };
+        let check = |s| Recheck::new(&frame, &r, big, at).spending(s).check(&frame);
+        assert_eq!(check(spend(100_000, gold)), Ok(()));
+        // Decided on a misread price, or on gold the screen doesn't show: held back.
+        assert!(check(spend(12_500, gold)).unwrap_err().contains("price"));
+        assert!(
+            check(spend(100_000, gold * 10))
+                .unwrap_err()
+                .contains("gold")
+        );
+        assert!(
+            check(spend(100_000, gold / 10))
+                .unwrap_err()
+                .contains("gold")
+        );
+    }
+
+    #[test]
+    fn prices_read_only_when_well_formed_and_plausible() {
+        use vision::parse_price;
+        assert_eq!(parse_price("500"), Some(500));
+        assert_eq!(parse_price("2,500"), Some(2_500));
+        assert_eq!(parse_price("2500"), Some(2_500));
+        assert_eq!(parse_price("100,000"), Some(100_000));
+        assert_eq!(parse_price("1,250,000"), Some(1_250_000));
+        // Cut short, a digit lost or doubled, a stray mark: nothing.
+        for bad in [
+            "1,250,0",
+            "1,25,000",
+            "1,2500,000",
+            "12500000",
+            "1,250,000,",
+            ",500",
+            "",
+            "5O0",
+            "0,500",
+            "50",
+            "1,000,000,000,000",
+        ] {
+            assert_eq!(parse_price(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_stand_in_energy_reading_runs_out() {
+        use coinkeeper::bot::{ENERGY_FRESH, recent_energy};
+        let t0 = Instant::now();
+        let mut seen = None;
+        assert_eq!(recent_energy(Some(50), &mut seen, t0), Some(50));
+        // Not read for a moment: the last reading stands in...
+        let soon = t0 + ENERGY_FRESH / 2;
+        assert_eq!(recent_energy(None, &mut seen, soon), Some(50));
+        // ...without counting as a reading itself, so it runs out.
+        let later = t0 + ENERGY_FRESH + Duration::from_millis(1);
+        assert_eq!(recent_energy(None, &mut seen, later), None);
+        assert_eq!(recent_energy(Some(60), &mut seen, later), Some(60));
+    }
+
+    #[test]
     fn building_buttons_count_only_on_their_screens() {
         let building = |n: &str| {
             [
@@ -3061,6 +3143,7 @@ mod bot {
 
     /// Up to the upgrade dialog: a tap on the floor, the piece's bar, its Upgrade.
     fn to_upgrade_dialog(b: &mut Brain, t0: Instant) -> Instant {
+        trust_gold(b, 30_000_000);
         let (_, why) = clicked(b.decide(&build_shop(30_000_000), t0));
         assert!(why.contains("furniture to upgrade"), "{why}");
         let bar = Reading {
@@ -3075,6 +3158,13 @@ mod bot {
         let (at, why) = clicked(b.decide(&bar, t));
         assert_eq!(at, (444, 303), "{why}");
         t + Duration::from_secs(2)
+    }
+
+    /// Two frames in a row showing `gold`: building trusts that much gold on hand.
+    fn trust_gold(b: &mut Brain, gold: u64) {
+        for _ in 0..2 {
+            b.observe(&build_shop(gold));
+        }
     }
 
     /// A brain with the city trip out of the way (it comes first, and isn't what's tested).
@@ -3100,6 +3190,15 @@ mod bot {
             t,
         );
         assert_eq!((at, intent), ((371, 282), Intent::Upgrade));
+        // What the loop checks again right before the press.
+        assert_eq!(
+            b.spending(),
+            Some(coinkeeper::bot::Spend {
+                task: coinkeeper::types::BuildTask::Upgrade(Furniture::Rack),
+                price: 100_000,
+                gold: 30_000_000,
+            })
+        );
         // Once the dialog is gone, it counts, with the gold it took.
         let after = Reading {
             size: (600, 338),
@@ -3125,8 +3224,17 @@ mod bot {
         let t0 = Instant::now();
         let mut b = build_brain(upgrades_only());
         let t = to_upgrade_dialog(&mut b, t0);
+        trust_gold(&mut b, 500_000);
         let (at, why) = clicked(b.decide(&upgrade_dialog(Furniture::Rack, 100_000, 500_000), t));
         assert_eq!(at, (243, 171), "{why}");
+        // Gold that read 10 times more on this frame alone (a misread) isn't spent from.
+        let mut b = build_brain(upgrades_only());
+        let t = to_upgrade_dialog(&mut b, t0);
+        trust_gold(&mut b, 3_000_000);
+        let misread = upgrade_dialog(Furniture::Rack, 100_000, 30_000_000);
+        b.observe(&misread);
+        let (at, why) = clicked(b.decide(&misread, t));
+        assert_ne!(at, (371, 282), "{why}");
         // A kind it doesn't want at all: closed.
         let mut b = build_brain(Settings {
             build_prefer: vec![Furniture::Bin],
@@ -3196,6 +3304,7 @@ mod bot {
         // Design, Edit Shop, a "+" plot, then the gold Expand (or, over the limit, the X).
         let expand = |s: Settings| {
             let mut b = build_brain(s);
+            trust_gold(&mut b, 30_000_000);
             let mut t = t0;
             for (r, want) in [
                 (&build_shop(30_000_000), (250, 312)),
