@@ -29,7 +29,7 @@ mod settings {
         assert!(s.request_worth(5_000, 0, 23).is_err());
         // One is kept by default; none in stock is never filled.
         assert!(
-            s.request_worth(5_000, 500, 1)
+            s.request_worth(1_499, 500, 1)
                 .unwrap_err()
                 .contains("stock")
         );
@@ -38,8 +38,57 @@ mod settings {
             market_keep: 23,
             ..Settings::default()
         };
-        assert!(keep.request_worth(5_000, 500, 23).is_err());
-        assert_eq!(keep.request_worth(5_000, 500, 24), Ok(()));
+        assert!(keep.request_worth(1_000, 500, 23).is_err());
+        assert_eq!(keep.request_worth(1_000, 500, 24), Ok(()));
+    }
+
+    #[test]
+    fn a_generous_request_may_take_the_last_one() {
+        // On by default: 3x the value (1,500 for a 500 item) takes the last one, below what's
+        // kept; still never one the shop doesn't have.
+        let s = Settings::default();
+        assert!(s.request_sell_last);
+        assert_eq!(s.request_worth(1_500, 500, 1), Ok(()));
+        assert_eq!(s.request_worth(5_000, 500, 1), Ok(()));
+        assert!(s.request_worth(1_499, 500, 1).is_err());
+        assert!(s.request_worth(5_000, 500, 0).is_err());
+        let keep = Settings {
+            market_keep: 23,
+            ..Settings::default()
+        };
+        assert_eq!(keep.request_worth(1_500, 500, 3), Ok(()));
+        // Off: the stock kept is kept, whatever the request pays.
+        let off = Settings {
+            request_sell_last: false,
+            ..Settings::default()
+        };
+        assert!(
+            off.request_worth(5_000, 500, 1)
+                .unwrap_err()
+                .contains("stock")
+        );
+        assert_eq!(off.request_worth(5_000, 500, 2), Ok(()));
+    }
+
+    #[test]
+    fn market_offers_must_bring_the_minimum_listing_value() {
+        // 5,000 gold after tax for the whole offer by default; 0 lists anything.
+        let s = Settings::default();
+        assert_eq!(s.market_min_listing, 5_000);
+        assert!(s.listing_pays(5_000) && !s.listing_pays(4_999));
+        // Live: 6 at 560 gold after tax held a trade slot for 12 hours.
+        assert!(!s.listing_pays(6 * 560));
+        let any = Settings {
+            market_min_listing: 0,
+            ..Settings::default()
+        };
+        assert!(any.listing_pays(0));
+        // Older settings files get the defaults.
+        let old: Settings = toml::from_str("market_keep = 2").unwrap();
+        assert_eq!(
+            (old.market_min_listing, old.request_sell_last),
+            (5_000, true)
+        );
     }
 
     #[test]
@@ -3167,6 +3216,9 @@ mod bot {
 
     /// The new offer's summary (a usual-HUD capture; offer_summary_big_hud_960x540 is the real
     /// large-HUD one) as it would read for `qty` at `each` gold after tax, 12 hours, gold coin.
+    /// Its own price (18,000) doesn't read: kept at 960x540, its digits are about 7 pixels tall,
+    /// faint and touching (a binarized second read got no further), where a live 1600x900 frame
+    /// has them as large as offer_summary_big_hud_960x540's "3,780", which reads.
     fn summary(qty: u64, each: u64) -> Reading {
         let mut r = read("offer_confirm_960x540.png");
         r.offer = Some(OfferForm {
@@ -3665,6 +3717,65 @@ mod bot {
         });
         let (at, why) = clicked(b.decide(&summary, s(13_000)));
         assert_eq!(Some(at), close, "{why}");
+        // The minimum listing value raised meanwhile: 6 x 3,780 = 22,680 after tax is too little.
+        let mut b = set_up(Settings::default(), 21);
+        b.set_settings(Settings {
+            market_min_listing: 22_681,
+            ..Settings::default()
+        });
+        let (at, why) = clicked(b.decide(&summary, s(13_000)));
+        assert_eq!(Some(at), close, "{why}");
+        assert!(b.take_notes().iter().any(|n| n.contains("22681 minimum")));
+    }
+
+    #[test]
+    fn lists_only_offers_worth_the_minimum_listing_value() {
+        let t0 = Instant::now();
+        let s = |ms: u64| t0 + Duration::from_millis(ms);
+        // Studded Armor (21, base 3,150) is the stack worth most; at 130% it sells for 4,095,
+        // 3,685 after tax.
+        let picker = big("offer_picker_big_hud_960x540");
+        let to_picker = |min: u64| {
+            let mut b = real_brain(Settings {
+                market_min_listing: min,
+                ..Settings::default()
+            });
+            clicked(b.decide(&listings(), s(0)));
+            clicked(b.decide(&big("create_listing_big_hud_960x540"), s(2_000)));
+            b
+        };
+        // Not even all 20 spare (73,700 gold) would bring the minimum: the picker is closed.
+        let mut b = to_picker(100_000);
+        let (at, why) = clicked(b.decide(&picker, s(4_000)));
+        assert_eq!(Some(at), picker.button(Button::Close), "{why}");
+        assert!(b.take_notes().iter().any(|n| n.contains("100000 gold")));
+        // The game takes 6 in one offer (22,110 gold): under 30,000 it is closed there, before
+        // its price is set.
+        let quantity = big("offer_quantity_max_big_hud_960x540");
+        let mut b = to_picker(30_000);
+        for (r, ms) in [
+            (&picker, 4_000),
+            (&big("offer_quantity_big_hud_960x540"), 6_000),
+        ] {
+            clicked(b.decide(r, s(ms)));
+        }
+        let (at, why) = clicked(b.decide(&quantity, s(7_000)));
+        assert_eq!(Some(at), quantity.button(Button::Close), "{why}");
+        assert!(
+            b.take_notes()
+                .iter()
+                .any(|n| n.contains("22110 gold after tax"))
+        );
+        // At 22,000 it goes on to the price.
+        let mut b = to_picker(22_000);
+        for (r, ms) in [
+            (&picker, 4_000),
+            (&big("offer_quantity_big_hud_960x540"), 6_000),
+        ] {
+            clicked(b.decide(r, s(ms)));
+        }
+        let (at, why) = clicked(b.decide(&quantity, s(7_000)));
+        assert_eq!(Some(at), quantity.button(Button::Next), "{why}");
     }
 
     #[test]
@@ -4877,9 +4988,96 @@ missing_requirements_960x540 1.6 |
                     !r.market && !r.requests_tab && r.request.is_none(),
                     "{name} at {hud}"
                 );
-                assert!(r.request_cards.is_empty() && r.trade_gold.is_none());
+                assert!(r.request_cards.is_empty() && r.trade_gold.is_none() && !r.trade_unread);
             }
         }
+    }
+
+    #[test]
+    fn reads_long_trade_amounts_at_any_window_size() {
+        // The amount is printed flush right on the card, so a longer one starts further left:
+        // its "x" (which the amount must follow) used to fall outside the row read.
+        for (amount, want) in [
+            ("x18k", 18_000),
+            ("x8", 8),
+            ("x81", 81),
+            ("x1.8k", 1_800),
+            ("x188k", 188_000),
+            ("x18.8k", 18_800),
+            ("x1.88k", 1_880),
+            ("x18.18k", 18_180),
+        ] {
+            for (w, h) in [
+                (960, 540),
+                (1280, 720),
+                (1366, 768),
+                (1600, 900),
+                (1920, 1080),
+            ] {
+                let img = trade_card_showing(amount).resize(w, h);
+                let r = Library::get().read(&Canvas::with_hud(img, vision::HUD_SIZES[1]));
+                assert!(
+                    r.button(Button::CollectMarket).is_some(),
+                    "{amount} at {w}x{h}"
+                );
+                assert_eq!(
+                    (r.trade_gold, r.trade_unread),
+                    (Some(want), false),
+                    "{amount} at {w}x{h}"
+                );
+            }
+        }
+    }
+
+    /// market_collect_big_hud_960x540 with its "x18k" card showing `amount` instead, built
+    /// from that card's own characters ("x", "1", "8", "k", and a "." drawn in), right-aligned
+    /// where the game prints it (its other card, "x378", is blacked out).
+    fn trade_card_showing(amount: &str) -> Image {
+        let mut img = fixture("market_collect_big_hud_960x540");
+        for y in 198..320 {
+            for x in 380..492 {
+                img.px[y * 960 + x] = [0; 3];
+            }
+        }
+        // Each character's columns in the card (text and outline), rows 372..400.
+        let (rows, right) = (372..400usize, 355usize);
+        let cols = |ch: char| match ch {
+            'x' => 320..330,
+            '1' => 330..336,
+            '8' => 336..345,
+            'k' => 345..355,
+            '.' => 335..336,
+            _ => panic!("no {ch:?} on the card"),
+        };
+        let mut band: Vec<Vec<[u8; 3]>> = Vec::new();
+        for ch in amount.chars() {
+            let n = if ch == '.' { 4 } else { 1 };
+            for _ in 0..n {
+                for x in cols(ch) {
+                    band.push(rows.clone().map(|y| img.px[y * 960 + x]).collect());
+                }
+            }
+            if ch == '.' {
+                let len = band.len();
+                // A 2x2 white dot on the line (rows 393 and 394).
+                for col in &mut band[len - 3..len - 1] {
+                    col[21..23].fill([255; 3]);
+                }
+            }
+        }
+        let x0 = right - band.len();
+        // What it showed left of there: the coin's dark rim, as in the column before the "x".
+        for x in 312..x0 {
+            for y in rows.clone() {
+                img.px[y * 960 + x] = img.px[y * 960 + 318];
+            }
+        }
+        for (i, col) in band.iter().enumerate() {
+            for (j, y) in rows.clone().enumerate() {
+                img.px[y * 960 + x0 + i] = col[j];
+            }
+        }
+        img
     }
 
     #[test]
@@ -4899,7 +5097,23 @@ missing_requirements_960x540 1.6 |
         let r = Library::get().read(&Canvas::with_hud(img, vision::HUD_SIZES[1]));
         let at = r.button(Button::CollectMarket).expect("COLLECT!");
         assert!(near(px_of(&r, at), (727, 500), 30), "{:?}", px_of(&r, at));
-        assert_eq!(r.trade_gold, Some(378));
+        assert_eq!((r.trade_gold, r.trade_unread), (Some(378), false));
+        // A finished request of the shop's own (cyan "Requests" arrow) pays an item, not gold:
+        // nothing to read, nothing missed.
+        let r = read("market_trade_done_960x540");
+        assert!(r.button(Button::CollectMarket).is_some());
+        assert_eq!((r.trade_gold, r.trade_unread), (None, false));
+        // An offer's card whose amount doesn't read (its "x" gone): missed, and said so (the
+        // bot keeps a picture of it when it collects it).
+        let mut img = fixture("market_collect_big_hud_960x540");
+        for y in 372..400 {
+            for x in 312..330 {
+                img.px[y * 960 + x] = img.px[y * 960 + 318];
+            }
+        }
+        let r = Library::get().read(&Canvas::with_hud(img, vision::HUD_SIZES[1]));
+        assert!(r.button(Button::CollectMarket).is_some());
+        assert_eq!((r.trade_gold, r.trade_unread), (None, true));
         use vision::parse_trade;
         assert_eq!(parse_trade("x378"), Some(378));
         assert_eq!(parse_trade("??378"), Some(378));
@@ -5145,9 +5359,10 @@ missing_requirements_960x540 1.6 |
             (Some(at), intent),
             (deal.button(Button::Close), Intent::Close)
         );
-        // Keeping 23 of each item: the 23rd isn't sold.
+        // Keeping 23 of each item: the 23rd isn't sold...
         let mut b = real_brain(Settings {
             market_keep: 23,
+            request_sell_last: false,
             ..Settings::default()
         });
         let tab = at_big("market_requests_big_hud_960x540");
@@ -5158,6 +5373,18 @@ missing_requirements_960x540 1.6 |
             (deal.button(Button::Close), Intent::Close)
         );
         assert!(why.contains("23 in stock"), "{why}");
+        // ...unless the request pays at least 3x its value (5,000 for a 500 item) and the
+        // last ones may go to such a buyer (the default).
+        let mut b = real_brain(Settings {
+            market_keep: 23,
+            ..Settings::default()
+        });
+        press(&mut b, &tab, t(0));
+        let (at, intent, _) = press(&mut b, &deal, t(2));
+        assert_eq!(
+            (Some(at), intent),
+            (deal.button(Button::FillRequest), Intent::FillRequest)
+        );
         // Nor with the market off.
         let mut b = real_brain(Settings {
             use_market: false,

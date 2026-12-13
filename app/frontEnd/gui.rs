@@ -9,8 +9,8 @@ use coinkeeper::game::{self, GameInstall, screen};
 use coinkeeper::stats::{self, History, Metric, Outcome};
 use coinkeeper::types::{
     AUTO_EVERY_MINS, AutoScope, BotStats, BotStatus, BuildMode, BuildTask, Furniture,
-    MARKUP_MAX_PCT, MARKUP_MIN_PCT, PlayMode, Preview, STOP_HOTKEYS, Settings, Tuning,
-    UPGRADE_EVERY_HOURS,
+    MARKUP_MAX_PCT, MARKUP_MIN_PCT, PlayMode, Preview, REQUEST_LAST_PCT, STOP_HOTKEYS, Settings,
+    Tuning, UPGRADE_EVERY_HOURS,
 };
 use coinkeeper::update::{self, Release};
 use eframe::egui::{
@@ -1591,6 +1591,18 @@ impl App {
                     );
                     setting_row(
                         ui,
+                        "Sell the last one to a generous buyer",
+                        &format!(
+                            "A request paying at least {}x the item's value may take what you keep \
+                             for customers (they rarely pay that much).",
+                            REQUEST_LAST_PCT / 100
+                        ),
+                        |ui| {
+                            ui.checkbox(&mut s.request_sell_last, "");
+                        },
+                    );
+                    setting_row(
+                        ui,
                         "Price offers at",
                         "Every free trade slot gets the stack worth most, as many as one offer \
                          takes, for 12 hours, priced at this much of its base value (gold only; \
@@ -1602,6 +1614,21 @@ impl App {
                                     MARKUP_MIN_PCT..=MARKUP_MAX_PCT,
                                 )
                                 .suffix("% of base value"),
+                            );
+                        },
+                    );
+                    setting_row(
+                        ui,
+                        "Only list offers worth at least",
+                        "The whole offer, after the market's tax: a cheap stack would hold a trade \
+                         slot for 12 hours for little. 0 = any.",
+                        |ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut s.market_min_listing)
+                                    .update_while_editing(false)
+                                    .speed(500)
+                                    .range(0..=100_000_000)
+                                    .suffix(" gold"),
                             );
                         },
                     );
