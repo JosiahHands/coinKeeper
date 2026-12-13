@@ -1476,6 +1476,12 @@ mod bot {
         ("steam_purchase_960x540", 53535, 960, 540),
         // The in-game store: real-money offers on big green buttons ("Subscribe Now! $9.99").
         ("store_offers_big_hud_960x540", 54075, 960, 540),
+        // Live, v0.4.4 in testing: a quest's battle in an ice cave, dark slate-blue all over
+        // (taken for a Steam window by its colour alone), and the city dimming before it.
+        ("quest_battle_ice_cave_960x540", 54615, 960, 540),
+        ("city_dimming_960x540", 55155, 960, 540),
+        // A dungeon reaching a new level after a quest: its Continue has no worker's badge above.
+        ("dungeon_level_up_960x540", 55695, 960, 540),
         ("finish_first_big_hud_960x540", 52855, 960, 540),
         ("tutorial_1280x720", 9403, 1280, 720),
     ];
@@ -2966,6 +2972,36 @@ mod bot {
     }
 
     #[test]
+    fn a_collect_sent_late_is_still_judged_by_the_view_it_was_chosen_on() {
+        // A slow read or click: the tap goes out over a second after the shop view it was
+        // chosen on. One fewer "Ready" after it is still a collect (it used to take the count
+        // before as 1, and four to three as the game saying no).
+        let shop = |n: u32| Reading {
+            size: (960, 540),
+            shop: true,
+            buttons: vec![
+                (Button::City, (29, 507)),
+                (Button::Craft, (902, 508)),
+                (Button::CollectCraft, (504, 500)),
+            ],
+            crafts_ready: n,
+            ..Reading::default()
+        };
+        let mut b = brain_with(no_build(), ALL);
+        let t = Instant::now();
+        let (at, intent) = match b.decide(&shop(4), t) {
+            Action::Click { at, intent, .. } => (at, intent),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(intent, Intent::CollectCraft);
+        b.clicked(at, t + Duration::from_millis(1800));
+        b.reacted(at);
+        b.decide(&shop(3), t + Duration::from_millis(3000));
+        b.decide(&shop(3), t + Duration::from_millis(3600));
+        assert_eq!(b.take_done(), Some(Intent::CollectCraft));
+    }
+
+    #[test]
     fn a_furniture_upgrade_with_no_room_isnt_tapped_forever() {
         // Live, v0.4.2: "COMPLETE" over an upgraded furniture, and every tap got "Not enough
         // space to upgrade. Please move the furniture and try again." and design mode, which the
@@ -3008,6 +3044,54 @@ mod bot {
         assert!(
             matches!(later, Action::Click { at, .. } if at == complete),
             "{later:?}"
+        );
+    }
+
+    #[test]
+    fn a_complete_that_shows_somewhere_new_each_tap_isnt_tapped_forever() {
+        // A tap on "COMPLETE" can take the camera to it, so the one the game won't take may
+        // show a little elsewhere each time: no spot reaches its own three taps, but all the
+        // taps together still stop.
+        let shop = |at: (u32, u32)| Reading {
+            size: (960, 540),
+            shop: true,
+            buttons: vec![
+                (Button::City, (29, 507)),
+                (Button::Craft, (902, 508)),
+                (Button::FurnitureComplete, at),
+            ],
+            ..Reading::default()
+        };
+        let design = Reading {
+            size: (960, 540),
+            buttons: vec![(Button::DesignDone, (880, 500))],
+            ..Reading::default()
+        };
+        let mut b = brain_with(no_build(), ALL);
+        let t0 = Instant::now();
+        let mut taps = 0;
+        for n in 0..60u64 {
+            let now = t0 + Duration::from_secs(n * 4);
+            // Never twice within 25 px of an earlier spot.
+            let spot = (
+                100 + (n as u32 / 2 % 10) * 70,
+                150 + (n as u32 / 2 % 3) * 60,
+            );
+            let r = if n % 2 == 0 {
+                shop(spot)
+            } else {
+                design.clone()
+            };
+            if let Action::Click { at, .. } = b.decide(&r, now) {
+                b.clicked(at, now);
+                b.reacted(at);
+                taps += usize::from(at == spot && n % 2 == 0);
+            }
+        }
+        assert!(taps <= 6, "{taps} taps on a COMPLETE the game won't take");
+        assert!(
+            b.take_notes().iter().any(|n| n.contains("move furniture")),
+            "nothing tells the player what to do"
         );
     }
 
@@ -5693,6 +5777,23 @@ mod bot {
             }
         }
         assert_eq!(vision::story_box(&priced), None);
+        // A dungeon's level up (after a quest): no badge, but one Continue in the middle under
+        // the big white "LEVEL UP!".
+        let dungeon = fixture("dungeon_level_up_960x540");
+        let at = vision::story_box(&dungeon).expect("the dungeon's Continue");
+        assert!(near(at, (480, 477), 20), "{at:?}");
+        // Without that title, the same button is left alone.
+        let mut untitled = dungeon.clone();
+        for y in 40..160 {
+            for x in 250..710 {
+                untitled.px[(y * 960 + x) as usize] = [60, 60, 70];
+            }
+        }
+        assert_eq!(vision::story_box(&untitled), None);
+        // The bot gets past it (live, v0.4.4 in testing: after a quest came back).
+        let r = at_big("dungeon_level_up_960x540");
+        let (tap, why) = clicked(real_brain(Settings::default()).decide(&r, Instant::now()));
+        assert!(near(px_of(&r, tap), (800, 795), 40), "{tap:?} {why}");
         // A scene with a green button and no badge at all (an offer, letterboxed): nothing.
         let offer = Image {
             w: 600,
@@ -5711,6 +5812,14 @@ mod bot {
                 .collect(),
         };
         assert_eq!(vision::story_box(&offer), None);
+        // Nor with purple artwork right above its button (no "LEVEL UP!" over it).
+        let mut art = offer.clone();
+        for y in 200..220 {
+            for x in 290..310 {
+                art.px[y * 600 + x] = [190, 60, 170];
+            }
+        }
+        assert_eq!(vision::story_box(&art), None);
         // The store's offers (real money, big green buttons) are closed by their X, never
         // pressed.
         let r = at_big("store_offers_big_hud_960x540");
@@ -6108,6 +6217,10 @@ missing_requirements_960x540 1.6 |
             // A Steam purchase window: nothing the bot would press (the loop closes the game).
             ("steam_purchase_960x540 1.6", ""),
             ("store_offers_big_hud_960x540 1.6", "Close@579,22"),
+            // A quest's battle and the city dimming before it: nothing to press.
+            ("quest_battle_ice_cave_960x540 1.6", ""),
+            ("city_dimming_960x540 1.6", ""),
+            ("dungeon_level_up_960x540 1.6", "Continue@298,298"),
             (
                 "gift_offer_big_hud_960x540 1.6",
                 "Accept@431,246 Refuse@136,245",
@@ -6225,6 +6338,21 @@ missing_requirements_960x540 1.6 |
                 assert!(r.button(Button::Retry).is_none(), "{name} at {hud}");
             }
         }
+    }
+
+    #[test]
+    fn a_steam_window_that_keeps_coming_back_doesnt_restart_the_game_forever() {
+        use coinkeeper::bot::{PURCHASE_CLOSES_WITHIN, PurchaseCloses};
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let mut p = PurchaseCloses::default();
+        assert!(p.allow(s(0)));
+        assert!(p.allow(s(30)));
+        // A third time within the window: wait for the player instead of closing again.
+        assert!(!p.allow(s(60)));
+        assert!(!p.allow(s(300)));
+        // Long after the first close, one more is allowed.
+        assert!(p.allow(t0 + PURCHASE_CLOSES_WITHIN + Duration::from_secs(1)));
     }
 
     #[test]
@@ -8024,9 +8152,42 @@ missing_requirements_960x540 1.6 |
                 .flat_map(|&[r, g, b]| [r, g, b, 255])
                 .collect(),
         };
-        assert!(vision::steam_window(&frame_of(&fixture(
-            "steam_purchase_960x540"
-        ))));
+        let steam = fixture("steam_purchase_960x540");
+        assert!(vision::steam_window(&frame_of(&steam)));
+        // Smaller (a bigger game window), off the middle, over black or a dimmed shop, in grey:
+        // still seen.
+        let shop = fixture("shop_big_hud_960x540");
+        let (wx, wy, ww, wh) = (120u32, 67u32, 720u32, 405u32);
+        for scale in [100u32, 75, 60, 50] {
+            for (dx, dy) in [(0i32, 0i32), (-60, -30), (50, 25)] {
+                for grey in [false, true] {
+                    for dim in [false, true] {
+                        let (sw, sh) = (ww * scale / 100, wh * scale / 100);
+                        let ox = ((960 - sw) / 2) as i32 + dx * scale as i32 / 100;
+                        let oy = ((540 - sh) / 2) as i32 + dy * scale as i32 / 100;
+                        let mut img = shop.clone();
+                        for p in img.px.iter_mut() {
+                            *p = if dim { p.map(|c| c / 5) } else { [0; 3] };
+                        }
+                        for y in 0..sh {
+                            for x in 0..sw {
+                                let mut p = steam.get(wx + x * 100 / scale, wy + y * 100 / scale);
+                                if grey {
+                                    let v = ((p[0] as u32 + p[1] as u32 + p[2] as u32) / 3) as u8;
+                                    p = [v, v, v.saturating_add(2)];
+                                }
+                                let (px, py) = ((ox + x as i32) as u32, (oy + y as i32) as u32);
+                                img.px[(py * 960 + px) as usize] = p;
+                            }
+                        }
+                        assert!(
+                            vision::steam_window(&frame_of(&img)),
+                            "{scale}% at {dx},{dy} grey {grey} dim {dim}"
+                        );
+                    }
+                }
+            }
+        }
         let mut names: Vec<&str> = SCREENS
             .iter()
             .map(|s| s.0)
@@ -8160,9 +8321,6 @@ missing_requirements_960x540 1.6 |
         }
         // ...and tried again after that.
         let late = t0 + Duration::from_secs(10 * 60);
-        let mut b2 = real_brain(Settings::default());
-        let (tap, _) = clicked(b2.decide(&r, late));
-        assert_eq!(tap, at);
         let tries = (0..20)
             .filter_map(|n| match b.decide(&r, late + Duration::from_secs(7 * n)) {
                 Action::Click { at: tap, .. } => {
@@ -8186,6 +8344,15 @@ missing_requirements_960x540 1.6 |
             } else {
                 b.reacted(tap);
             }
+        }
+        // Misses minutes apart (lag now and then) don't add up to a dead bubble either.
+        let mut b = real_brain(Settings::default());
+        for n in 0..6 {
+            let now = t0 + Duration::from_secs(90 * n);
+            let (tap, _) = clicked(b.decide(&r, now));
+            assert_eq!(tap, at, "spaced tap {n}");
+            b.clicked(tap, now);
+            b.no_reaction(tap, now + Duration::from_secs(3));
         }
     }
 

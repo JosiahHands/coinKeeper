@@ -764,6 +764,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
     let mut trade_pictures = Throttle::new(TRADE_PICTURE_EVERY);
     let mut circles = Circles::new();
     let mut restarts = Restarts::default();
+    let mut purchase_closes = PurchaseCloses::default();
     // The last energy read, and when (see `ENERGY_FRESH`).
     let mut energy_seen: Option<(u8, Instant)> = None;
     ctl.note_memory();
@@ -920,8 +921,26 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
         }
 
         // A Steam purchase window (real money) over the game: never tap anything on it. Close
-        // the game at once, whatever the restart limits (Steam's window goes with it).
+        // the game at once, whatever the restart limits (Steam's window goes with it). If it
+        // keeps coming back, stop closing the game and wait for the player, still touching
+        // nothing.
         if vision::steam_window(&frame) {
+            if !purchase_closes.allow(seen_at) {
+                if !purchase_closes.waiting {
+                    purchase_closes.waiting = true;
+                    ctl.log(
+                        "A Steam window is still over the game after closing it twice; touching \
+                         nothing until the player closes it",
+                    );
+                    ctl.record_screen(&frame, "purchase-again");
+                }
+                ctl.set(BotStatus::Running(
+                    "A Steam window is over the game: please close it (the bot touches nothing)"
+                        .into(),
+                ));
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            }
             ctl.log(
                 "A Steam purchase window opened over the game; closing the game without \
                  touching it (nothing is bought)",
@@ -938,6 +957,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
             (pending, last) = (None, None);
             continue;
         }
+        purchase_closes.waiting = false;
 
         // A click is in flight: look again (capture waits for the next frame) until the game
         // reacts to it, then read the new screen straight away.
@@ -1068,7 +1088,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
             }
             .save(dir);
         }
-        if let Some(intent) = brain.take_done() {
+        while let Some(intent) = brain.take_done() {
             report(ctl, intent, "");
             if let Some(gold) = brain.take_spent() {
                 ctl.stats(|s| s.build_gold_spent += gold);
@@ -1386,6 +1406,32 @@ impl Restarts {
         self.fruitless += 1;
         self.last = Some(screen.clone());
         Ok(())
+    }
+}
+
+/// Closing the game for a Steam purchase window over it: at most [`PURCHASE_CLOSES`] times in
+/// [`PURCHASE_CLOSES_WITHIN`]. Past that (a window that stays, or a screen taken for one) the
+/// bot waits for the player rather than restarting the game over and over.
+#[derive(Default)]
+pub struct PurchaseCloses {
+    closed: Vec<Instant>,
+    /// Waiting for the player (told once).
+    pub waiting: bool,
+}
+
+pub const PURCHASE_CLOSES: usize = 2;
+pub const PURCHASE_CLOSES_WITHIN: Duration = Duration::from_secs(10 * 60);
+
+impl PurchaseCloses {
+    /// A Steam window is over the game: `true` to close the game now (counted).
+    pub fn allow(&mut self, now: Instant) -> bool {
+        self.closed
+            .retain(|&t| now.duration_since(t) < PURCHASE_CLOSES_WITHIN);
+        if self.closed.len() >= PURCHASE_CLOSES {
+            return false;
+        }
+        self.closed.push(now);
+        true
     }
 }
 
@@ -2194,6 +2240,8 @@ const NOT_A_CUSTOMER_WITHIN: Duration = Duration::from_secs(6);
 /// bubble, behind the counter) is left alone for [`NOT_A_CUSTOMER_FOR`] too, so the customers
 /// queued behind it get served.
 const DEAD_BUBBLE_AFTER: u32 = 3;
+/// ...each within this long of the one before (older misses were lag, not a dead bubble).
+const DEAD_BUBBLE_WITHIN: Duration = Duration::from_secs(60);
 /// A click meant to get something done ([`Intent::finishes`]) whose screen after it doesn't
 /// settle into anything recognizable this long counts as not done.
 const OUTCOME_WAIT: Duration = Duration::from_secs(5);
@@ -2505,6 +2553,9 @@ const INVENTORY_FULL_TOLD_FOR: Duration = Duration::from_secs(6 * 60);
 /// player can make room: leave it alone a while.
 const COMPLETE_TRIES: usize = 3;
 const COMPLETE_TRIES_WITHIN: Duration = Duration::from_secs(5 * 60);
+/// ...or this many taps on any "COMPLETE" at all, wherever it showed (a tap can take the camera
+/// to it, so the same one may show somewhere else each time): all are left alone.
+const COMPLETE_TRIES_ANYWHERE: usize = 6;
 const COMPLETE_HOLD: Duration = Duration::from_secs(30 * 60);
 /// A "COMPLETE" left alone is gone (the player made room and finished it) once no shop view
 /// has shown one for this long. Meanwhile no new furniture upgrade is started: the game only
@@ -2828,7 +2879,7 @@ pub struct Brain {
     /// Bubbles that turned out not to be customers, and when that was found.
     not_customers: Vec<((u32, u32), Instant)>,
     /// Bubbles tapped as customers lately, and how many taps in a row the game didn't react to.
-    bubble_misses: Vec<((u32, u32), u32)>,
+    bubble_misses: Vec<((u32, u32), u32, Instant)>,
     /// Since when nothing on screen has been recognized.
     unknown_since: Option<Instant>,
     /// Not before this, press Retry on the game's Steam error again.
@@ -2850,8 +2901,9 @@ pub struct Brain {
     /// A click meant to get something done that the game reacted to, until the screen after
     /// it shows whether it did.
     attempt: Option<Try>,
-    /// Such a click that did: for the bot loop to count ([`Brain::take_done`]).
-    done: Option<Intent>,
+    /// Such clicks that did, in order: for the bot loop to count ([`Brain::take_done`]; a sale
+    /// and a collect can both show on one shop view).
+    done: VecDeque<Intent>,
     /// Lines for the bot loop to log ([`Brain::take_notes`]).
     notes: Vec<String>,
     /// Such a click that opened a popup instead: where, what for, when.
@@ -2936,6 +2988,7 @@ pub struct Brain {
     /// when; see [`COMPLETE_TRIES`]), and when a shop view last showed one.
     complete_taps: Vec<((u32, u32), Instant)>,
     complete_held: Vec<((u32, u32), Instant)>,
+    complete_held_all: Option<Instant>,
     complete_seen: Option<Instant>,
     /// Where the "COMPLETE" tap just decided on goes (counted once sent).
     complete_at: Option<(u32, u32)>,
@@ -3023,7 +3076,7 @@ impl Brain {
             armed: None,
             decided: None,
             attempt: None,
-            done: None,
+            done: VecDeque::new(),
             notes: Vec::new(),
             refused: None,
             blocked: Vec::new(),
@@ -3062,6 +3115,7 @@ impl Brain {
             ready_seen: Vec::new(),
             complete_taps: Vec::new(),
             complete_held: Vec::new(),
+            complete_held_all: None,
             complete_seen: None,
             complete_at: None,
             finish_first: None,
@@ -3103,7 +3157,7 @@ impl Brain {
     /// A click the game reacted to that got its thing done (a sale, a collect...), to count;
     /// see [`Intent::finishes`]. Taken once.
     pub fn take_done(&mut self) -> Option<Intent> {
-        self.done.take()
+        self.done.pop_front()
     }
 
     /// What the brain found worth logging since last asked (e.g. a customer it can't sell to).
@@ -3250,8 +3304,9 @@ impl Brain {
                 .filter(|(t, _)| now.saturating_duration_since(*t) < COLLECT_SETTLE)
                 .map(|&(_, n)| n)
                 .max()
-                .unwrap_or(1);
-            self.collect_try = Some(CollectTry {
+                // (A slow read or click: the shop view the tap was chosen on.)
+                .or(self.ready_seen.last().map(|&(_, n)| n));
+            self.collect_try = before.map(|before| CollectTry {
                 sent: now,
                 before,
                 after: None,
@@ -3323,22 +3378,24 @@ impl Brain {
         if !self.tapped_bubble.is_some_and(|(p, _)| p == at) {
             return;
         }
+        self.bubble_misses
+            .retain(|&(_, _, t)| now.saturating_duration_since(t) < DEAD_BUBBLE_WITHIN);
         let misses = match self
             .bubble_misses
             .iter_mut()
-            .find(|(p, _)| same_bubble(*p, at))
+            .find(|(p, _, _)| same_bubble(*p, at))
         {
-            Some((p, n)) => {
-                (*p, *n) = (at, *n + 1);
+            Some((p, n, t)) => {
+                (*p, *n, *t) = (at, *n + 1, now);
                 *n
             }
             None => {
-                self.bubble_misses.push((at, 1));
+                self.bubble_misses.push((at, 1, now));
                 1
             }
         };
         if misses >= DEAD_BUBBLE_AFTER {
-            self.bubble_misses.retain(|&(p, _)| !same_bubble(p, at));
+            self.bubble_misses.retain(|&(p, _, _)| !same_bubble(p, at));
             self.not_customers.push((at, now));
             self.tapped_bubble = None;
             self.notes.push(format!(
@@ -3364,7 +3421,7 @@ impl Brain {
     /// something done is judged by the next screen ([`Brain::decide`]).
     pub fn reacted(&mut self, at: (u32, u32)) {
         self.recent.retain(|&(p, _)| p != at);
-        self.bubble_misses.retain(|&(p, _)| !same_bubble(p, at));
+        self.bubble_misses.retain(|&(p, _, _)| !same_bubble(p, at));
         let Some(d) = self.decided.take().filter(|d| d.at == at) else {
             return;
         };
@@ -3634,7 +3691,7 @@ impl Brain {
                 round.clicks = 0;
                 round.trip = 0;
             }
-            self.done.get_or_insert(Intent::CollectCraft);
+            self.done.push_back(Intent::CollectCraft);
         } else {
             self.collect_refused.push(now);
             if self
@@ -3655,7 +3712,11 @@ impl Brain {
             .retain(|&(_, t)| now.duration_since(t) < COMPLETE_TRIES_WITHIN);
         self.complete_held
             .retain(|&(_, t)| now.duration_since(t) < COMPLETE_HOLD);
-        if self.complete_held.iter().any(|&(p, _)| near(p, at)) {
+        self.complete_held_all = self
+            .complete_held_all
+            .filter(|&t| now.duration_since(t) < COMPLETE_HOLD);
+        if self.complete_held_all.is_some() || self.complete_held.iter().any(|&(p, _)| near(p, at))
+        {
             return true;
         }
         let taps = self
@@ -3663,7 +3724,11 @@ impl Brain {
             .iter()
             .filter(|&&(p, _)| near(p, at))
             .count();
-        if taps < COMPLETE_TRIES {
+        let anywhere = self.complete_taps.len() >= COMPLETE_TRIES_ANYWHERE;
+        if anywhere {
+            self.complete_held_all = Some(now);
+            self.complete_taps.clear();
+        } else if taps < COMPLETE_TRIES {
             return false;
         }
         self.complete_held.push((at, now));
@@ -3690,12 +3755,15 @@ impl Brain {
         }
         if r.button(Button::FurnitureComplete).is_some() {
             self.complete_seen = Some(now);
-        } else if !self.complete_held.is_empty()
+        } else if (!self.complete_held.is_empty() || self.finish_first.is_some())
+            // (Counted from the popup, if that came after the last "COMPLETE" seen.)
             && self
                 .complete_seen
+                .max(self.finish_first)
                 .is_none_or(|t| now.saturating_duration_since(t) >= COMPLETE_GONE_AFTER)
         {
             self.complete_held.clear();
+            self.complete_held_all = None;
             self.finish_first = None;
             self.notes.push(
                 "The finished furniture upgrade left alone no longer shows (room made, or out of \
@@ -3852,7 +3920,7 @@ impl Brain {
             round.trip = 0;
         }
         self.market_earned = a.market_gold;
-        self.done = Some(a.intent);
+        self.done.push_back(a.intent);
     }
 
     /// Clicking `at` for `intent` would repeat a click that just opened a popup instead of
@@ -6059,29 +6127,97 @@ pub mod vision {
     pub const WORK_W: u32 = 960;
     pub const WORK_H: u32 = 540;
 
-    /// A Steam purchase window (real money) is over the game: Steam's dark slate-blue fills the
-    /// middle of the frame, which the game's own screens (warm wood, purple dialogs, a dimmed
-    /// shop) never do. Live, v0.4.4 in testing: one opened over the game ("Tasteful item
-    /// bundle!", $29.99) and the bot tapped it 47 times as a story dialog until a restart.
+    /// A Steam purchase window (real money) is over the game. Live, v0.4.4 in testing: one
+    /// opened over the game ("Tasteful item bundle!", $29.99) and the bot tapped it 47 times as
+    /// a story dialog until a restart. Known by Steam's dark slate (or grey) filling the middle
+    /// of the frame, and its flat window bars: rows with a long run of one even colour, which no
+    /// game scene has (a quest's battle in an ice cave is dark slate-blue all over too). Both
+    /// hold whatever the window's size and place, as long as it covers the middle.
     pub fn steam_window(f: &Frame) -> bool {
         let (w, h) = (f.width, f.height);
         if w < 64 || h < 64 || f.rgba.len() < (w * h * 4) as usize {
             return false;
         }
-        let (cols, rows) = (30u32, 20u32);
-        let mut hit = 0;
-        for yi in 0..rows {
-            for xi in 0..cols {
-                let x = w * (14 + xi * 72 / cols) / 100;
-                let y = h * (17 + yi * 66 / rows) / 100;
-                let i = ((y * w + x) * 4) as usize;
-                let (r, g, b) = (f.rgba[i] as i32, f.rgba[i + 1] as i32, f.rgba[i + 2] as i32);
-                if r < 50 && g < 80 && b < 100 && b > r + 5 && (g - r).abs() < 35 {
-                    hit += 1;
+        let at = |x: u32, y: u32| {
+            let i = ((y * w + x) * 4) as usize;
+            [f.rgba[i] as i32, f.rgba[i + 1] as i32, f.rgba[i + 2] as i32]
+        };
+        let (cols, rows) = (24u32, 16u32);
+        let hit = (0..rows)
+            .flat_map(|yi| (0..cols).map(move |xi| (xi, yi)))
+            .filter(|&(xi, yi)| {
+                steam_dark(at(
+                    w * (30 + xi * 40 / cols) / 100,
+                    h * (30 + yi * 40 / rows) / 100,
+                ))
+            })
+            .count() as u32;
+        hit * 100 >= cols * rows * 60 && bar_edges(f) >= 3
+    }
+
+    /// Steam's window colours: dark slate-blue or grey, not the black of a letterbox or of a
+    /// screen dimmed behind a window.
+    fn steam_dark([r, g, b]: [i32; 3]) -> bool {
+        r.max(g).max(b) >= 18 && r < 60 && g < 75 && b < 100 && b + 2 >= r && g + 2 >= r
+    }
+
+    /// Straight edges between Steam's flat window bars: a row with a run of one even Steam
+    /// colour across at least 20% of the frame's width, right next to another such row of a
+    /// different colour along most of it. A game scene's dark, even patches (a dimmed cave)
+    /// shade off softly instead.
+    fn bar_edges(f: &Frame) -> u32 {
+        let (w, h) = (f.width, f.height);
+        let at = |x: u32, y: u32| {
+            let i = ((y * w + x) * 4) as usize;
+            [f.rgba[i] as i32, f.rgba[i + 1] as i32, f.rgba[i + 2] as i32]
+        };
+        let samples = 120u32;
+        // Each row's longest even run: (first sample, past the last, colour).
+        let runs: Vec<Option<(u32, u32, [i32; 3])>> = (h * 3 / 100..h * 97 / 100)
+            .map(|y| {
+                let (mut start, mut from, mut run) = ([0; 3], 0u32, 0u32);
+                let mut best: Option<(u32, u32, [i32; 3])> = None;
+                for k in 0..samples {
+                    let p = at(w * (2 + k * 96 / samples) / 100, y);
+                    if run > 0 && (0..3).all(|c| (p[c] - start[c]).abs() <= 1) {
+                        run += 1;
+                    } else if steam_dark(p) {
+                        (start, from, run) = (p, k, 1);
+                    } else {
+                        run = 0;
+                    }
+                    if run > best.map_or(0, |(a, b, _)| b - a) {
+                        best = Some((from, k + 1, start));
+                    }
                 }
+                best.filter(|&(a, b, _)| (b - a) * 100 >= samples * 20)
+            })
+            .collect();
+        // An edge: two even rows of one colour, then (past a row for the edge itself) two of
+        // another, along most of the same stretch. A soft shading (each row a shade off the one
+        // before) is no edge.
+        let same = |a: [i32; 3], b: [i32; 3], d: i32| (0..3).all(|c| (a[c] - b[c]).abs() <= d);
+        let mut edges = 0;
+        let mut last_edge = None;
+        for (i, rows) in runs.windows(5).enumerate() {
+            let [Some(a), Some(a2), _, Some(b), Some(b2)] =
+                [rows[0], rows[1], rows[2], rows[3], rows[4]]
+            else {
+                continue;
+            };
+            let overlap = a.1.min(b.1).saturating_sub(a.0.max(b.0));
+            if same(a.2, a2.2, 1)
+                && same(b.2, b2.2, 1)
+                && !same(a.2, b.2, 5)
+                && overlap * 100 >= samples * 15
+            {
+                if last_edge.is_none_or(|l| i > l + 3) {
+                    edges += 1;
+                }
+                last_edge = Some(i);
             }
         }
-        hit * 100 >= cols * rows * 70
+        edges
     }
 
     /// Size of the work-space version of a `w` x `h` window.
@@ -9558,14 +9694,35 @@ pub mod vision {
         if buttons.is_empty() {
             return Some((w / 2, h / 2));
         }
-        // A big green button is tapped only as a worker's "LEVEL UP!" Continue, known by the
-        // level's purple badge right above it. Any other may carry a price in real money (the
-        // store's offers are big green buttons: "Subscribe Now! $9.99/1 month"): nothing on
-        // such a screen is tapped, not even its middle.
-        buttons
-            .into_iter()
-            .find(|&b| level_badge_above(img, b))
-            .map(|b| b.center())
+        // A big green button is tapped only as a "LEVEL UP!" screen's Continue: the only green
+        // button there, under the big white "LEVEL UP!", and with the level's purple badge right
+        // above it (a worker's, a hero's) or in the middle (a dungeon's). Any other may carry a
+        // price in real money (the store's offers are big green buttons: "Subscribe Now!
+        // $9.99/1 month"): nothing on such a screen is tapped, not even its middle.
+        match buttons[..] {
+            [b] if level_up_title(img, b)
+                && (level_badge_above(img, b) || b.center().0.abs_diff(w / 2) <= w / 20) =>
+            {
+                Some(b.center())
+            }
+            _ => None,
+        }
+    }
+
+    /// The big white "LEVEL UP!" across the top of a level up screen, over its button `b`.
+    fn level_up_title(img: &Image, b: Rect) -> bool {
+        let area = Rect::new(
+            b.x.saturating_sub(b.w / 4),
+            img.h * 10 / 100,
+            b.w * 3 / 2,
+            img.h * 17 / 100,
+        )
+        .clamp(img.w, img.h);
+        let white = (area.y..area.y + area.h)
+            .flat_map(|y| (area.x..area.x + area.w).map(move |x| (x, y)))
+            .filter(|&(x, y)| img.get(x, y).iter().all(|&c| c > 235))
+            .count();
+        white * 100 >= (area.w * area.h) as usize * 8
     }
 
     /// A worker's level badge (purple, with the new level) right above the button `b` of a
