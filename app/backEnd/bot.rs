@@ -2244,6 +2244,9 @@ struct RecipeCache {
 #[derive(Clone, Debug)]
 struct CraftTrip {
     since: Instant,
+    /// Only opening the menu to clear the red "!" on Craft (see [`Reading::craft_notice`]):
+    /// no look and no craft (how many slots are free doesn't show).
+    peek: bool,
     /// The menu has shown since the trip began.
     in_menu: bool,
     /// Where the menu's own X is (a close button anywhere else is a popup over the menu).
@@ -2713,6 +2716,8 @@ pub struct Brain {
     retry_next: Option<Instant>,
     /// Not before this, open the crafting menu again.
     craft_next: Option<Instant>,
+    /// When the menu may next be opened just to clear the red "!" on Craft.
+    craft_peek_next: Option<Instant>,
     last_market: Option<Instant>,
     /// Not before this: go to the city, start a quest, look in Goals, put up an offer.
     city_next: Option<Instant>,
@@ -2865,6 +2870,7 @@ impl Brain {
             unknown_since: None,
             retry_next: None,
             craft_next: None,
+            craft_peek_next: None,
             last_market: None,
             city_next: None,
             quest_next: None,
@@ -3826,8 +3832,27 @@ impl Brain {
                 }
                 self.slots_waited = false;
                 self.arm(Timer::Craft, Some(now + CRAFT_RETRY));
-                self.start_crafting(now);
+                self.start_crafting(now, false);
                 return click(at, "Opening the crafting menu", Intent::Navigate);
+            }
+            //    A red "!" on Craft hides how many slots are free (live: after a morning of
+            //    crafting, a recipe's milestone put it there, and no craft was started for as
+            //    long as it showed). Opening the menu clears it; nothing is crafted on this
+            //    trip, the count shows again after it. Not more often than every so often, in
+            //    case it stays.
+            if r.craft_notice
+                && self.craft_peek_next.is_none_or(|t| now >= t)
+                && CRAFTING.iter().all(|&b| (self.known)(b))
+                && let Some(at) = r.button(Button::Craft)
+                && !self.cooling(at, now)
+            {
+                self.craft_peek_next = Some(now + NOTHING_TO_CRAFT_WAIT);
+                self.start_crafting(now, true);
+                return click(
+                    at,
+                    "Opening the crafting menu to see what is new",
+                    Intent::Navigate,
+                );
             }
             let goals_due = self.goals_next.is_none_or(|t| now >= t);
             if goals_due && r.button(Button::Goals).is_some() && self.can(CHECK_GOALS) {
@@ -5012,7 +5037,7 @@ impl Brain {
     /// many crafts as the shop shows free slots: the badge's count once two shop views in a
     /// row agreed on it, else one (a misread count would tap cards into a full queue, which
     /// offers to buy a slot with gems).
-    fn start_crafting(&mut self, now: Instant) {
+    fn start_crafting(&mut self, now: Instant, peek: bool) {
         self.errand = None;
         // A round of its own, not one an errand left (its allowance would forgive a crafting
         // menu that won't read, opened again within seconds): only the trip's own clicks are
@@ -5038,12 +5063,17 @@ impl Brain {
         };
         self.crafting = Some(CraftTrip {
             since: now,
+            peek,
             in_menu: false,
             close: None,
             unread: None,
-            left: self.slots_agreed.filter(|&n| n > 1).unwrap_or(1),
+            left: if peek {
+                0
+            } else {
+                self.slots_agreed.filter(|&n| n > 1).unwrap_or(1)
+            },
             started: 0,
-            surveying: !cached,
+            surveying: !cached && !peek,
             cached,
             found,
             seen,
@@ -5111,6 +5141,9 @@ impl Brain {
 
     /// What the crafting trip saw, kept for the next one (see [`RecipeCache`]).
     fn keep_recipes(&mut self, trip: &CraftTrip, now: Instant) {
+        if trip.peek {
+            return;
+        }
         if !trip.surveying {
             // (A whole look was kept as it ended; what is still craftable of it now.)
             if let Some(c) = self.recipes.as_mut() {
@@ -5438,7 +5471,7 @@ impl Brain {
         // Done: every slot filled, or nothing (more) to craft. Remember what is still
         // craftable for the next trip, and close the menu.
         self.keep_recipes(&trip, now);
-        if !trip.surveying && trip.found.is_empty() {
+        if !trip.peek && !trip.surveying && trip.found.is_empty() {
             // Nothing (more) craftable anywhere: no use opening the menu again for a while,
             // slots free or not. Unless a category wouldn't show: then look again soon.
             if trip.skipped {
@@ -6608,6 +6641,9 @@ pub mod vision {
         pub craft_slot_free: bool,
         /// How many crafting slots are free, when the number on that badge reads.
         pub craft_slots: Option<u32>,
+        /// A red "!" on Craft where the count goes: something new in the crafting menu. The
+        /// game shows it instead of the count of free slots until the menu has been opened.
+        pub craft_notice: bool,
         /// Nothing else is recognized, but the shop is there with its HUD drawn larger than
         /// the size coinKeeper's pictures are of (the game's HUD size setting).
         pub hud_too_big: bool,
@@ -7995,6 +8031,8 @@ pub mod vision {
                     .parse()
                     .ok()
                     .filter(|n| (1..=9).contains(n));
+            } else if r.shop && craft_notice(c, &r) {
+                r.craft_notice = true;
             }
             if r.craft_menu {
                 r.craft_tab = craft_tab(c.image());
@@ -8766,6 +8804,25 @@ pub mod vision {
         } else {
             (w / 2, h / 2)
         })
+    }
+
+    /// A red "!" badge where Craft's count goes (see [`Reading::craft_notice`]): a blob of
+    /// badge red, badge-sized, round about (the red of the button's own art is not there).
+    fn craft_notice(c: &Canvas, r: &Reading) -> bool {
+        let Some((_, craft)) = r.seen.iter().find(|(l, _)| l == "Craft") else {
+            return false;
+        };
+        let area = Rect::new(
+            craft.x + craft.w * 3 / 5,
+            craft.y.saturating_sub(craft.h / 2),
+            craft.w * 3 / 5,
+            craft.h * 3 / 4,
+        )
+        .clamp(c.size().0, c.size().1);
+        let red = |[r, g, b]: [u8; 3]| r > 200 && g < 80 && b < 80;
+        blobs(c.image(), area, 25, red)
+            .into_iter()
+            .any(|b| (12..=26).contains(&b.w) && (12..=26).contains(&b.h) && b.w.abs_diff(b.h) <= 4)
     }
 
     /// The yellow count badge at the top right of the shop's Craft button (a crafting slot is

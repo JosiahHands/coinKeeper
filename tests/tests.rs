@@ -1554,6 +1554,8 @@ mod bot {
         ("craft_medicine_big_hud_960x540", 45675, 380, 70, 210, 90),
         ("craft_medicine_big_hud_960x540", 45765, 870, 40, 90, 100),
         ("craft_medicine_big_hud_960x540", 45865, 0, 260, 960, 280),
+        ("craft_notice_big_hud_960x540", 46145, 760, 360, 200, 180),
+        ("craft_notice_big_hud_960x540", 46325, 0, 420, 100, 120),
     ];
 
     pub(super) fn fixture(name: &str) -> Image {
@@ -3383,6 +3385,47 @@ mod bot {
         b.held(card, t1 + Duration::from_secs(1));
         let (at, why) = clicked(b.decide(&swords, t1 + Duration::from_secs(2)));
         assert_eq!(at, vision::craft_tab_at(swords.size, 2), "{why}");
+    }
+
+    #[test]
+    fn opens_the_crafting_menu_to_clear_the_red_mark_on_craft() {
+        // Live, after a morning of crafting: a red "!" on Craft instead of the count of free
+        // slots (a recipe's milestone), all four slots free, and no craft started for as long
+        // as it showed. Opening the menu clears it.
+        let notice = big("craft_notice_big_hud_960x540");
+        assert!(notice.shop && notice.craft_notice, "{:?}", notice.seen);
+        assert!(!notice.craft_slot_free, "no count to go by");
+        for &(name, ..) in SCREENS {
+            assert!(!read(name).craft_notice, "{name}");
+        }
+        assert!(!big("craft_slots_free_big_hud_960x540").craft_notice);
+
+        let mut b = real_brain(Settings {
+            use_market: false,
+            ..Settings::default()
+        });
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let craft = notice.button(Button::Craft).unwrap();
+        let (at, why) = clicked(b.decide(&notice, t0));
+        assert_eq!(at, craft, "{why}");
+        b.clicked(at, t0);
+        b.reacted(at);
+        // In the menu: no look round it and no craft (how many slots are free didn't show),
+        // just out again.
+        let menu = CraftMenu::on(1).screen();
+        let (at, why) = clicked(b.decide(&menu, s(2)));
+        assert_eq!(Some(at), menu.button(Button::Close), "{why}");
+        b.clicked(at, s(2));
+        b.reacted(at);
+        // A mark that stays isn't chased.
+        let a = b.decide(&notice, s(60));
+        assert!(
+            !matches!(&a, Action::Click { at, .. } if *at == craft),
+            "{a:?}"
+        );
+        let (at, _) = clicked(b.decide(&notice, s(11 * 60)));
+        assert_eq!(at, craft);
     }
 
     #[test]
@@ -5454,6 +5497,10 @@ missing_requirements_960x540 1.6 |
             (
                 "craft_medicine_big_hud_960x540 1.6",
                 "Close@574,61 CraftAgain@258,194",
+            ),
+            (
+                "craft_notice_big_hud_960x540 1.6",
+                "City@29,305 Craft@542,306",
             ),
         ];
         let mut want: std::collections::BTreeMap<String, String> = V030_BUTTONS
