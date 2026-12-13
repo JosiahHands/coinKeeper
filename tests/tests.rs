@@ -1368,6 +1368,29 @@ mod bot {
     //! - craft_locked_big_hud_960x540: armor, shoes: Flip-Flops 2 (a blueprint to research, 428/1
     //!   scrolls, no red count on it), Trailblazers 1 and Leather Boots 1, craftable. Tapped, the
     //!   locked one opened its Blueprint Research: the game said no every 2 min one morning.
+    //!
+    //! Live in v0.4.3 at the large HUD (level-31 shop, inventory full, four crafts "Ready",
+    //! December 2026; captured at 1600x900, stored at 960x540). No sale in 40 minutes: after
+    //! Design, Done the counter sits low, the queue half under the crafting slots.
+    //! - shop_customers_under_bar_big_hud_960x540: three bubbles: a yellow one with a red gift
+    //!   (a customer's gift) at 840,665 of 1600x900, the front customer's armor bubble at 920,725
+    //!   with its lower half and tail under the Ready slots, and the shopkeeper's own bubble (a
+    //!   purple gift, behind the counter) at 975,605, which never reacts to a tap.
+    //! - shop_counter_low_big_hud_960x540: the same view: a yellow lightning bubble (a helper's
+    //!   free energy) at 840,665 and a story NPC's "!" at 922,712, half under the slots.
+    //! - shop_zoomed_in_big_hud_960x540: the camera nearer, a purple-gift bubble at 1130,725 all
+    //!   but its top under the third Ready slot.
+    //! - after_sale_big_hud_960x540: the same shop just after selling to the front customer.
+    //! - gift_offer_big_hud_960x540: what the yellow gift bubble opens: "Geo has a gift for
+    //!   you!" (Gift FREE!) with Refuse, Accept and Wait.
+    //! - gift_open_big_hud_960x540: after Accept, letterboxed: "Click to open the gift!".
+    //! - helper_offer_big_hud_960x540: the lightning bubble's "Aliv wants to help with
+    //!   cleaning!" (+420 energy, FREE!) with Refuse, Accept and Wait.
+    //! - story_big_hud_960x540: the "!" NPC's story line (Donovan), letterboxed, with its ▼.
+    //! - sell_gambeson_big_hud_960x540: the armor bubble's "Ninja Lv. 16 wants to buy"
+    //!   (Gambeson, 290) at energy 273/293, with Small talk, Discount, Surcharge, Sell.
+    //! - refuse_warning_big_hud_960x540: "Warning! ... Donovan will return later" (No, Yes) after
+    //!   turning a customer away, at this HUD.
 
     use coinkeeper::bot::vision::{
         self, Bubble, BubbleKind, Button, Canvas, Dir, Image, Library, OfferForm, OfferStep,
@@ -1431,6 +1454,16 @@ mod bot {
         ("upgrade_trunk_big_hud_960x540", 43045, 960, 540),
         ("upgrade_in_progress_big_hud_960x540", 43585, 960, 540),
         ("worker_level_up_big_hud_960x540", 46915, 960, 540),
+        ("shop_customers_under_bar_big_hud_960x540", 47455, 960, 540),
+        ("shop_counter_low_big_hud_960x540", 47995, 960, 540),
+        ("shop_zoomed_in_big_hud_960x540", 48535, 960, 540),
+        ("gift_offer_big_hud_960x540", 49075, 960, 540),
+        ("gift_open_big_hud_960x540", 49615, 960, 540),
+        ("helper_offer_big_hud_960x540", 50155, 960, 540),
+        ("story_big_hud_960x540", 50695, 960, 540),
+        ("sell_gambeson_big_hud_960x540", 51235, 960, 540),
+        ("refuse_warning_big_hud_960x540", 51775, 960, 540),
+        ("after_sale_big_hud_960x540", 52315, 960, 540),
         ("tutorial_1280x720", 9403, 1280, 720),
     ];
 
@@ -5742,6 +5775,42 @@ missing_requirements_960x540 1.6 |
                 "Close@574,61 CraftAgain@155,194",
             ),
             ("worker_level_up_big_hud_960x540 1.6", "Continue@413,296"),
+            // v0.4.4: customers queued under the crafting slots, and what their bubbles open.
+            (
+                "shop_customers_under_bar_big_hud_960x540 1.6",
+                "City@29,305 CollectCraft@480,309 Craft@542,306 Design@250,312 FurnitureComplete@302,140 Goals@141,310",
+            ),
+            (
+                "shop_counter_low_big_hud_960x540 1.6",
+                "City@29,305 CollectCraft@480,309 Craft@542,306 Design@250,312 FurnitureComplete@302,140 Goals@141,310",
+            ),
+            (
+                "shop_zoomed_in_big_hud_960x540 1.6",
+                "City@29,305 Craft@542,306 Design@250,312 FurnitureComplete@303,119 Goals@141,310",
+            ),
+            (
+                "after_sale_big_hud_960x540 1.6",
+                "City@29,305 CollectCraft@480,309 Craft@542,306 Design@250,312 FurnitureComplete@302,140 Goals@141,310",
+            ),
+            (
+                "gift_offer_big_hud_960x540 1.6",
+                "Accept@431,246 Refuse@136,245",
+            ),
+            (
+                "helper_offer_big_hud_960x540 1.6",
+                "Accept@431,246 Refuse@136,245",
+            ),
+            // (A tap anywhere opens the gift; a story line waits for a tap: `more`, no button.)
+            ("gift_open_big_hud_960x540 1.6", ""),
+            ("story_big_hud_960x540 1.6", ""),
+            (
+                "sell_gambeson_big_hud_960x540 1.6",
+                "Discount@426,136 Refuse@136,245 Sell@420,245 Surcharge@454,189",
+            ),
+            (
+                "refuse_warning_big_hud_960x540 1.6",
+                "ConfirmRefuse@364,237",
+            ),
         ];
         let mut want: std::collections::BTreeMap<String, String> = V030_BUTTONS
             .lines()
@@ -7545,6 +7614,256 @@ missing_requirements_960x540 1.6 |
                 }
             }
         }
+    }
+
+    // ---- v0.4.4: the queue half under the crafting slots (Large HUD captures) ----
+
+    /// The customers' bubbles (not "!") of `r`, in 1600x900 window pixels.
+    fn customers_px(r: &Reading) -> Vec<(u32, u32)> {
+        r.bubbles
+            .iter()
+            .filter(|b| b.kind != BubbleKind::Talk)
+            .map(|b| px_of(r, b.center))
+            .collect()
+    }
+
+    fn near_px(r: &Reading, at: (u32, u32), want: (u32, u32), tol: u32) -> bool {
+        near(px_of(r, at), want, tol)
+    }
+
+    /// Where the game's bottom bar and crafting slots start, in 1600x900 window pixels:
+    /// nothing tapped as a customer may be below it.
+    const SLOTS_TOP_PX: u32 = 740;
+
+    #[test]
+    fn finds_the_customers_queued_under_the_crafting_slots() {
+        // Live, v0.4.3: no sale in 40 minutes. Only the shopkeeper's own bubble (975,605) was
+        // seen: the yellow gift bubble's tail hung below where tails were looked for, and the
+        // front customer's bubble had its tail and lower half under the Ready slots.
+        let r = at_big("shop_customers_under_bar_big_hud_960x540");
+        assert!(r.shop);
+        let found = customers_px(&r);
+        assert_eq!(found.len(), 3, "{found:?} in {:#?}", r.bubbles);
+        let yellow = r
+            .bubbles
+            .iter()
+            .find(|b| near_px(&r, b.center, (840, 665), 20))
+            .unwrap_or_else(|| panic!("no yellow gift bubble in {found:?}"));
+        assert!(yellow.yellow, "{yellow:?}");
+        // The front customer: tapped on what shows of the bubble (720 of 1600x900 tapped live
+        // sold to them), never on the Ready slot below it.
+        let front = r
+            .bubbles
+            .iter()
+            .find(|b| near_px(&r, b.center, (920, 716), 14))
+            .unwrap_or_else(|| panic!("no front customer in {found:?}"));
+        assert!(!front.yellow && px_of(&r, front.center).1 < SLOTS_TOP_PX - 10);
+        // The last look before the click finds it there again (the tap isn't held back).
+        let img = fixture("shop_customers_under_bar_big_hud_960x540");
+        let frame = Frame {
+            width: img.w,
+            height: img.h,
+            rgba: img
+                .px
+                .iter()
+                .flat_map(|p| [p[0], p[1], p[2], 255])
+                .collect(),
+        };
+        let check = coinkeeper::bot::Recheck::new(&frame, &r, vision::HUD_SIZES[1], front.center);
+        assert_eq!(check.check(&frame), Ok(()));
+        assert!(found.iter().any(|&p| near(p, (975, 605), 14)), "{found:?}");
+        // The same queue with a helper's yellow lightning bubble in it (the "!" beside it is a
+        // story NPC, never served).
+        let r = at_big("shop_counter_low_big_hud_960x540");
+        let found = customers_px(&r);
+        assert!(found.iter().any(|&p| near(p, (840, 665), 20)), "{found:?}");
+        assert!(found.iter().any(|&p| near(p, (975, 605), 14)), "{found:?}");
+        assert!(!found.iter().any(|&p| near(p, (922, 712), 30)), "{found:?}");
+        // Zoomed in: a bubble all but its top under the third slot.
+        let r = at_big("shop_zoomed_in_big_hud_960x540");
+        let found = customers_px(&r);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(near(found[0], (1130, 712), 16), "{found:?}");
+        assert!(found[0].1 < SLOTS_TOP_PX - 10, "{found:?}");
+    }
+
+    #[test]
+    fn bubbles_covered_by_the_bar_are_seen_only_in_the_shop_and_only_where_they_are() {
+        // Bubbles found by their paper rather than their tails (no tail score): only the ones
+        // the bar or the slots hide, and none on any other screenshot, at either HUD size.
+        let mut names: Vec<&str> = SCREENS
+            .iter()
+            .map(|s| s.0)
+            .chain(PIECES.iter().map(|p| p.0))
+            .collect();
+        names.dedup();
+        let mut got = Vec::new();
+        for name in names {
+            for hud in vision::HUD_SIZES {
+                let r = Library::get().read(&Canvas::with_hud(fixture(name), hud));
+                for b in r.bubbles.iter().filter(|b| b.score == 0.0) {
+                    assert!(r.shop, "{name} at {hud}: {b:?}");
+                    let (x, y) = px_of(&r, b.center);
+                    got.push(format!("{name} {hud}: {},{}", x / 10 * 10, y / 10 * 10));
+                }
+            }
+        }
+        assert_eq!(
+            got,
+            [
+                // (The yellow gift low in the 1280x673 shop, its tail on the bar.)
+                "craft_ready_1280x673 1: 1200,760",
+                "craft_ready_pulse_1280x673 1: 1200,760",
+                "craft_running_1280x673 1: 1200,760",
+                "shop_customers_under_bar_big_hud_960x540 1.6: 920,710",
+                "shop_zoomed_in_big_hud_960x540 1.6: 1130,710",
+            ]
+        );
+    }
+
+    /// The bot loop on a screen that never changes: every click goes unanswered (as the live
+    /// shop's bubble did, and the crafts the full inventory won't take). The clicks made over
+    /// `secs` seconds, in 1600x900 window pixels.
+    fn unanswered_clicks(b: &mut Brain, r: &Reading, secs: u64) -> Vec<((u32, u32), String)> {
+        let t0 = Instant::now();
+        let mut clicks = Vec::new();
+        let mut t = Duration::ZERO;
+        while t < Duration::from_secs(secs) {
+            let now = t0 + t;
+            match b.decide(r, now) {
+                Action::Click { at, why, .. } => {
+                    b.clicked(at, now);
+                    t += Duration::from_millis(2600);
+                    b.no_reaction(at, t0 + t);
+                    clicks.push((px_of(r, at), why));
+                }
+                _ => t += Duration::from_secs(1),
+            }
+        }
+        clicks
+    }
+
+    #[test]
+    fn sells_to_the_queue_under_the_ready_slots_instead_of_tapping_the_shopkeeper() {
+        // The 0-sales state: inventory full (the finished crafts can't be collected), the
+        // queue half under the slots. The front customer is served first, and the shopkeeper's
+        // bubble, which never reacts, is soon left alone.
+        let r = at_big("shop_customers_under_bar_big_hud_960x540");
+        let mut b = real_brain(Settings::default());
+        let clicks = unanswered_clicks(&mut b, &r, 5 * 60);
+        let served: Vec<_> = clicks
+            .iter()
+            .filter(|(_, why)| why.contains("customer"))
+            .map(|(p, _)| *p)
+            .collect();
+        let front = served
+            .iter()
+            .position(|&p| near(p, (920, 716), 14))
+            .unwrap_or_else(|| panic!("the front customer never served: {clicks:?}"));
+        // Nearest the counter first: no other customer before them.
+        assert_eq!(front, 0, "{served:?}");
+        assert!(
+            served.iter().any(|&p| near(p, (840, 665), 20)),
+            "the yellow gift never tapped: {served:?}"
+        );
+        // None of it below the top of the slots (the Ready label would collect a craft).
+        assert!(served.iter().all(|p| p.1 < SLOTS_TOP_PX), "{served:?}");
+        let shopkeeper = served.iter().filter(|&&p| near(p, (975, 605), 14)).count();
+        assert!(
+            (1..=3).contains(&shopkeeper),
+            "the shopkeeper's bubble tapped {shopkeeper} times in 5 min: {served:?}"
+        );
+    }
+
+    #[test]
+    fn leaves_a_bubble_alone_after_taps_it_doesnt_react_to() {
+        // Only the shopkeeper's bubble on screen (the live shop's every 6 s for 25 min).
+        let mut r = at_big("shop_customers_under_bar_big_hud_960x540");
+        let size = r.size;
+        let shopkeeper =
+            |p: (u32, u32)| near((p.0 * 1600 / size.0, p.1 * 900 / size.1), (975, 605), 14);
+        r.bubbles.retain(|b| shopkeeper(b.center));
+        r.buttons
+            .retain(|(k, _)| !matches!(k, Button::CollectCraft | Button::FurnitureComplete));
+        assert_eq!(r.bubbles.len(), 1);
+        let at = r.bubbles[0].center;
+        let t0 = Instant::now();
+        let mut b = real_brain(Settings::default());
+        for n in 0..3 {
+            let now = t0 + Duration::from_secs(10 * n);
+            let (tap, why) = clicked(b.decide(&r, now));
+            assert_eq!(tap, at, "tap {n}: {why}");
+            b.clicked(tap, now);
+            b.no_reaction(tap, now + Duration::from_secs(3));
+        }
+        // Then it's left alone for minutes...
+        for s in [40, 120, 280] {
+            if let Action::Click { at: tap, why, .. } = b.decide(&r, t0 + Duration::from_secs(s)) {
+                assert!(!near(tap, at, 6), "{s} s: {why}");
+                b.clicked(tap, t0 + Duration::from_secs(s));
+            }
+        }
+        // ...and tried again after that.
+        let late = t0 + Duration::from_secs(10 * 60);
+        let mut b2 = real_brain(Settings::default());
+        let (tap, _) = clicked(b2.decide(&r, late));
+        assert_eq!(tap, at);
+        let tries = (0..20)
+            .filter_map(|n| match b.decide(&r, late + Duration::from_secs(7 * n)) {
+                Action::Click { at: tap, .. } => {
+                    b.clicked(tap, late + Duration::from_secs(7 * n));
+                    Some(tap)
+                }
+                _ => None,
+            })
+            .filter(|&tap| tap == at)
+            .count();
+        assert!(tries > 0, "never tried again");
+        // A tap that got a reaction in between starts the count again.
+        let mut b = real_brain(Settings::default());
+        for n in 0..6 {
+            let now = t0 + Duration::from_secs(10 * n);
+            let (tap, _) = clicked(b.decide(&r, now));
+            assert_eq!(tap, at, "tap {n}");
+            b.clicked(tap, now);
+            if n % 2 == 0 {
+                b.no_reaction(tap, now + Duration::from_secs(3));
+            } else {
+                b.reacted(tap);
+            }
+        }
+    }
+
+    #[test]
+    fn answers_every_dialog_the_queues_bubbles_open_at_the_large_hud() {
+        let t0 = Instant::now();
+        let first = |name: &str| {
+            let r = at_big(name);
+            let mut b = real_brain(Settings::default());
+            // (Past the moment a dialog may still be sliding in.)
+            b.decide(&r, t0);
+            let (at, why) = clicked(b.decide(&r, t0 + Duration::from_secs(4)));
+            (px_of(&r, at), why)
+        };
+        // The yellow gift bubble's "Geo has a gift for you!": Accept (free).
+        let on_accept = |p: (u32, u32)| (1000..1380).contains(&p.0) && (615..695).contains(&p.1);
+        let (at, why) = first("gift_offer_big_hud_960x540");
+        assert!(on_accept(at), "{at:?} {why}");
+        // Then "Click to open the gift!": tap it.
+        let (at, why) = first("gift_open_big_hud_960x540");
+        assert!(why.contains("dialog"), "{why}");
+        assert!(at.1 > 150 && at.1 < 780, "{at:?}");
+        // The lightning bubble's helper ("+420 energy, FREE!"): Accept, never a gem button.
+        let (at, why) = first("helper_offer_big_hud_960x540");
+        assert!(on_accept(at), "{at:?} {why}");
+        // The "!" NPC's story: read on (its ▼).
+        let (at, why) = first("story_big_hud_960x540");
+        assert!(why.contains("dialog"), "{why}");
+        assert!(near(at, (1490, 836), 30), "{at:?}");
+        // The front customer's Gambeson: sold (at 93% energy, surcharged), never refused.
+        let (at, why) = first("sell_gambeson_big_hud_960x540");
+        assert!(why.contains("Surcharg") || why.contains("Sell"), "{why}");
+        assert!(at.0 > 1000, "{at:?} {why}");
     }
 }
 
