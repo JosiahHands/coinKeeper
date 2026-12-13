@@ -1348,6 +1348,26 @@ mod bot {
     //! Live in v0.4.1 at the large HUD (captured at 1600x900, stored at 960x540):
     //! - upgrade_in_progress_big_hud_960x540: the shop with a furniture upgrade still going: its
     //!   green arrow and a "2h 59m" timer in the tag over the piece, no "COMPLETE".
+    //!
+    //! Live in v0.4.1 at the large HUD, kept in pieces (level-31 shop, gold 30.72M, December
+    //! 2026). Overnight the shop showed four free crafting slots for five hours while the bot
+    //! only looked at the crafting menu's Recent tab, whose recipes all lacked a quest component:
+    //! - craft_slots_free_big_hud_960x540: the shop's bottom bar, its Craft badge "4" (four free
+    //!   slots).
+    //! - craft_recent_big_hud_960x540: the crafting menu (title, red X, the cards and tab bars) on
+    //!   ★ Recent: Studded Armor 4, Black Robe 2, Gladius 3, Balisong 4, Stealth Knife 3, Sweet
+    //!   Grass 2, each short of a component ("0/2" in red).
+    //! - craft_swords_big_hud_960x540: weapons, swords (seven kinds, swords selected): Espada 5
+    //!   (locked), Cutlass 4 and Gladius 3 (short), Arboreal Blade (locked), Arming Sword 2 (9
+    //!   iron) and Squire Sword 1, craftable.
+    //! - craft_heavy_armor_big_hud_960x540: armor, heavy armor (ten kinds): Hauberk (locked),
+    //!   Scale Armor 3 (short), Iron Mail 2 (12 iron) and Breastplate 1 (5 iron), craftable.
+    //! - craft_medicine_big_hud_960x540: other, herbs (six kinds, the amulet's a thin outline):
+    //!   Moon Powder (locked), Sweet Grass 2 (short), Mintyleaf Herb 1 (9 herbs), craftable. Left
+    //!   on this tab the bot took the menu for something else and reopened it every 13 s.
+    //! - craft_locked_big_hud_960x540: armor, shoes: Flip-Flops 2 (a blueprint to research, 428/1
+    //!   scrolls, no red count on it), Trailblazers 1 and Leather Boots 1, craftable. Tapped, the
+    //!   locked one opened its Blueprint Research: the game said no every 2 min one morning.
 
     use coinkeeper::bot::vision::{
         self, Bubble, BubbleKind, Button, Canvas, Dir, Image, Library, OfferForm, OfferStep,
@@ -1410,6 +1430,7 @@ mod bot {
         ("camera_on_counter_big_hud_960x540", 42505, 960, 540),
         ("upgrade_trunk_big_hud_960x540", 43045, 960, 540),
         ("upgrade_in_progress_big_hud_960x540", 43585, 960, 540),
+        ("worker_level_up_big_hud_960x540", 46915, 960, 540),
         ("tutorial_1280x720", 9403, 1280, 720),
     ];
 
@@ -1523,6 +1544,25 @@ mod bot {
         // The Collection Book's "PAGE UNLOCKED" at the large HUD: its title, and its buttons.
         ("page_unlocked_big_hud_960x540", 41800, 320, 30, 320, 80),
         ("page_unlocked_big_hud_960x540", 41880, 270, 450, 420, 85),
+        // Crafting at the large HUD: the shop's bottom bar; the menu's title, X and bottom half.
+        ("craft_slots_free_big_hud_960x540", 44125, 0, 400, 960, 140),
+        ("craft_recent_big_hud_960x540", 44265, 380, 70, 210, 90),
+        ("craft_recent_big_hud_960x540", 44355, 870, 40, 90, 100),
+        ("craft_recent_big_hud_960x540", 44455, 0, 260, 960, 280),
+        ("craft_swords_big_hud_960x540", 44735, 380, 70, 210, 90),
+        ("craft_swords_big_hud_960x540", 44825, 870, 40, 90, 100),
+        ("craft_swords_big_hud_960x540", 44925, 0, 260, 960, 280),
+        ("craft_heavy_armor_big_hud_960x540", 45205, 380, 70, 210, 90),
+        ("craft_heavy_armor_big_hud_960x540", 45295, 870, 40, 90, 100),
+        ("craft_heavy_armor_big_hud_960x540", 45395, 0, 260, 960, 280),
+        ("craft_medicine_big_hud_960x540", 45675, 380, 70, 210, 90),
+        ("craft_medicine_big_hud_960x540", 45765, 870, 40, 90, 100),
+        ("craft_medicine_big_hud_960x540", 45865, 0, 260, 960, 280),
+        ("craft_locked_big_hud_960x540", 46825, 380, 70, 210, 90),
+        ("craft_locked_big_hud_960x540", 46445, 870, 40, 90, 100),
+        ("craft_locked_big_hud_960x540", 46545, 0, 260, 960, 280),
+        ("craft_notice_big_hud_960x540", 46145, 760, 360, 200, 180),
+        ("craft_notice_big_hud_960x540", 46325, 0, 420, 100, 120),
     ];
 
     pub(super) fn fixture(name: &str) -> Image {
@@ -2162,14 +2202,16 @@ mod bot {
         let (at, why) = clicked(b.decide(&shop, t0 + Duration::from_secs(2)));
         assert_eq!(at, (902, 508));
         assert!(why.contains("crafting"));
-        // ...and craft again once that menu shows its button.
+        // ...and look through it for something to craft (on Recent: the weapons next).
         let menu = Reading {
             size: (960, 540),
-            buttons: vec![(Button::CraftAgain, (500, 300))],
+            craft_menu: true,
+            craft_tab: Some(0),
+            buttons: vec![(Button::Close, (941, 61))],
             ..Reading::default()
         };
-        let (at, _) = clicked(b.decide(&menu, t0 + Duration::from_secs(3)));
-        assert_eq!(at, (500, 300));
+        let (at, why) = clicked(b.decide(&menu, t0 + Duration::from_secs(3)));
+        assert_eq!(at, vision::craft_tab_at((960, 540), 1), "{why}");
     }
 
     #[test]
@@ -2944,8 +2986,13 @@ mod bot {
             xs[5].0.abs_diff(774) <= 4,
             "Balisong is the 6th card shown: {xs:?}"
         );
-        // The first craftable card is what gets tapped.
-        assert!(near(r.button(Button::CraftAgain).unwrap(), (52, 364), 6));
+        // Their tiers, from the number in each card's corner (read at 1280x673, cards a little
+        // off their 16:9 places).
+        let tiers: Vec<Option<u32>> = r.craft_cards.iter().map(|k| k.tier).collect();
+        let want = [3, 2, 4, 3, 3, 4, 2].map(Some);
+        assert_eq!(tiers, want, "{:?}", r.craft_cards);
+        // The card to craft: the highest tier there is everything for (Studded Armor, 4).
+        assert!(near(r.button(Button::CraftAgain).unwrap(), (258, 364), 6));
         // No cards anywhere else.
         for name in [
             "market_1280x673.png",
@@ -3015,61 +3062,682 @@ mod bot {
         );
         let (at, why) = clicked(b.decide(&shop(true), t0));
         assert_eq!(at, (902, 508), "{why}");
-        // The real menu: the first card that can be made, then the menu is closed.
-        let menu = read("craft_menu_1280x673.png");
-        let (at, why) = clicked(b.decide(&menu, t0 + Duration::from_secs(1)));
-        assert!(near(at, (52, 364), 6), "{at:?} ({why})");
-        let (at, _) = clicked(b.decide(&menu, t0 + Duration::from_secs(2)));
-        assert!(near(at, (941, 61), 6), "closes the menu: {at:?}");
     }
 
     #[test]
-    fn retries_an_errand_step_whose_click_was_not_sent() {
-        let t0 = Instant::now();
-        let shop = Reading {
-            size: (960, 540),
-            shop: true,
-            craft_slot_free: true,
-            buttons: vec![(Button::City, (29, 507)), (Button::Craft, (902, 508))],
-            ..Reading::default()
+    fn crafting_menu_reads_on_every_category() {
+        // The shop's Craft badge: four slots free.
+        let shop = big("craft_slots_free_big_hud_960x540");
+        assert!(shop.shop && shop.craft_slot_free);
+        assert_eq!(shop.craft_slots, Some(4));
+        // Each category the menu can be on (the medicine tab, with only two cards, used to be
+        // taken for something else): which is selected, its kinds, and every card's place,
+        // whether there is everything for it, and its tier.
+        // A card: where (x), whether there is everything for it, its tier.
+        type Shown = Vec<(u32, bool, Option<u32>)>;
+        let cards = |r: &Reading| -> Shown {
+            r.craft_cards
+                .iter()
+                .map(|k| (k.at.0, k.craftable, k.tier))
+                .collect()
         };
+        let screens: [(&str, usize, usize, Shown); 4] = [
+            (
+                "craft_recent_big_hud_960x540",
+                0,
+                0,
+                [52, 155, 258, 361, 464, 568]
+                    .into_iter()
+                    .zip([4, 2, 3, 4, 3, 2])
+                    .map(|(x, t)| (x, false, Some(t)))
+                    .collect(),
+            ),
+            (
+                "craft_swords_big_hud_960x540",
+                1,
+                7,
+                vec![
+                    (155, false, Some(4)),
+                    (361, false, Some(3)),
+                    (464, true, Some(2)),
+                    (568, true, Some(1)),
+                ],
+            ),
+            (
+                "craft_heavy_armor_big_hud_960x540",
+                2,
+                10,
+                vec![
+                    (155, false, Some(3)),
+                    (258, true, Some(2)),
+                    (361, true, Some(1)),
+                ],
+            ),
+            (
+                "craft_medicine_big_hud_960x540",
+                3,
+                6,
+                vec![(155, false, Some(2)), (258, true, Some(1))],
+            ),
+        ];
+        for (name, tab, kinds, want) in screens {
+            let r = big(name);
+            assert!(r.craft_menu && !r.shop, "{name}");
+            assert_eq!(r.craft_tab, Some(tab), "{name}");
+            assert_eq!(cards(&r), want, "{name}");
+            assert!(
+                near(r.button(Button::Close).unwrap(), (574, 61), 4),
+                "{name}"
+            );
+            if tab > 0 {
+                assert_eq!(r.craft_kinds.len(), kinds, "{name}: {:?}", r.craft_kinds);
+                assert_eq!(r.craft_kind, Some(0), "{name}");
+            }
+            // Its category tabs are where the bot clicks them.
+            assert!(near(vision::craft_tab_at(r.size, 2), (491, 317), 1));
+        }
+        // Nothing of the sort at the usual HUD size, nor on any other screen.
+        for name in ["craft_swords_big_hud_960x540", "inventory_1600x900"] {
+            let r = read(name);
+            assert!(!r.craft_menu && r.craft_tab.is_none(), "{name}");
+        }
+    }
+
+    /// The crafting menu at the large HUD as the game shows it: the real captures for what they
+    /// are of (★ Recent; swords, heavy armor and herbs, each its category's first kind), and for
+    /// every other kind a copy of the swords capture with no card in it. The game remembers
+    /// each category's last kind.
+    struct CraftMenu {
+        tab: usize,
+        kind: [usize; 5],
+        /// Every card shows short of something...
+        bare: bool,
+        /// ...or will once this many more crafts are started (what is on hand runs out).
+        stock: Option<u32>,
+        taps: Vec<(u32, u32)>,
+        closed: bool,
+    }
+
+    /// Kinds per category in [`CraftMenu`]: the captures' counts, and three enchantments.
+    const MENU_KINDS: [usize; 5] = [0, 7, 10, 6, 3];
+
+    impl CraftMenu {
+        fn on(tab: usize) -> Self {
+            Self {
+                tab,
+                kind: [0; 5],
+                bare: false,
+                stock: None,
+                taps: Vec::new(),
+                closed: false,
+            }
+        }
+
+        fn screen(&self) -> Reading {
+            let k = self.kind[self.tab];
+            let real = match (self.tab, k) {
+                (0, _) => Some("craft_recent_big_hud_960x540"),
+                (1, 0) => Some("craft_swords_big_hud_960x540"),
+                (2, 0) => Some("craft_heavy_armor_big_hud_960x540"),
+                (3, 0) => Some("craft_medicine_big_hud_960x540"),
+                _ => None,
+            };
+            let mut r = big(real.unwrap_or("craft_swords_big_hud_960x540"));
+            if real.is_none() {
+                r.craft_tab = Some(self.tab);
+                r.craft_kinds = (0..MENU_KINDS[self.tab] as u32)
+                    .map(|i| (16 + 31 * i, 315))
+                    .collect();
+                r.craft_kind = Some(k);
+                r.craft_cards.clear();
+            }
+            if self.bare || real.is_none() {
+                r.craft_cards.iter_mut().for_each(|c| c.craftable = false);
+                r.buttons.retain(|(b, _)| *b != Button::CraftAgain);
+            }
+            r
+        }
+
+        /// The game's answer to a click at `at` on `r`. A click on anything else (a card short
+        /// of something, which offers to buy what is missing with gems) fails the test.
+        fn press(&mut self, r: &Reading, at: (u32, u32)) {
+            if let Some(t) = (0..5).find(|&t| vision::craft_tab_at(r.size, t) == at) {
+                self.tab = t;
+            } else if let Some(k) = r.craft_kinds.iter().position(|&p| p == at) {
+                self.kind[self.tab] = k;
+            } else if r.craft_cards.iter().any(|c| c.craftable && c.at == at) {
+                self.taps.push(at);
+                if let Some(n) = self.stock.as_mut() {
+                    *n = n.saturating_sub(1);
+                    self.bare |= *n == 0;
+                }
+            } else if r.button(Button::Close) == Some(at) {
+                self.closed = true;
+            } else {
+                panic!("clicked {at:?}, nothing to click there: {r:?}");
+            }
+        }
+    }
+
+    /// From `shop`, open the crafting menu (at `t0`) and play `menu` to the bot until it closes
+    /// it: why it made each click in the menu.
+    fn craft_trip(b: &mut Brain, shop: &Reading, menu: &mut CraftMenu, t0: Instant) -> Vec<String> {
+        open_craft_menu(b, shop, t0);
+        let mut whys = Vec::new();
+        for i in 1..200 {
+            let r = menu.screen();
+            match menu_step(b, menu, &r, t0 + Duration::from_secs(i)) {
+                Ok(why) => whys.push(why),
+                Err(wait) => panic!("expected a click, got a wait ({wait}) after {whys:#?}"),
+            }
+            if menu.closed {
+                return whys;
+            }
+        }
+        panic!("never closed the menu: {whys:#?}");
+    }
+
+    /// From `shop`, press Craft at `t0` (after a second look at the shop, if the free slots
+    /// it reads need it).
+    fn open_craft_menu(b: &mut Brain, shop: &Reading, t0: Instant) {
+        let a = match b.decide(shop, t0) {
+            Action::Wait(why) => {
+                assert!(why.contains("crafting slots"), "{why}");
+                b.decide(shop, t0)
+            }
+            a => a,
+        };
+        let (at, _) = clicked(a);
+        b.clicked(at, t0);
+        b.reacted(at);
+        assert_eq!(
+            Some(at),
+            shop.button(Button::Craft),
+            "opens the crafting menu"
+        );
+    }
+
+    /// The bot's next move on the crafting menu showing `r` at `now`: a click (sent, and played
+    /// on `menu`) and why, or why it waits.
+    fn menu_step(
+        b: &mut Brain,
+        menu: &mut CraftMenu,
+        r: &Reading,
+        now: Instant,
+    ) -> Result<String, String> {
+        match b.decide(r, now) {
+            Action::Click { at, why, .. } => {
+                b.clicked(at, now);
+                b.reacted(at);
+                menu.press(r, at);
+                Ok(why)
+            }
+            Action::Wait(why) => Err(why),
+        }
+    }
+
+    fn looks(whys: &[String]) -> usize {
+        whys.iter().filter(|w| w.starts_with("Looking")).count()
+    }
+
+    #[test]
+    fn fills_every_free_slot_with_the_best_recipe_in_any_category() {
+        // Live, overnight: four slots free for five hours, the bot only ever on Recent, where
+        // every recipe lacked a quest component, while iron piled up for Arming Swords, Iron
+        // Mail and Breastplates in other categories.
         let mut b = real_brain(Settings {
             use_market: false,
             ..Settings::default()
         });
-        b.decide(&shop, t0);
-        let menu = read("craft_menu_1280x673.png");
-        let (card, _) = clicked(b.decide(&menu, t0 + Duration::from_secs(1)));
-        // The user was busy with the mouse: the card tap never happened. Tap it again rather
-        // than closing the menu as if it had.
+        let shop = big("craft_slots_free_big_hud_960x540");
+        let t0 = Instant::now();
+        let mut menu = CraftMenu::on(0);
+        let whys = craft_trip(&mut b, &shop, &mut menu, t0);
+        // Every kind of every category looked at once (the one selected on arriving needs no
+        // click)...
+        assert_eq!(looks(&whys), 1 + 6 + 1 + 9 + 1 + 5 + 1 + 2, "{whys:#?}");
+        // ...then the best recipe there is everything for, tier 2 (Arming Sword, found before
+        // the Iron Mail of the same tier), into all four free slots, and the menu closed.
+        assert_eq!(menu.taps, [(464, 194); 4], "{whys:#?}");
+        assert!(whys.last().unwrap().contains("Closing"), "{whys:#?}");
+
+        // A slot frees up later, and the game reopens the menu on the medicine tab where it
+        // was left: straight to the recipe found a moment ago, no looking through it all again.
+        let mut one = shop.clone();
+        one.craft_slots = Some(1);
+        let mut menu = CraftMenu::on(3);
+        let whys = craft_trip(&mut b, &one, &mut menu, t0 + Duration::from_secs(300));
+        assert_eq!(looks(&whys), 0, "{whys:#?}");
+        assert_eq!(menu.tab, 1, "{whys:#?}");
+        assert_eq!(menu.taps, [(464, 194)], "{whys:#?}");
+        assert_eq!(whys.len(), 3, "weapons, the card, close: {whys:#?}");
+    }
+
+    #[test]
+    fn crafts_whichever_category_the_menu_opens_on() {
+        // Left on the medicine tab, the bot took the menu for something else, closed it, and
+        // reopened it every 13 s until it restarted the game.
+        let mut b = real_brain(Settings {
+            use_market: false,
+            ..Settings::default()
+        });
+        let mut menu = CraftMenu::on(3);
+        let mut two = big("craft_slots_free_big_hud_960x540");
+        two.craft_slots = Some(2);
+        let whys = craft_trip(&mut b, &two, &mut menu, Instant::now());
+        // Herbs first (where it opened), the rest after; two crafts, no more than the free
+        // slots.
+        assert!(whys[0].contains("other"), "{whys:#?}");
+        assert_eq!(looks(&whys), 5 + 1 + 6 + 1 + 9 + 1 + 2, "{whys:#?}");
+        assert_eq!(menu.taps, [(464, 194); 2], "{whys:#?}");
+    }
+
+    #[test]
+    fn one_craft_when_the_free_slots_dont_read() {
+        let mut b = real_brain(Settings {
+            use_market: false,
+            ..Settings::default()
+        });
+        let mut shop = big("craft_slots_free_big_hud_960x540");
+        shop.craft_slots = None;
+        let mut menu = CraftMenu::on(1);
+        let whys = craft_trip(&mut b, &shop, &mut menu, Instant::now());
+        assert_eq!(menu.taps.len(), 1, "{whys:#?}");
+    }
+
+    #[test]
+    fn taps_a_crafting_card_again_when_the_click_was_not_sent() {
+        let mut b = real_brain(Settings {
+            use_market: false,
+            ..Settings::default()
+        });
+        let t0 = Instant::now();
+        let mut one = big("craft_slots_free_big_hud_960x540");
+        one.craft_slots = Some(1);
+        craft_trip(&mut b, &one, &mut CraftMenu::on(1), t0);
+        // The next trip knows where to go: the swords' Arming Sword.
+        let t1 = t0 + Duration::from_secs(300);
+        act(&mut b, &one, t1);
+        let swords = CraftMenu::on(1).screen();
+        let (card, why) = clicked(b.decide(&swords, t1 + Duration::from_secs(1)));
+        assert_eq!(card, (464, 194), "{why}");
+        // The user was busy with the mouse: the tap never happened. Tap it again rather than
+        // closing the menu as if the slot were taken.
         b.click_failed();
-        let (again, _) = clicked(b.decide(&menu, t0 + Duration::from_secs(2)));
+        let (again, _) = clicked(b.decide(&swords, t1 + Duration::from_secs(2)));
         assert_eq!(again, card);
+        b.clicked(again, t1 + Duration::from_secs(2));
+        b.reacted(again);
+        let (close, _) = clicked(b.decide(&swords, t1 + Duration::from_secs(3)));
+        assert_eq!(close, swords.button(Button::Close).unwrap());
+    }
+
+    #[test]
+    fn gives_up_a_crafting_card_held_back_for_something_costly() {
+        let mut b = real_brain(Settings {
+            use_market: false,
+            ..Settings::default()
+        });
+        let t0 = Instant::now();
+        let mut one = big("craft_slots_free_big_hud_960x540");
+        one.craft_slots = Some(1);
+        craft_trip(&mut b, &one, &mut CraftMenu::on(1), t0);
+        let t1 = t0 + Duration::from_secs(300);
+        act(&mut b, &one, t1);
+        let swords = CraftMenu::on(1).screen();
+        let (card, _) = clicked(b.decide(&swords, t1 + Duration::from_secs(1)));
+        assert_eq!(card, (464, 194));
+        // Something priced in gems showed at the card as the click was about to go: not that
+        // one, then. The next best of its tier, the Iron Mail, is in the armor.
+        b.held(card, t1 + Duration::from_secs(1));
+        let (at, why) = clicked(b.decide(&swords, t1 + Duration::from_secs(2)));
+        assert_eq!(at, vision::craft_tab_at(swords.size, 2), "{why}");
+    }
+
+    #[test]
+    fn leaves_a_locked_recipe_alone_though_nothing_on_it_is_red() {
+        let r = big("craft_locked_big_hud_960x540");
+        let cards: Vec<_> = r
+            .craft_cards
+            .iter()
+            .map(|c| (c.craftable, c.tier))
+            .collect();
+        assert_eq!(
+            cards,
+            [(false, Some(2)), (true, Some(1)), (true, Some(1))],
+            "{:?}",
+            r.craft_cards
+        );
+        // The ones with a locked card before keep their reading.
+        let swords = big("craft_swords_big_hud_960x540");
+        assert!(
+            swords
+                .craft_cards
+                .iter()
+                .any(|c| c.craftable && c.tier == Some(2))
+        );
+    }
+
+    #[test]
+    fn opens_the_crafting_menu_to_clear_the_red_mark_on_craft() {
+        // Live, after a morning of crafting: a red "!" on Craft instead of the count of free
+        // slots (a recipe's milestone), all four slots free, and no craft started for as long
+        // as it showed. Opening the menu clears it.
+        let notice = big("craft_notice_big_hud_960x540");
+        assert!(notice.shop && notice.craft_notice, "{:?}", notice.seen);
+        assert!(!notice.craft_slot_free, "no count to go by");
+        for &(name, ..) in SCREENS {
+            assert!(!read(name).craft_notice, "{name}");
+        }
+        assert!(!big("craft_slots_free_big_hud_960x540").craft_notice);
+
+        let mut b = real_brain(Settings {
+            use_market: false,
+            ..Settings::default()
+        });
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let craft = notice.button(Button::Craft).unwrap();
+        let (at, why) = clicked(b.decide(&notice, t0));
+        assert_eq!(at, craft, "{why}");
+        b.clicked(at, t0);
+        b.reacted(at);
+        // In the menu: no look round it and no craft (how many slots are free didn't show),
+        // just out again.
+        let menu = CraftMenu::on(1).screen();
+        let (at, why) = clicked(b.decide(&menu, s(2)));
+        assert_eq!(Some(at), menu.button(Button::Close), "{why}");
+        b.clicked(at, s(2));
+        b.reacted(at);
+        // A mark that stays isn't chased.
+        let a = b.decide(&notice, s(60));
+        assert!(
+            !matches!(&a, Action::Click { at, .. } if *at == craft),
+            "{a:?}"
+        );
+        let (at, _) = clicked(b.decide(&notice, s(11 * 60)));
+        assert_eq!(at, craft);
     }
 
     #[test]
     fn leaves_the_crafting_menu_when_nothing_can_be_made() {
+        let mut b = real_brain(Settings {
+            use_market: false,
+            ..Settings::default()
+        });
+        let shop = big("craft_slots_free_big_hud_960x540");
         let t0 = Instant::now();
-        let mut b = real_brain(Settings::default());
-        let shop = Reading {
-            size: (960, 540),
-            shop: true,
-            craft_slot_free: true,
-            buttons: vec![(Button::City, (29, 507)), (Button::Craft, (902, 508))],
-            ..Reading::default()
-        };
-        b.decide(&shop, t0);
-        // The menu with every card short of something.
-        let mut menu = read("craft_menu_1280x673.png");
-        menu.buttons.retain(|(k, _)| *k != Button::CraftAgain);
-        let (at, why) = clicked(b.decide(&menu, t0 + Duration::from_secs(1)));
-        assert!(near(at, (941, 61), 6), "closes it at once: {at:?} ({why})");
-        // ...and doesn't reopen it straight away.
-        let a = b.decide(&shop, t0 + Duration::from_secs(30));
+        let mut menu = CraftMenu::on(0);
+        menu.bare = true;
+        let whys = craft_trip(&mut b, &shop, &mut menu, t0);
+        // Looked everywhere, crafted nothing, closed it, and said so.
+        assert_eq!(looks(&whys), 1 + 6 + 1 + 9 + 1 + 5 + 1 + 2, "{whys:#?}");
+        assert!(menu.taps.is_empty());
         assert!(
-            !matches!(&a, Action::Click { at, .. } if *at == (902, 508)),
+            b.take_notes().iter().any(|n| n.contains("Nothing")),
+            "says it found nothing to craft"
+        );
+        // ...and doesn't look again for a good while (every look is some 30 clicks).
+        let later = t0 + Duration::from_secs(5 * 60);
+        let a = b.decide(&shop, later);
+        assert!(
+            !matches!(&a, Action::Click { at, .. } if Some(*at) == shop.button(Button::Craft)),
             "{a:?}"
         );
+    }
+
+    /// Every view of [`CraftMenu`] looked at from weapons on (the one selected on arriving
+    /// needs no click): weapons' other kinds, then each other category and its other kinds.
+    const SURVEY_LOOKS: usize = 6 + 1 + 9 + 1 + 5 + 1 + 2;
+
+    /// The bot pressed Craft on `shop` (or waited one more look at its free slots to).
+    fn presses_craft(a: &Action, shop: &Reading) -> bool {
+        match a {
+            Action::Click { at, .. } => Some(*at) == shop.button(Button::Craft),
+            Action::Wait(why) => why.contains("crafting slots"),
+        }
+    }
+
+    fn no_market() -> Settings {
+        Settings {
+            use_market: false,
+            ..Settings::default()
+        }
+    }
+
+    #[test]
+    fn a_crafting_survey_is_forgiven_as_it_goes_but_not_a_menu_that_stays_open() {
+        // A look through every category of the crafting menu is some 30 clicks. Forgiven only
+        // once back in the shop, a survey could tip the no-progress guard (30 clicks) half-way
+        // through and restart the game.
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let mut b = real_brain(no_build());
+        let floor = big("craft_slots_free_big_hud_960x540");
+        open_craft_menu(&mut b, &floor, s(0));
+        // The menu still opening (the shop still showing): the trip is under way, not a round
+        // of checks over with its clicks unforgiven.
+        assert!(matches!(b.decide(&floor, s(1)), Action::Wait(_)));
+        assert_eq!(b.take_excused(), 0);
+        let mut menu = CraftMenu::on(0);
+        menu.bare = true;
+        // Each click of the survey is left out of the count as it is made.
+        let mut clicks = 1;
+        for n in 2..200 {
+            let r = menu.screen();
+            let why = menu_step(&mut b, &mut menu, &r, s(n)).unwrap();
+            clicks += 1;
+            assert_eq!(b.routine_clicks(), clicks, "{why}");
+            if menu.closed {
+                break;
+            }
+        }
+        assert!(menu.closed && clicks > 20, "{clicks}");
+        // The menu stays open (its X didn't take): closing it again is no click of the trip's.
+        let r = menu.screen();
+        let (at, why) = clicked(b.decide(&r, s(300)));
+        assert_eq!(Some(at), r.button(Button::Close), "{why}");
+        b.clicked(at, s(300));
+        assert_eq!(b.routine_clicks(), clicks);
+        b.decide(&floor, s(302));
+        assert_eq!(b.take_excused(), clicks);
+    }
+
+    #[test]
+    fn a_pause_forgets_the_crafting_trip_under_way() {
+        // The user may craft by hand meanwhile, taking the slots the trip counted on: tapping
+        // on would meet a full queue (which offers to buy a slot with gems).
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let mut b = real_brain(no_market());
+        let mut one = big("craft_slots_free_big_hud_960x540");
+        one.craft_slots = Some(1);
+        craft_trip(&mut b, &one, &mut CraftMenu::on(1), s(0));
+        // The next trip: Craft pressed, then the user takes over.
+        open_craft_menu(&mut b, &one, s(300));
+        b.paused();
+        // Back, the menu showing where the user left it: closed, no card tapped.
+        let swords = CraftMenu::on(1).screen();
+        let (at, why) = clicked(b.decide(&swords, s(400)));
+        assert_eq!(Some(at), swords.button(Button::Close), "{why}");
+        // What the trips saw is forgotten too: the next one looks through it all again.
+        let whys = craft_trip(&mut b, &one, &mut CraftMenu::on(1), s(500));
+        assert_eq!(looks(&whys), SURVEY_LOOKS, "{whys:#?}");
+    }
+
+    #[test]
+    fn more_than_one_free_slot_only_once_two_shop_views_agree() {
+        // One view's badge read 2, the next 4: either may be a misread (taps into a full
+        // queue offer to buy a slot with gems). One craft, then.
+        let mut b = real_brain(no_market());
+        let t0 = Instant::now();
+        let mut shop = big("craft_slots_free_big_hud_960x540");
+        shop.craft_slots = Some(2);
+        let a = b.decide(&shop, t0);
+        assert!(
+            matches!(&a, Action::Wait(w) if w.contains("crafting slots")),
+            "{a:?}"
+        );
+        shop.craft_slots = Some(4);
+        let mut menu = CraftMenu::on(1);
+        let whys = craft_trip(&mut b, &shop, &mut menu, t0 + Duration::from_secs(1));
+        assert_eq!(menu.taps.len(), 1, "{whys:#?}");
+    }
+
+    #[test]
+    fn a_craft_the_game_says_no_to_ends_the_trip() {
+        // Live: a card tap brought up a popup instead of a craft, and once it closed the bot
+        // went on in the menu ("That button only opens a popup saying no; leaving it alone for
+        // 5 min (StartCraft)"). Now the popup is closed, then the menu, and no card tapped.
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let mut b = real_brain(no_market());
+        let mut one = big("craft_slots_free_big_hud_960x540");
+        one.craft_slots = Some(1);
+        craft_trip(&mut b, &one, &mut CraftMenu::on(1), s(0));
+        let mut two = one.clone();
+        two.craft_slots = Some(2);
+        open_craft_menu(&mut b, &two, s(300));
+        let mut menu = CraftMenu::on(1);
+        let swords = menu.screen();
+        let why = menu_step(&mut b, &mut menu, &swords, s(301)).unwrap();
+        assert!(why.starts_with("Crafting"), "{why}");
+        // The game's answer: a popup over the menu.
+        let mut popup = swords.clone();
+        popup.buttons = vec![(Button::Close, (609, 192))];
+        let (at, why) = clicked(b.decide(&popup, s(302)));
+        assert_eq!(at, (609, 192), "{why}");
+        b.clicked(at, s(302));
+        b.reacted(at);
+        assert!(b.take_notes().iter().any(|n| n.contains("said no")));
+        // The menu again: closed, no other card tapped (the second slot is left alone).
+        let (at, why) = clicked(b.decide(&swords, s(303)));
+        assert_eq!(Some(at), swords.button(Button::Close), "{why}");
+        // ...and not opened again for a while.
+        let a = b.decide(&two, s(400));
+        assert!(!presses_craft(&a, &two), "{a:?}");
+        // A whole new look later finds that recipe again, and leaves it alone: the next best is
+        // crafted instead (live, the game said no to the same one every 2 min).
+        let refused = swords
+            .craft_cards
+            .iter()
+            .find(|c| c.craftable)
+            .map(|c| c.at);
+        let mut later = CraftMenu::on(1);
+        let whys = craft_trip(&mut b, &one, &mut later, s(302 + 11 * 60));
+        assert_eq!(later.taps.len(), 1, "{whys:#?}");
+        assert_ne!(Some(later.taps[0]), refused, "{whys:#?}");
+    }
+
+    #[test]
+    fn a_crafting_look_cut_short_goes_on_from_there_next_time() {
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let mut b = real_brain(no_market());
+        let mut one = big("craft_slots_free_big_hud_960x540");
+        one.craft_slots = Some(1);
+        open_craft_menu(&mut b, &one, s(0));
+        let mut menu = CraftMenu::on(0);
+        let mut whys = Vec::new();
+        for n in 1..6 {
+            let r = menu.screen();
+            whys.push(menu_step(&mut b, &mut menu, &r, s(n)).unwrap());
+        }
+        // A view of the menu that doesn't read (mid-animation, its X still there): waited out,
+        // not taken for the menu closing.
+        let mut blur = menu.screen();
+        blur.craft_menu = false;
+        blur.craft_tab = None;
+        blur.craft_kinds.clear();
+        blur.craft_kind = None;
+        blur.craft_cards.clear();
+        assert!(menu_step(&mut b, &mut menu, &blur, s(6)).is_err());
+        // Something comes up over the menu (an X of its own): the trip is over, that closed.
+        let mut popup = menu.screen();
+        popup.buttons.insert(0, (Button::Close, (609, 192)));
+        let (at, why) = clicked(b.decide(&popup, s(7)));
+        assert_eq!(at, (609, 192), "{why}");
+        // The next trip goes on from where that one left off: every view looked at once.
+        let more = craft_trip(&mut b, &one, &mut menu, s(60));
+        assert_eq!(looks(&whys) + looks(&more), 1 + SURVEY_LOOKS, "{more:#?}");
+        assert_eq!(menu.taps.len(), 1, "{more:#?}");
+    }
+
+    #[test]
+    fn slots_left_free_for_want_of_anything_craftable_wait_like_nothing_to_craft() {
+        // Three slots free, materials for one craft: once it is started and nothing else can be
+        // made, the menu isn't opened again 8 s later for another look through it all.
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let mut b = real_brain(no_market());
+        let mut three = big("craft_slots_free_big_hud_960x540");
+        three.craft_slots = Some(3);
+        let mut menu = CraftMenu::on(1);
+        menu.stock = Some(1);
+        let whys = craft_trip(&mut b, &three, &mut menu, s(0));
+        assert_eq!(menu.taps.len(), 1, "{whys:#?}");
+        let mut two = three.clone();
+        two.craft_slots = Some(2);
+        for n in [60, 300, 301] {
+            let a = b.decide(&two, s(n));
+            assert!(!presses_craft(&a, &two), "{n}: {a:?}");
+        }
+    }
+
+    #[test]
+    fn a_crafting_view_held_back_is_looked_at_after_all() {
+        // A click toward a kind held back for a moment (the spot changed) used to count as
+        // that kind looked at: one whose recipes were never seen.
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let mut b = real_brain(no_market());
+        let mut one = big("craft_slots_free_big_hud_960x540");
+        one.craft_slots = Some(1);
+        open_craft_menu(&mut b, &one, s(0));
+        let mut menu = CraftMenu::on(1);
+        let r = menu.screen();
+        let (at, why) = clicked(b.decide(&r, s(1)));
+        assert!(why.starts_with("Looking"), "{why}");
+        b.held_briefly(at, s(1));
+        // Waited for, then clicked again...
+        assert!(matches!(b.decide(&r, s(1)), Action::Wait(_)));
+        let later = s(1) + Duration::from_millis(1500);
+        let (again, _) = clicked(b.decide(&r, later));
+        assert_eq!(again, at);
+        b.clicked(again, later);
+        b.reacted(again);
+        menu.press(&r, again);
+        // ...and every view looked at.
+        let mut whys = Vec::new();
+        for n in 3..200 {
+            let r = menu.screen();
+            whys.push(menu_step(&mut b, &mut menu, &r, s(n)).unwrap());
+            if menu.closed {
+                break;
+            }
+        }
+        assert_eq!(1 + looks(&whys), SURVEY_LOOKS, "{whys:#?}");
+        assert_eq!(menu.taps.len(), 1, "{whys:#?}");
+    }
+
+    #[test]
+    fn taps_the_card_where_the_menu_reopens_without_tapping_its_kind_again() {
+        // Live: the game reopens the menu on the tab and kind last crafted from, the selected
+        // kind didn't read, and the bot tapped it again ("No reaction to: Going to the best
+        // recipe there is everything for (weapons)") nearly every trip.
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let mut b = real_brain(no_market());
+        let mut one = big("craft_slots_free_big_hud_960x540");
+        one.craft_slots = Some(1);
+        craft_trip(&mut b, &one, &mut CraftMenu::on(1), s(0));
+        open_craft_menu(&mut b, &one, s(300));
+        let mut swords = CraftMenu::on(1).screen();
+        swords.craft_kind = None;
+        let (at, why) = clicked(b.decide(&swords, s(301)));
+        // The card straight away.
+        assert_eq!(at, (464, 194), "{why}");
+        assert!(why.starts_with("Crafting"), "{why}");
     }
 
     // ---- rewards, buildings, quests, market offers -----------------------------------------
@@ -3754,6 +4422,10 @@ mod bot {
         let (at, why) = clicked(b.decide(&picker, s(4_000)));
         assert_eq!(Some(at), picker.button(Button::Close), "{why}");
         assert!(b.take_notes().iter().any(|n| n.contains("100000 gold")));
+        assert!(
+            !b.take_picture(),
+            "nothing worth listing is routine: no picture"
+        );
         // The game takes 6 in one offer (22,110 gold): under 30,000 it is closed there, before
         // its price is set.
         let quantity = big("offer_quantity_max_big_hud_960x540");
@@ -3771,6 +4443,10 @@ mod bot {
                 .iter()
                 .any(|n| n.contains("22110 gold after tax"))
         );
+        assert!(
+            b.take_picture(),
+            "an offer given up on half way: a picture of why"
+        );
         // At 22,000 it goes on to the price.
         let mut b = to_picker(22_000);
         for (r, ms) in [
@@ -3781,6 +4457,99 @@ mod bot {
         }
         let (at, why) = clicked(b.decide(&quantity, s(7_000)));
         assert_eq!(Some(at), quantity.button(Button::Next), "{why}");
+    }
+
+    #[test]
+    fn an_empty_item_picker_is_opened_again_only_once_stock_may_have_changed() {
+        // Live in v0.4.1, with nothing spare to sell, every market visit (every 15 minutes)
+        // opened the item picker only to close it, and kept a "gave-up" picture of it each time.
+        let t0 = Instant::now();
+        let m = |min: u64| t0 + Duration::from_secs(min * 60);
+        let sec = |t: Instant, n: u64| t + Duration::from_secs(n);
+        // One stack, 1 in stock, keeping 3: with the minimum listing value (5,000 gold) two
+        // must be spare at 3,685 each after tax, so 4 more must come in first.
+        let mut picker = big("offer_picker_big_hud_960x540");
+        picker.offer_cards = vec![vision::OfferCard {
+            at: (300, 250),
+            count: Some(1),
+            value: Some(3150),
+        }];
+        let settings = Settings {
+            market_keep: 3,
+            ..Settings::default()
+        };
+        let mut b = real_brain(settings.clone());
+        // On the listings: does it tap the free slot?
+        let opens = |b: &mut Brain, t: Instant| {
+            let r = listings();
+            matches!(b.decide(&r, t), Action::Click { at, .. } if Some(at) == r.button(Button::MarketSlot))
+        };
+        // A look: the slot, Create Offer, and the picker closed again.
+        let look = |b: &mut Brain, t: Instant| {
+            assert!(opens(b, t));
+            clicked(b.decide(&big("create_listing_big_hud_960x540"), sec(t, 2)));
+            let (at, why) = clicked(b.decide(&picker, sec(t, 4)));
+            assert_eq!(Some(at), picker.button(Button::Close), "{why}");
+        };
+        let collect_craft = |b: &mut Brain, t: Instant| {
+            let r = Reading {
+                size: (960, 540),
+                shop: true,
+                buttons: vec![(Button::CollectCraft, (850, 500))],
+                ..Reading::default()
+            };
+            assert_eq!(act(b, &r, t).1, Intent::CollectCraft);
+        };
+        look(&mut b, m(0));
+        assert!(
+            b.take_notes()
+                .iter()
+                .any(|n| n.contains("nothing to spare"))
+        );
+        assert!(!b.take_picture(), "a routine outcome: no picture");
+        // The next visits leave the picker shut (saying so once).
+        assert!(!opens(&mut b, m(20)));
+        assert!(
+            b.take_notes()
+                .iter()
+                .any(|n| n.contains("not opening the item picker"))
+        );
+        assert!(!opens(&mut b, m(40)));
+        assert!(b.take_notes().is_empty());
+        // A craft collected (two items at most): still short.
+        collect_craft(&mut b, m(41));
+        assert!(!opens(&mut b, m(60)));
+        // Another: there may be enough now.
+        collect_craft(&mut b, m(61));
+        look(&mut b, m(80));
+        assert!(!opens(&mut b, m(100)));
+        // Keeping fewer for customers: something may be spare now.
+        b.set_settings(Settings {
+            market_keep: 1,
+            ..settings.clone()
+        });
+        look(&mut b, m(120));
+        assert!(!opens(&mut b, m(140)));
+        // And whatever the stock, after two hours (something it couldn't count).
+        assert!(!opens(&mut b, m(239)));
+        look(&mut b, m(241));
+        // A finished trade collected whose gold didn't read may be an offer that didn't sell,
+        // its items back.
+        let mut trade = listings();
+        trade.buttons.push((Button::CollectMarket, (600, 200)));
+        trade.trade_gold = None;
+        assert_eq!(act(&mut b, &trade, m(260)).1, Intent::Collect);
+        look(&mut b, m(261));
+        // So may a quest's loot (a handful of items, any number): not two hours of the picker
+        // left shut over it.
+        assert!(!opens(&mut b, m(280)));
+        let loot = Reading {
+            size: (960, 540),
+            buttons: vec![(Button::CollectLoot, (600, 400))],
+            ..Reading::default()
+        };
+        assert_eq!(act(&mut b, &loot, m(281)).1, Intent::QuestCollect);
+        look(&mut b, m(282));
     }
 
     #[test]
@@ -4413,6 +5182,37 @@ mod bot {
     }
 
     #[test]
+    fn continues_past_a_workers_level_up_by_its_green_button() {
+        // Live: crafting all day levelled a worker up, letterboxed, its Continue not matching
+        // the button's picture. Tapped in the middle as a scene, 48 times, until the game was
+        // restarted for getting nothing done.
+        // (Stored at 960x540 its Continue matches; live, at 1600x900, it didn't: then the
+        // screen is read as a scene, and tapped at its green button.)
+        let at = vision::story_box(&fixture("worker_level_up_big_hud_960x540"))
+            .expect("read as a scene to tap through");
+        assert!(near(at, (662, 472), 20), "{at:?}");
+        let r = at_big("worker_level_up_big_hud_960x540");
+        let at = r.button(Button::Continue).or(r.more).unwrap();
+        assert!(near(px_of(&r, at), (1104, 786), 30), "{:?}", px_of(&r, at));
+        // A scene with nothing to press is still tapped in the middle.
+        let gift = Image {
+            w: 600,
+            h: 338,
+            px: (0..600 * 338)
+                .map(|i| {
+                    let y = i / 600;
+                    if (20..318).contains(&y) {
+                        [90, 60, 40]
+                    } else {
+                        [0; 3]
+                    }
+                })
+                .collect(),
+        };
+        assert_eq!(vision::story_box(&gift), Some((300, 169)));
+    }
+
+    #[test]
     fn leaves_the_pet_screen_by_its_back_button() {
         let r = at_big("pet_view_big_hud_960x540");
         assert!(r.pet, "{:?}", r.seen);
@@ -4634,6 +5434,9 @@ missing_requirements_960x540 1.6 |
         // ones v0.3.1 learned to get out of and v0.4.0's market requests. And none but the
         // pet's reads as the pet's.
         let changed = [
+            // v0.4.2: the card to craft is the highest tier there is everything for (Studded Armor,
+            // 4), no longer the first.
+            ("craft_menu_1280x673 1", "Close@941,61 CraftAgain@258,364"),
             ("pet_view_big_hud_960x540 1.6", "Back@390,304"),
             ("hero_level_up_big_hud_960x540 1.6", "Continue@429,295"),
             ("steam_error_960x540 1", "Retry@480,378"),
@@ -4749,6 +5552,34 @@ missing_requirements_960x540 1.6 |
                 "upgrade_in_progress_big_hud_960x540 1.6",
                 "City@29,305 Craft@542,306 Design@250,312 Goals@141,310",
             ),
+            // v0.4.2: crafting at the large HUD; the menu on every category, the best card there
+            // is everything for (none on Recent).
+            (
+                "craft_slots_free_big_hud_960x540 1.6",
+                "City@29,305 Craft@542,306 Design@250,312 Goals@141,310",
+            ),
+            ("craft_recent_big_hud_960x540 1.6", "Close@574,61"),
+            (
+                "craft_swords_big_hud_960x540 1.6",
+                "Close@574,61 CraftAgain@464,194",
+            ),
+            (
+                "craft_heavy_armor_big_hud_960x540 1.6",
+                "Close@574,61 CraftAgain@258,194",
+            ),
+            (
+                "craft_medicine_big_hud_960x540 1.6",
+                "Close@574,61 CraftAgain@258,194",
+            ),
+            (
+                "craft_notice_big_hud_960x540 1.6",
+                "City@29,305 Craft@542,306",
+            ),
+            (
+                "craft_locked_big_hud_960x540 1.6",
+                "Close@574,61 CraftAgain@155,194",
+            ),
+            ("worker_level_up_big_hud_960x540 1.6", "Continue@413,296"),
         ];
         let mut want: std::collections::BTreeMap<String, String> = V030_BUTTONS
             .lines()
@@ -5684,6 +6515,56 @@ missing_requirements_960x540 1.6 |
     }
 
     #[test]
+    fn the_last_look_for_furniture_is_remembered_across_sessions() {
+        use coinkeeper::bot::Memory;
+        // Each Start used to look for furniture straight away (and spend: 12,500, then 25,000
+        // gold one night). When the last look started is kept next to the settings...
+        let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("memory");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(Memory::load(&dir), Memory::default());
+        let m = Memory {
+            upgrade_look: Some(1_700_000_000),
+        };
+        m.save(&dir);
+        assert_eq!(Memory::load(&dir), m);
+        // ...and a new session waits out the rest of the interval (6 hours by default).
+        let t0 = Instant::now();
+        let h = |n: u64| t0 + Duration::from_secs(n * 60 * 60);
+        let design = Reading {
+            size: (600, 338),
+            buttons: vec![(Button::DesignDone, (301, 304))],
+            ..Reading::default()
+        };
+        // Does the bot go looking at `t`? (After hours without a customer it first brings the
+        // counter back into view.)
+        let looks = |b: &mut Brain, t: Instant| {
+            let furniture =
+                |a: &Action| matches!(a, Action::Click { why, .. } if why.contains("furniture"));
+            let a = b.decide(&build_shop(30_000_000), t);
+            if recenters(&a) {
+                b.decide(&design, t + Duration::from_secs(2));
+                return furniture(&b.decide(&build_shop(30_000_000), t + Duration::from_secs(4)));
+            }
+            furniture(&a)
+        };
+        let mut b = build_brain(upgrades_only());
+        trust_gold(&mut b, 30_000_000);
+        b.upgrade_looked_ago(Duration::from_secs(60 * 60), t0);
+        assert!(!looks(&mut b, t0));
+        assert!(!b.take_upgrade_look());
+        assert!(!looks(&mut b, h(4)));
+        assert!(looks(&mut b, h(5) + Duration::from_secs(10)));
+        // That look is for the bot loop to remember, once.
+        assert!(b.take_upgrade_look());
+        assert!(!b.take_upgrade_look());
+        // Longer ago than the interval: due at once.
+        let mut b = build_brain(upgrades_only());
+        trust_gold(&mut b, 30_000_000);
+        b.upgrade_looked_ago(Duration::from_secs(7 * 60 * 60), t0);
+        assert!(looks(&mut b, t0));
+    }
+
+    #[test]
     fn a_look_ends_when_the_arrow_shows_the_same_piece_again() {
         // Trunks it won't buy (over 10% of the gold): the arrow once, then the same trunk again
         // (identical trunks; the screen doesn't even change): the dialog is closed, the look
@@ -6165,8 +7046,37 @@ missing_requirements_960x540 1.6 |
             recentre_times(&mut b, &quiet, t0, 0, 2_700),
             [180, 540, 1_260, 1_980, 2_700]
         );
-        // A customer shows: back to 3 minutes.
-        let with_customer = Reading {
+        // One customer isn't a busy shop: the wait stays at 12 minutes. (v0.4.1 went back to 3
+        // on any customer, and re-centred 17 times in under 3 hours of a shop one came to every
+        // few minutes.)
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let customer = with_customer(&quiet);
+        let serve = |b: &mut Brain, n: u64| {
+            let (at, why) = clicked(b.decide(&customer, s(n)));
+            assert!(why.contains("customer"), "{why}");
+            b.clicked(at, s(n));
+        };
+        serve(&mut b, 2_800);
+        assert_eq!(recentre_times(&mut b, &quiet, t0, 2_805, 3_700), [3_520]);
+        // Customers showing steadily for 10 minutes (one a minute, the shop read every 5 s in
+        // between): back to 3 minutes.
+        for n in (3_705..=4_365).step_by(5) {
+            if (n - 3_705) % 60 == 0 {
+                serve(&mut b, n);
+            } else {
+                assert!(!recenters(&b.decide(&quiet, s(n))), "{n}");
+            }
+        }
+        assert_eq!(recentre_times(&mut b, &quiet, t0, 4_370, 4_600), [4_545]);
+        // A restarted game starts afresh too.
+        recentre_times(&mut b, &quiet, t0, 4_605, 5_000);
+        b.restarted(s(5_000));
+        assert_eq!(recentre_times(&mut b, &quiet, t0, 5_005, 5_200), [5_185]);
+    }
+
+    /// `shop` with a customer waiting.
+    fn with_customer(shop: &Reading) -> Reading {
+        Reading {
             bubbles: vec![Bubble {
                 center: (200, 150),
                 tail: (200, 170),
@@ -6175,20 +7085,114 @@ missing_requirements_960x540 1.6 |
                 scale: 1.0,
                 score: 0.9,
             }],
-            ..quiet.clone()
-        };
+            ..shop.clone()
+        }
+    }
+
+    #[test]
+    fn a_shop_a_customer_comes_to_every_few_minutes_is_seldom_recentred() {
+        // Live in v0.4.1: 17 re-centrings in under 3 hours, each customer putting the wait back
+        // to 3 minutes. Now one, after the first 3 quiet minutes; the next wait (6 minutes) is
+        // longer than the gap between two customers.
+        let t0 = Instant::now();
         let s = |n: u64| t0 + Duration::from_secs(n);
-        let (at, why) = clicked(b.decide(&with_customer, s(2_800)));
-        assert!(why.contains("customer"), "{why}");
-        b.clicked(at, s(2_800));
+        let quiet = build_shop(30_000_000);
+        let customer = with_customer(&quiet);
+        let mut b = build_brain(no_build());
+        let mut times = Vec::new();
+        for from in (0..3 * 60 * 60).step_by(5 * 60) {
+            let (at, why) = clicked(b.decide(&customer, s(from)));
+            assert!(why.contains("customer"), "{why}");
+            b.clicked(at, s(from));
+            times.extend(recentre_times(&mut b, &quiet, t0, from + 5, from + 295));
+        }
+        assert_eq!(times, [180]);
+    }
+
+    #[test]
+    fn a_look_for_furniture_brings_the_counter_back_straight_after() {
+        // Its taps on the shop floor may have moved the camera: the counter is brought back
+        // as soon as the look is over, not minutes later for want of a customer (however long
+        // the wait has grown in a quiet shop).
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let shop = build_shop(30_000_000);
+        let bar = Reading {
+            size: (600, 338),
+            buttons: vec![
+                (Button::FurnitureUpgrade, (444, 303)),
+                (Button::Back, (323, 305)),
+            ],
+            ..Reading::default()
+        };
+        let mut b = build_brain(upgrades_only());
+        trust_gold(&mut b, 30_000_000);
+        let (_, intent) = act(&mut b, &shop, s(0));
+        assert_eq!(intent, Intent::Navigate);
+        assert_eq!(act(&mut b, &bar, s(2)).0, (444, 303));
+        let dialog = upgrade_dialog(Furniture::Rack, 100_000, 30_000_000);
+        assert_eq!(act(&mut b, &dialog, s(4)).1, Intent::Upgrade);
+        // Paid for; Back out of the piece's bar...
+        assert_eq!(act(&mut b, &bar, s(6)).0, (323, 305));
+        // ...and straight into Design, then Done.
+        let a = b.decide(&shop, s(8));
+        assert!(recenters(&a), "{a:?}");
+    }
+
+    #[test]
+    fn routine_checks_that_find_nothing_are_not_going_round_in_circles() {
+        // A quiet night: the crafting menu with nothing to make every 3 minutes, a re-centring
+        // now and then, the city, Goals. Such clicks get nothing counted done, and in v0.4.1
+        // they added up to "30 clicks without getting anything done": 3 needless restarts of
+        // the game. Back in the shop, a routine round's clicks are forgiven.
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        // A survey of every tab of the crafting menu, nothing to make: some 30 clicks, all of
+        // them forgiven (two such looks in a quiet spell would otherwise restart the game).
+        let mut b = real_brain(no_build());
+        let floor = big("craft_slots_free_big_hud_960x540");
+        let mut bare = CraftMenu::on(0);
+        bare.bare = true;
+        let whys = craft_trip(&mut b, &floor, &mut bare, t0);
+        let survey = 1 + whys.len() as u32;
+        assert!(survey > 20, "{whys:#?}");
+        assert_eq!(b.take_excused(), 0, "not before it is back in the shop");
         assert_eq!(
-            recentre_times(&mut b, &quiet, t0, 2_805, 3_700),
-            [2_980, 3_340]
+            b.routine_clicks(),
+            survey,
+            "though the restart check leaves them out already"
         );
-        // A restarted game starts afresh too.
-        recentre_times(&mut b, &quiet, t0, 3_705, 4_000);
-        b.restarted(s(4_000));
-        assert_eq!(recentre_times(&mut b, &quiet, t0, 4_005, 4_200), [4_185]);
+        b.decide(&floor, s(300));
+        assert_eq!(b.take_excused(), survey, "the whole survey");
+        let shop = Reading {
+            size: (960, 540),
+            shop: true,
+            craft_slot_free: true,
+            buttons: vec![(Button::City, (29, 507)), (Button::Craft, (902, 508))],
+            ..Reading::default()
+        };
+
+        // A crafting menu that doesn't read is opened again within seconds: no routine look,
+        // its clicks still count.
+        let unread = Reading {
+            size: (960, 540),
+            buttons: vec![(Button::Close, (941, 61))],
+            ..Reading::default()
+        };
+        let mut b = real_brain(no_build());
+        assert_eq!(act(&mut b, &shop, s(0)).0, (902, 508));
+        assert!(matches!(b.decide(&unread, s(2)), Action::Wait(_)));
+        assert_eq!(act(&mut b, &unread, s(15)).0, (941, 61));
+        assert_eq!(b.routine_clicks(), 0);
+        b.decide(&shop, s(17));
+        assert_eq!(b.take_excused(), 0);
+
+        // A re-centring for want of customers: Design, then Done.
+        let quiet = build_shop(30_000_000);
+        let mut b = build_brain(no_build());
+        assert_eq!(recentre_times(&mut b, &quiet, t0, 0, 180), [180]);
+        b.decide(&quiet, s(185));
+        assert_eq!(b.take_excused(), 2);
     }
 
     #[test]
