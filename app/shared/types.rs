@@ -598,6 +598,9 @@ pub struct BotStats {
     pub frame_ms: f32,
     pub fps: f32,
     pub session_secs: u64,
+    /// What only the player can fix, as the bot last saw it (the inventory full, a finished
+    /// furniture upgrade with no room): shown with the status until it is fixed.
+    pub needs_player: Vec<String>,
 }
 
 impl BotStats {
