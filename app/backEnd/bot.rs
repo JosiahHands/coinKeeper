@@ -2412,6 +2412,23 @@ const LISTING_MAX: Duration = Duration::from_secs(3 * 60);
 /// many items per collected craft may have come into stock since (a craft can turn out two;
 /// quest loot, a reward or a gift, any number of items, opens it again at once)...
 const STOCK_PER_COLLECT: u64 = 2;
+/// Taps on finished crafts this close together mean the game isn't taking them: a collect
+/// frees its slot, which must craft again before it's ready, so even a shop full of finished
+/// crafts takes a handful. (Live, v0.4.2: "Your inventory is full." on every tap, ~3 a second
+/// for as long as nothing sold, while the customers waited.)
+const COLLECT_BURST: usize = 8;
+const COLLECT_BURST_WITHIN: Duration = Duration::from_secs(60);
+/// Then leave finished crafts alone this long (or until a sale makes room) and serve.
+const COLLECT_PAUSE: Duration = Duration::from_secs(3 * 60);
+/// Taps each sale lets through (ending a pause), before the next burst counts as one again.
+const COLLECT_AFTER_SALE: usize = 2;
+/// A finished furniture upgrade's "COMPLETE" tapped this often this close together hasn't
+/// finished: the game says no in floating text (live, v0.4.2: "Not enough space to upgrade.
+/// Please move the furniture and try again.", then design mode, left, every 1.5 s). Only the
+/// player can make room: leave it alone a while.
+const COMPLETE_TRIES: usize = 3;
+const COMPLETE_TRIES_WITHIN: Duration = Duration::from_secs(5 * 60);
+const COMPLETE_HOLD: Duration = Duration::from_secs(30 * 60);
 /// ...or, whatever the stock, once this long has passed (a card that didn't read, one out of
 /// view: something the bot couldn't count).
 const NOTHING_SPARE_FOR: Duration = Duration::from_secs(2 * 60 * 60);
@@ -2810,6 +2827,15 @@ pub struct Brain {
     /// items that may have come into stock so far (by [`STOCK_PER_COLLECT`]).
     nothing_spare: Option<NothingSpare>,
     stock_in: u64,
+    /// Recent taps on finished crafts, and since when they're left alone for the inventory
+    /// being full (see [`COLLECT_BURST`]).
+    collect_taps: Vec<Instant>,
+    collect_paused: Option<Instant>,
+    /// The same for a finished furniture upgrade's "COMPLETE" (see [`COMPLETE_TRIES`]).
+    complete_taps: Vec<Instant>,
+    complete_held: Option<Instant>,
+    /// Where the "COMPLETE" tap just decided on goes (counted once sent).
+    complete_at: Option<(u32, u32)>,
     slot_trip: Option<Instant>,
     slot_next: Option<Instant>,
     /// The market's requests (see [`Brain::in_requests`]): not before this, the look under
@@ -2921,6 +2947,11 @@ impl Brain {
             listings_left: LISTINGS_PER_VISIT,
             nothing_spare: None,
             stock_in: 0,
+            collect_taps: Vec::new(),
+            collect_paused: None,
+            complete_taps: Vec::new(),
+            complete_held: None,
+            complete_at: None,
             slot_trip: None,
             slot_next: None,
             requests_next: None,
@@ -3093,6 +3124,16 @@ impl Brain {
     /// Record a click that was sent.
     pub fn clicked(&mut self, at: (u32, u32), now: Instant) {
         self.recent.push((at, now));
+        // Only taps actually sent count towards a burst (one held back or failed doesn't).
+        if self
+            .decided
+            .is_some_and(|d| d.at == at && d.intent == Intent::CollectCraft)
+        {
+            self.collect_taps.push(now);
+        }
+        if self.complete_at.take() == Some(at) {
+            self.complete_taps.push(now);
+        }
         if let Some(round) = self.round.as_mut() {
             round.clicks += 1;
         }
@@ -3354,6 +3395,67 @@ impl Brain {
             || blocked_at(&self.blocked, at, now)
     }
 
+    /// Finished crafts are being tapped faster than collecting them could free slots (see
+    /// [`COLLECT_BURST`]): the inventory is full. Leave them alone for [`COLLECT_PAUSE`], or
+    /// until a sale makes room.
+    fn inventory_full(&mut self, now: Instant) -> bool {
+        self.collect_taps
+            .retain(|&t| now.duration_since(t) < COLLECT_BURST_WITHIN);
+        if self
+            .collect_paused
+            .is_some_and(|t| now.duration_since(t) < COLLECT_PAUSE)
+        {
+            return true;
+        }
+        if self.collect_taps.len() < COLLECT_BURST {
+            return false;
+        }
+        self.collect_paused = Some(now);
+        self.collect_taps.clear();
+        self.notes.push(format!(
+            "The game isn't taking finished crafts (inventory full?); serving customers and \
+             leaving them for {} min",
+            COLLECT_PAUSE.as_secs() / 60
+        ));
+        true
+    }
+
+    /// A finished furniture upgrade's "COMPLETE" has been tapped [`COMPLETE_TRIES`] times
+    /// without finishing (no room for the bigger furniture): leave it alone for
+    /// [`COMPLETE_HOLD`].
+    fn complete_wont_fit(&mut self, now: Instant) -> bool {
+        self.complete_taps
+            .retain(|&t| now.duration_since(t) < COMPLETE_TRIES_WITHIN);
+        if self
+            .complete_held
+            .is_some_and(|t| now.duration_since(t) < COMPLETE_HOLD)
+        {
+            return true;
+        }
+        if self.complete_taps.len() < COMPLETE_TRIES {
+            return false;
+        }
+        self.complete_held = Some(now);
+        self.complete_taps.clear();
+        self.notes.push(format!(
+            "A finished furniture upgrade won't go in (the game says there isn't space: move \
+             furniture in the game to finish it); leaving it for {} min",
+            COMPLETE_HOLD.as_secs() / 60
+        ));
+        true
+    }
+
+    /// A sale made room in the inventory: finished crafts may be collected again, a few taps'
+    /// worth before another burst counts as the inventory being full.
+    fn sold_one(&mut self, now: Instant) {
+        if self.collect_paused.take().is_some() {
+            self.collect_taps = vec![now; COLLECT_BURST];
+        }
+        // Each sale is room for one more item; a craft can turn out two.
+        let keep = self.collect_taps.len().saturating_sub(COLLECT_AFTER_SALE);
+        self.collect_taps.truncate(keep);
+    }
+
     /// Look at the screen after a click meant to get something done (see [`Intent::finishes`]):
     /// did it? A popup that wasn't there before (a new close button, the customer's dialog
     /// gone) means the game said no: the sale or collect didn't happen. Otherwise it counts
@@ -3418,6 +3520,9 @@ impl Brain {
         }
         if matches!(a.intent, Intent::Sell | Intent::Gift) {
             self.next_customer();
+        }
+        if a.intent == Intent::Sell {
+            self.sold_one(now);
         }
         if matches!(a.intent, Intent::Upgrade | Intent::Expand | Intent::BuySlot) {
             self.spent = a.spend.map(|s| s.price);
@@ -3692,9 +3797,12 @@ impl Brain {
         }
         self.no_sell_since = None;
 
-        // 2. Finished crafts: collect (the free slot then gets a new craft, below).
+        // 2. Finished crafts: collect (the free slot then gets a new craft, below). Not while
+        //    the inventory is full: the game takes none, and tapping them would keep the bot
+        //    from the customers whose sales make room.
         if let Some(at) = r.button(Button::CollectCraft)
             && !self.cooling(at, now)
+            && !self.inventory_full(now)
         {
             return click(at, "Collecting a finished craft", Intent::CollectCraft);
         }
@@ -3728,9 +3836,13 @@ impl Brain {
         ] {
             if let Some(at) = r.button(b)
                 && !self.cooling(at, now)
+                && (b != Button::FurnitureComplete || !self.complete_wont_fit(now))
             {
-                // (Tapping it can take the camera to it, away from the counter.)
-                self.recenter_soon |= b == Button::FurnitureComplete;
+                if b == Button::FurnitureComplete {
+                    // (Tapping it can take the camera to it, away from the counter.)
+                    self.recenter_soon = true;
+                    self.complete_at = Some(at);
+                }
                 return click(at, why, intent);
             }
         }

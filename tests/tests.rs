@@ -2750,6 +2750,168 @@ mod bot {
         assert_eq!(b.take_done(), Some(Intent::CollectCraft));
     }
 
+    #[test]
+    fn a_full_inventory_doesnt_keep_the_bot_tapping_finished_crafts_over_customers() {
+        // Live, v0.4.2: four finished crafts, the inventory full. Every tap on a "Ready" got
+        // "Your inventory is full." (floating text, no popup) and the slot stayed Ready; the bot
+        // tapped them ~3 a second for 10 min while a customer waited at the counter.
+        let readies = [(504, 500), (591, 500), (681, 500), (768, 500)];
+        let customer = Bubble {
+            center: (400, 250),
+            tail: (400, 270),
+            kind: BubbleKind::Item,
+            yellow: false,
+            scale: 1.0,
+            score: 0.9,
+        };
+        let shop = |ready: (u32, u32)| Reading {
+            size: (960, 540),
+            shop: true,
+            buttons: vec![
+                (Button::City, (29, 507)),
+                (Button::Craft, (902, 508)),
+                (Button::CollectCraft, ready),
+            ],
+            bubbles: vec![customer],
+            ..Reading::default()
+        };
+        let mut b = brain_with(no_build(), ALL);
+        let t0 = Instant::now();
+        let s = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut taps = 0;
+        let mut served = None;
+        for n in 0..40u64 {
+            let now = s(n * 400);
+            match b.decide(&shop(readies[n as usize % 4]), now) {
+                Action::Click { at, intent, .. } => {
+                    b.clicked(at, now);
+                    b.reacted(at);
+                    match intent {
+                        Intent::CollectCraft => taps += 1,
+                        Intent::Customer => {
+                            served = Some(n);
+                            break;
+                        }
+                        other => panic!("{other:?}"),
+                    }
+                }
+                Action::Wait(_) => {}
+            }
+        }
+        assert!(
+            served.is_some(),
+            "never served the customer ({taps} taps on Ready)"
+        );
+        assert!(taps <= 8, "{taps} taps on crafts the game won't take");
+        assert!(
+            b.take_notes().iter().any(|n| n.contains("inventory full")),
+            "no word in the log of why"
+        );
+        // Still left alone two minutes on (no customer now)...
+        let alone = Reading {
+            bubbles: vec![],
+            ..shop(readies[0])
+        };
+        let later = b.decide(&alone, t0 + Duration::from_secs(2 * 60));
+        assert!(
+            !matches!(
+                later,
+                Action::Click {
+                    intent: Intent::CollectCraft,
+                    ..
+                }
+            ),
+            "{later:?}"
+        );
+        // ...tried again once the pause is over.
+        let after = b.decide(&alone, t0 + Duration::from_secs(4 * 60));
+        assert!(
+            matches!(
+                after,
+                Action::Click {
+                    intent: Intent::CollectCraft,
+                    ..
+                }
+            ),
+            "{after:?}"
+        );
+
+        // A click that wasn't sent (decided on, then held back) doesn't count towards a burst.
+        let mut b = brain_with(no_build(), ALL);
+        for n in 0..20u64 {
+            let now = s(n * 400);
+            let a = b.decide(&alone, now);
+            assert!(
+                matches!(
+                    a,
+                    Action::Click {
+                        intent: Intent::CollectCraft,
+                        ..
+                    }
+                ),
+                "unsent {n}: {a:?}"
+            );
+        }
+
+        // Finished crafts that are collected (each slot then busy again) are never held back.
+        let mut b = brain_with(no_build(), ALL);
+        for n in 0..12u64 {
+            let now = t0 + Duration::from_secs(n * 30);
+            assert_eq!(
+                act(&mut b, &shop(readies[n as usize % 4]), now).1,
+                Intent::CollectCraft,
+                "collect {n}"
+            );
+            b.decide(&alone, now + Duration::from_secs(1));
+        }
+    }
+
+    #[test]
+    fn a_furniture_upgrade_with_no_room_isnt_tapped_forever() {
+        // Live, v0.4.2: "COMPLETE" over an upgraded furniture, and every tap got "Not enough
+        // space to upgrade. Please move the furniture and try again." and design mode, which the
+        // bot left: again every 1.5 s.
+        let complete = (780, 220);
+        let shop = Reading {
+            size: (960, 540),
+            shop: true,
+            buttons: vec![
+                (Button::City, (29, 507)),
+                (Button::Craft, (902, 508)),
+                (Button::FurnitureComplete, complete),
+            ],
+            ..Reading::default()
+        };
+        let design = Reading {
+            size: (960, 540),
+            buttons: vec![(Button::DesignDone, (880, 500))],
+            ..Reading::default()
+        };
+        let mut b = brain_with(no_build(), ALL);
+        let t0 = Instant::now();
+        let mut taps = 0;
+        for n in 0..40u64 {
+            let now = t0 + Duration::from_secs(n * 4);
+            let r = if n % 2 == 0 { &shop } else { &design };
+            if let Action::Click { at, .. } = b.decide(r, now) {
+                b.clicked(at, now);
+                b.reacted(at);
+                taps += usize::from(at == complete);
+            }
+        }
+        assert_eq!(taps, 3, "taps on a COMPLETE the game won't take");
+        assert!(
+            b.take_notes().iter().any(|n| n.contains("move furniture")),
+            "nothing tells the player what to do"
+        );
+        // Tried again half an hour on (the player may have made room).
+        let later = b.decide(&shop, t0 + Duration::from_secs(31 * 60));
+        assert!(
+            matches!(later, Action::Click { at, .. } if at == complete),
+            "{later:?}"
+        );
+    }
+
     /// What the shipped templates make of `name`: where it clicks and what for.
     fn real_click(name: &str) -> ((u32, u32), Intent) {
         match real_brain(Settings::default()).decide(&read(name), Instant::now()) {
