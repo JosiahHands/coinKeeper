@@ -9544,18 +9544,44 @@ pub mod vision {
         }
         // Below the text lines, above the box's bottom edge.
         let y = h * 94 / 100;
-        Some(if across(y, &cream) >= 13 {
-            (w / 2, y)
-        } else {
-            let green = |[r, g, b]: [u8; 3]| {
-                let (r, g, b) = (r as i32, g as i32, b as i32);
-                g > 200 && g > r + 80 && g > b + 60
-            };
-            blobs(img, Rect::new(0, h / 2, w, h / 2), 200, green)
-                .into_iter()
-                .find(|b| b.w >= w / 8 && b.h >= h / 20 && b.w >= b.h * 2)
-                .map_or((w / 2, h / 2), |b| b.center())
-        })
+        if across(y, &cream) >= 13 {
+            return Some((w / 2, y));
+        }
+        let green = |[r, g, b]: [u8; 3]| {
+            let (r, g, b) = (r as i32, g as i32, b as i32);
+            g > 200 && g > r + 80 && g > b + 60
+        };
+        let buttons: Vec<Rect> = blobs(img, Rect::new(0, h / 2, w, h / 2), 200, green)
+            .into_iter()
+            .filter(|b| b.w >= w / 8 && b.h >= h / 20 && b.w >= b.h * 2)
+            .collect();
+        if buttons.is_empty() {
+            return Some((w / 2, h / 2));
+        }
+        // A big green button is tapped only as a worker's "LEVEL UP!" Continue, known by the
+        // level's purple badge right above it. Any other may carry a price in real money (the
+        // store's offers are big green buttons: "Subscribe Now! $9.99/1 month"): nothing on
+        // such a screen is tapped, not even its middle.
+        buttons
+            .into_iter()
+            .find(|&b| level_badge_above(img, b))
+            .map(|b| b.center())
+    }
+
+    /// A worker's level badge (purple, with the new level) right above the button `b` of a
+    /// "LEVEL UP!" screen.
+    fn level_badge_above(img: &Image, b: Rect) -> bool {
+        let top = b.y.saturating_sub(img.h * 35 / 100);
+        let area = Rect::new(b.x, top, b.w, b.y.saturating_sub(img.h * 12 / 100) - top)
+            .clamp(img.w, img.h);
+        let purple = (area.y..area.y + area.h)
+            .flat_map(|y| (area.x..area.x + area.w).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let [r, g, b] = img.get(x, y).map(i32::from);
+                r > 160 && g < 110 && b > 120 && r > g + 70 && b > g + 40
+            })
+            .count();
+        purple * 100 >= (area.w * area.h) as usize * 3
     }
 
     /// A red "!" badge where Craft's count goes (see [`Reading::craft_notice`]): a blob of

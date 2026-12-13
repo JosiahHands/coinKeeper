@@ -1474,6 +1474,8 @@ mod bot {
         ("after_sale_big_hud_960x540", 52315, 960, 540),
         // Live, v0.4.4 in testing: a Steam purchase window (real money) over the game.
         ("steam_purchase_960x540", 53535, 960, 540),
+        // The in-game store: real-money offers on big green buttons ("Subscribe Now! $9.99").
+        ("store_offers_big_hud_960x540", 54075, 960, 540),
         ("finish_first_big_hud_960x540", 52855, 960, 540),
         ("tutorial_1280x720", 9403, 1280, 720),
     ];
@@ -5675,6 +5677,50 @@ mod bot {
     }
 
     #[test]
+    fn never_taps_a_green_button_on_a_scene_unless_it_is_a_level_ups_continue() {
+        // While testing v0.4.4 a Steam purchase window ($29.99) opened over the game. Real-money
+        // offers are big green buttons ("Subscribe Now! $9.99/1 month"), like a level up's
+        // Continue: a letterboxed screen's green button is tapped only with the level's purple
+        // badge right above it, and a screen with any other green button gets no tap at all.
+        let level_up = fixture("worker_level_up_big_hud_960x540");
+        assert!(vision::story_box(&level_up).is_some());
+        // The same screen with the badge painted over: a green button that may be a price.
+        let mut priced = level_up.clone();
+        for p in priced.px.iter_mut() {
+            let [r, g, b] = p.map(i32::from);
+            if r > 160 && g < 110 && b > 120 {
+                *p = [40, 30, 30];
+            }
+        }
+        assert_eq!(vision::story_box(&priced), None);
+        // A scene with a green button and no badge at all (an offer, letterboxed): nothing.
+        let offer = Image {
+            w: 600,
+            h: 338,
+            px: (0..600 * 338)
+                .map(|i| {
+                    let (x, y) = (i % 600, i / 600);
+                    if !(20..318).contains(&y) {
+                        [0; 3]
+                    } else if (230..370).contains(&x) && (240..275).contains(&y) {
+                        [40, 230, 90]
+                    } else {
+                        [90, 60, 40]
+                    }
+                })
+                .collect(),
+        };
+        assert_eq!(vision::story_box(&offer), None);
+        // The store's offers (real money, big green buttons) are closed by their X, never
+        // pressed.
+        let r = at_big("store_offers_big_hud_960x540");
+        assert_eq!(r.more, None, "{r:?}");
+        for (b, at) in &r.buttons {
+            assert_eq!(*b, Button::Close, "{b:?} at {at:?}");
+        }
+    }
+
+    #[test]
     fn leaves_the_pet_screen_by_its_back_button() {
         let r = at_big("pet_view_big_hud_960x540");
         assert!(r.pet, "{:?}", r.seen);
@@ -6061,6 +6107,7 @@ missing_requirements_960x540 1.6 |
             ),
             // A Steam purchase window: nothing the bot would press (the loop closes the game).
             ("steam_purchase_960x540 1.6", ""),
+            ("store_offers_big_hud_960x540 1.6", "Close@579,22"),
             (
                 "gift_offer_big_hud_960x540 1.6",
                 "Accept@431,246 Refuse@136,245",
