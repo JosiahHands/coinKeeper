@@ -5825,6 +5825,40 @@ mod bot {
                 }
             }
         }
+        // Half hidden by the crafting bar (found by its paper), the crown may not show: its teal
+        // is enough there.
+        let mut covered = fixture("shop_kings_vault_bubble_big_hud_960x540");
+        for y in 444..540 {
+            for x in 600..760 {
+                covered.px[y * 960 + x] = [40, 30, 50];
+            }
+        }
+        let r = Library::get().read(&Canvas::with_hud(covered, vision::HUD_SIZES[1]));
+        assert!(
+            !r.bubbles
+                .iter()
+                .any(|b| near(px_of(&r, b.center), (1132, 738), 60)),
+            "{:?}",
+            r.bubbles
+        );
+        // Nor does anything else lead there: a tutorial arrow pointing at it is not followed.
+        let mut r = at_big("shop_kings_vault_bubble_big_hud_960x540");
+        let token = r.no_tap.first().copied().expect("the token's spot");
+        let (cx, cy) = token.center();
+        r.arrow = Some(vision::Arrow {
+            tip: (cx, cy - 45),
+            dir: Dir::Down,
+            score: 1.0,
+        });
+        let mut b = real_brain(Settings::default());
+        let t = Instant::now();
+        for n in 0..10 {
+            if let Action::Click { at: tap, why, .. } = b.decide(&r, t + Duration::from_secs(4 * n))
+            {
+                assert!(!token.pad(4).contains(tap.0, tap.1), "{why}");
+                b.clicked(tap, t + Duration::from_secs(4 * n));
+            }
+        }
         // Its vaults, if they open, are closed by their X and nothing else.
         let r = at_big("kings_vaults_big_hud_960x540");
         assert_eq!(r.buttons.len(), 1, "{:?}", r.buttons);

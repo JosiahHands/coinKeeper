@@ -4028,6 +4028,24 @@ impl Brain {
             ));
             action = self.choose(r, now);
         }
+        // Never a tap on a spot the reading rules out (the King's crown token: his vaults sell
+        // for real money), whatever chose it. Leave it alone and choose again.
+        for _ in 0..3 {
+            let Action::Click { at, .. } = action else {
+                break;
+            };
+            if !r.no_tap.iter().any(|z| z.pad(4).contains(at.0, at.1)) {
+                break;
+            }
+            self.held(at, now);
+            self.blocked.push((at, now));
+            action = self.choose(r, now);
+        }
+        if let Action::Click { at, .. } = action
+            && r.no_tap.iter().any(|z| z.pad(4).contains(at.0, at.1))
+        {
+            action = Action::Wait("nothing to tap but the King's crown token".into());
+        }
         self.decided = match action {
             Action::Click { at, intent, .. } => Some(Try {
                 at,
@@ -7293,6 +7311,9 @@ pub mod vision {
         /// The main shop view: the bottom bar (City ... Craft) is showing.
         pub shop: bool,
         pub bubbles: Vec<Bubble>,
+        /// Spots never to tap, whatever would (a tutorial arrow, a guess): the King's crown token
+        /// (see [`kings_token`]).
+        pub no_tap: Vec<Rect>,
         pub arrow: Option<Arrow>,
         /// The tutorial's text box is open at the top of the screen.
         pub tutorial_text: bool,
@@ -8778,6 +8799,15 @@ pub mod vision {
                 }
                 // The King's crown token opens his vaults: real-money packs only (live, v0.4.4 in
                 // testing, a Steam purchase for the $29.99 one, drawn right where the bubble was).
+                for b in r.bubbles.iter().filter(|b| kings_token(c.image(), b)) {
+                    let half = (44.0 * b.scale) as u32;
+                    r.no_tap.push(Rect::new(
+                        b.center.0.saturating_sub(half),
+                        b.center.1.saturating_sub(half),
+                        2 * half,
+                        2 * half,
+                    ));
+                }
                 r.bubbles.retain(|b| !kings_token(c.image(), b));
                 for b in &r.bubbles {
                     let half = (44.0 * b.scale) as u32;
@@ -9737,7 +9767,10 @@ pub mod vision {
                 }
             }
         }
-        teal * 100 >= cells * 9 && gold * 100 >= cells * 4
+        // (A bubble half under the crafting bar, found by its paper, may hide the crown: a clear
+        // share of the coin's teal is enough there. A customer left out waits till they move up.)
+        let covered = b.score == 0.0;
+        teal * 100 >= cells * 9 && (gold * 100 >= cells * 4 || covered && teal * 100 >= cells * 12)
     }
     /// A green button reads "Continue" from this score of the Continue pictures on it (see
     /// [`Library::story_tap`]).
