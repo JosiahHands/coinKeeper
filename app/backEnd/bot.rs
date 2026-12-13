@@ -940,6 +940,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                 if !brain.judges_by_number(p.work_at) {
                     ctl.log(format!("No reaction to: {}", p.why));
                 }
+                brain.no_reaction(p.work_at, seen_at);
                 pending = None;
             } else {
                 live.offer(ctl, &frame);
@@ -2129,6 +2130,10 @@ const RETRY_EVERY: Duration = Duration::from_secs(30);
 const NOT_A_CUSTOMER_FOR: Duration = Duration::from_secs(5 * 60);
 /// ...when that close comes this soon after the tap.
 const NOT_A_CUSTOMER_WITHIN: Duration = Duration::from_secs(6);
+/// A bubble tapped this many times in a row without the game reacting (the shopkeeper's own
+/// bubble, behind the counter) is left alone for [`NOT_A_CUSTOMER_FOR`] too, so the customers
+/// queued behind it get served.
+const DEAD_BUBBLE_AFTER: u32 = 3;
 /// A click meant to get something done ([`Intent::finishes`]) whose screen after it doesn't
 /// settle into anything recognizable this long counts as not done.
 const OUTCOME_WAIT: Duration = Duration::from_secs(5);
@@ -2735,6 +2740,8 @@ pub struct Brain {
     tapped_bubble: Option<((u32, u32), Instant)>,
     /// Bubbles that turned out not to be customers, and when that was found.
     not_customers: Vec<((u32, u32), Instant)>,
+    /// Bubbles tapped as customers lately, and how many taps in a row the game didn't react to.
+    bubble_misses: Vec<((u32, u32), u32)>,
     /// Since when nothing on screen has been recognized.
     unknown_since: Option<Instant>,
     /// Not before this, press Retry on the game's Steam error again.
@@ -2903,6 +2910,7 @@ impl Brain {
             refuse_asked: None,
             tapped_bubble: None,
             not_customers: Vec::new(),
+            bubble_misses: Vec::new(),
             errand_undo: None,
             unknown_since: None,
             retry_next: None,
@@ -3190,11 +3198,46 @@ impl Brain {
             .is_some_and(|p| p.at == at && p.sent.is_some())
     }
 
+    /// The game didn't react to the click at `at` (within [`REACT_TIMEOUT`]). A customer's
+    /// bubble that never reacts (the shopkeeper's own, over the counter) is left alone after
+    /// [`DEAD_BUBBLE_AFTER`] such taps in a row, so the bot moves on to the others.
+    pub fn no_reaction(&mut self, at: (u32, u32), now: Instant) {
+        if !self.tapped_bubble.is_some_and(|(p, _)| p == at) {
+            return;
+        }
+        let misses = match self
+            .bubble_misses
+            .iter_mut()
+            .find(|(p, _)| same_bubble(*p, at))
+        {
+            Some((p, n)) => {
+                (*p, *n) = (at, *n + 1);
+                *n
+            }
+            None => {
+                self.bubble_misses.push((at, 1));
+                1
+            }
+        };
+        if misses >= DEAD_BUBBLE_AFTER {
+            self.bubble_misses.retain(|&(p, _)| !same_bubble(p, at));
+            self.not_customers.push((at, now));
+            self.tapped_bubble = None;
+            self.notes.push(format!(
+                "A bubble at {},{} didn't react to {misses} taps; leaving it alone for {} min",
+                at.0,
+                at.1,
+                NOT_A_CUSTOMER_FOR.as_secs() / 60
+            ));
+        }
+    }
+
     /// The game reacted to the click at `at`: the same spot may be clicked again straight
     /// away (e.g. Sell for the next customer, the next line of a dialog). A click meant to get
     /// something done is judged by the next screen ([`Brain::decide`]).
     pub fn reacted(&mut self, at: (u32, u32)) {
         self.recent.retain(|&(p, _)| p != at);
+        self.bubble_misses.retain(|&(p, _)| !same_bubble(p, at));
         let Some(d) = self.decided.take().filter(|d| d.at == at) else {
             return;
         };
@@ -3304,7 +3347,7 @@ impl Brain {
         !self
             .not_customers
             .iter()
-            .any(|&(p, _)| p.0.abs_diff(b.center.0) < 30 && p.1.abs_diff(b.center.1) < 30)
+            .any(|&(p, _)| same_bubble(p, b.center))
     }
 
     /// The customer at the counter left (sold to, or turned away): forget what was learned
@@ -3360,6 +3403,7 @@ impl Brain {
         self.refuse_asked = None;
         self.tapped_bubble = None;
         self.not_customers.clear();
+        self.bubble_misses.clear();
         self.recent.clear();
         self.decided = None;
         self.attempt = None;
@@ -5677,6 +5721,11 @@ impl Brain {
     }
 }
 
+/// Two taps (or bubbles) a bubble's bob apart, or less: the same bubble.
+fn same_bubble(a: (u32, u32), b: (u32, u32)) -> bool {
+    a.0.abs_diff(b.0) < 30 && a.1.abs_diff(b.1) < 30
+}
+
 /// Is `at` near a spot in `blocked` (spots left alone, and since when) that is still blocked?
 fn blocked_at(blocked: &[((u32, u32), Instant)], at: (u32, u32), now: Instant) -> bool {
     blocked
@@ -7222,8 +7271,8 @@ pub mod vision {
 
     /// All templates, prepared once.)
     pub struct Library {
-        /// Per bubble scale: tail, "!" and coin templates.
-        bubbles: Vec<(f32, Template, Template, Template)>,
+        /// Per bubble scale: tail, "!", coin and top half of the "!" templates.
+        bubbles: Vec<(f32, Template, Template, Template, Template)>,
         /// One arrow per direction, with the tip's offset inside the template.
         arrows: Vec<(Dir, (u32, u32), Template)>,
         buttons: Vec<(Button, Ui)>,
@@ -7283,6 +7332,17 @@ pub mod vision {
     /// Arrow template (pointing left): the tip's position inside it.
     const ARROW_TIP: (u32, u32) = (4, 31);
 
+    /// How far above the bottom edge the bottom bar starts, at the usual HUD size (it grows
+    /// with the HUD): nothing on the shop floor is seen below it.
+    const BAR_TOP: f32 = 60.0;
+    /// A cream bubble at scale 1 (see [`BUBBLE_SCALES`]): the width of its paper, and how far
+    /// below its top edge its middle and its tail's tip are.
+    const BUBBLE_W: f32 = 106.0;
+    const BUBBLE_TO_CENTER: f32 = 45.0;
+    const BUBBLE_TO_TIP: f32 = 128.0;
+    /// How far its tail hangs below its body.
+    const TAIL_TIP_BELOW_BODY: f32 = 30.0;
+
     const TAIL_THRESHOLD: f32 = 0.88;
     const CONTENT_THRESHOLD: f32 = 0.85;
     const ARROW_THRESHOLD: f32 = 0.85;
@@ -7310,7 +7370,19 @@ pub mod vision {
     }
 
     fn scaled(name: &'static str, gray: bool, scales: &[f32]) -> Vec<(f32, Template)> {
+        scaled_part(name, gray, scales, 1.0)
+    }
+
+    /// [`scaled`] for the top `part` of the template only.
+    fn scaled_part(
+        name: &'static str,
+        gray: bool,
+        scales: &[f32],
+        part: f32,
+    ) -> Vec<(f32, Template)> {
         let (img, mask) = decode(name);
+        let top = Rect::new(0, 0, img.w, ((img.h as f32 * part).round() as u32).max(1));
+        let (img, mask) = (img.crop(top), mask.map(|m| m.crop(top)));
         scales
             .iter()
             .map(|&s| {
@@ -7335,11 +7407,14 @@ pub mod vision {
             let tails = scaled("bubble_tail", true, &BUBBLE_SCALES);
             let talk = scaled("bubble_exclaim", false, &BUBBLE_SCALES);
             let coin = scaled("bubble_coin", false, &BUBBLE_SCALES);
+            // (A "!" whose bottom the bar hides.)
+            let talk_top = scaled_part("bubble_exclaim", false, &BUBBLE_SCALES, 0.5);
             let bubbles = tails
                 .into_iter()
                 .zip(talk)
                 .zip(coin)
-                .map(|(((s, t), (_, e)), (_, c))| (s, t, e, c))
+                .zip(talk_top)
+                .map(|((((s, t), (_, e)), (_, c)), (_, top))| (s, t, e, c, top))
                 .collect();
 
             let n = "tutorial_arrow";
@@ -8133,6 +8208,11 @@ pub mod vision {
                     .into_iter()
                     .flat_map(|t| t.into_inner().unwrap_or_default());
                 r.bubbles = self.bubbles(world, found.collect());
+                // (In the shop only: a dialog's own paper is no bubble.)
+                if r.shop {
+                    let covered = self.covered_bubbles(world, k, &r.bubbles);
+                    r.bubbles.extend(covered);
+                }
                 for b in &mut r.bubbles {
                     b.center = to_hud(b.center);
                     b.tail = to_hud(b.tail);
@@ -8215,8 +8295,9 @@ pub mod vision {
         /// (`hud`: how much bigger than usual the bottom bar is drawn.)
         fn tails(&self, c: &Canvas, hud: f32, i: usize) -> Vec<(usize, Match)> {
             let (w, h) = c.size();
-            // Bubbles float over the shop floor, never over the bottom bar.
-            let area = Rect::new(0, 0, w, h.saturating_sub((70.0 * hud) as u32));
+            // Bubbles float over the shop floor, never over the bottom bar (whose top is about
+            // 58 px up at the usual HUD size; a tail may hang right down to it).
+            let area = Rect::new(0, 0, w, h.saturating_sub((BAR_TOP * hud) as u32));
             c.find_all(&self.bubbles[i].1, area, TAIL_THRESHOLD)
                 .into_iter()
                 .map(|m| (i, m))
@@ -8229,18 +8310,18 @@ pub mod vision {
             found.sort_by(|a, b| b.1.score.total_cmp(&a.1.score));
             let mut out: Vec<Bubble> = Vec::new();
             for (i, m) in found {
-                let (s, _, talk, coin) = &self.bubbles[i];
+                let (s, _, talk, coin, _) = &self.bubbles[i];
                 let s = *s;
                 let tip = (
                     m.rect.x + (TAIL_TO_TIP.0 * s) as u32,
                     m.rect.y + (TAIL_TO_TIP.1 * s) as u32,
                 );
-                // The same tail found at several scales: keep the best.
-                let near = (14.0 * s).max(5.0) as u32;
-                if out
-                    .iter()
-                    .any(|b| b.tail.0.abs_diff(tip.0) < near && b.tail.1.abs_diff(tip.1) < near)
-                {
+                // The same tail found at several scales: keep the best. (Judged at the bigger
+                // of the two sizes: a yellow bubble's tail matches at two neighbouring ones.)
+                if out.iter().any(|b| {
+                    let near = (14.0 * s.max(b.scale)).max(5.0) as u32;
+                    b.tail.0.abs_diff(tip.0) < near && b.tail.1.abs_diff(tip.1) < near
+                }) {
                     continue;
                 }
                 // A real tail hangs over the world: beside its tip there is no bubble paper.
@@ -8294,6 +8375,142 @@ pub mod vision {
                     scale: s,
                     score: m.score,
                 });
+            }
+            out
+        }
+
+        /// Speech bubbles whose lower part (and tail) is hidden behind the bottom bar or the
+        /// crafting slots, as the customers at the front of the queue are when the camera
+        /// leaves the counter low on screen: found by their paper's top edge and sides
+        /// instead. `found`: the bubbles already found by their tails. Each is tapped on its
+        /// visible part (never on the bar below it).
+        fn covered_bubbles(&self, c: &Canvas, hud: f32, found: &[Bubble]) -> Vec<Bubble> {
+            let img = c.image();
+            let (w, h) = c.size();
+            let bar = h.saturating_sub((BAR_TOP * hud) as u32);
+            let paper = |x: u32, y: u32| x < w && y < h && is_paper(img.get(x, y));
+            let smallest = BUBBLE_SCALES[BUBBLE_SCALES.len() - 1];
+            let (min_w, max_w) = ((BUBBLE_W * smallest * 0.85) as u32, (BUBBLE_W * 1.1) as u32);
+            let mut out: Vec<Bubble> = Vec::new();
+            // A bubble whose tail reaches the bar has its top at most this far above it.
+            let first = bar.saturating_sub((BUBBLE_TO_TIP + 4.0) as u32);
+            for y in first.max(1)..bar.saturating_sub(4) {
+                let mut x = 0;
+                while x < w {
+                    if !paper(x, y) || paper(x, y - 1) {
+                        x += 1;
+                        continue;
+                    }
+                    // A run of paper along this row, with none right above its middle.
+                    let x0 = x;
+                    while paper(x, y) {
+                        x += 1;
+                    }
+                    let mid = (x0 + x) / 2;
+                    // Its full width a little lower (below the rounded corners).
+                    let row = y + 2;
+                    if !paper(mid, row) {
+                        continue;
+                    }
+                    let (mut l, mut r) = (mid, mid);
+                    while l > 0 && paper(l - 1, row) {
+                        l -= 1;
+                    }
+                    while paper(r + 1, row) {
+                        r += 1;
+                    }
+                    let len = r + 1 - l;
+                    if !(min_w..=max_w).contains(&len) {
+                        continue;
+                    }
+                    let s = len as f32 / BUBBLE_W;
+                    // Its tail would hang past the bar's top (else the tails were enough).
+                    if (y as f32 + BUBBLE_TO_TIP * s) < bar as f32 {
+                        continue;
+                    }
+                    // Already found (by its tail), or this one's top found at another row.
+                    let center = (mid, y + (BUBBLE_TO_CENTER * s) as u32);
+                    let known = found.iter().chain(&out).any(|b| {
+                        let reach = (BUBBLE_W * s.max(b.scale)) as u32;
+                        b.center.0.abs_diff(center.0) < reach / 2
+                            && b.center.1.abs_diff(center.1) < reach
+                    });
+                    if known {
+                        continue;
+                    }
+                    // Nothing but sky above the top edge (not the inside of something paper).
+                    let above = (l..=r).filter(|&x| paper(x, y - 1)).count() as u32;
+                    if above * 4 > len {
+                        continue;
+                    }
+                    // A solid band of paper along the top...
+                    let band = ((6.0 * s) as u32).max(2);
+                    let solid = (y..y + band).all(|yy| {
+                        (l + 2..r - 1).filter(|&x| paper(x, yy)).count() as u32 * 10
+                            >= (len - 3) * 9
+                    });
+                    if !solid {
+                        continue;
+                    }
+                    // ...paper sides from there down until something covers them...
+                    let (sl, sr) = (l + 1, r - 1);
+                    let mut bottom = y;
+                    while bottom + 1 < h && paper(sl, bottom + 1) && paper(sr, bottom + 1) {
+                        bottom += 1;
+                    }
+                    let seen = bottom.min(bar) - y;
+                    if (seen as f32) < (30.0 * s).max(10.0) {
+                        continue;
+                    }
+                    // ...that go on past where its tail would have been found (else it is no
+                    // bubble whose tail the bar hides)...
+                    let body = BUBBLE_TO_TIP * s - TAIL_TIP_BELOW_BODY * s;
+                    if (bottom as f32) < y as f32 + body.min((bar - y) as f32) - 2.0 {
+                        continue;
+                    }
+                    // ...and something drawn inside (an item, a gift, a "!").
+                    let inside = Rect::new(
+                        l + (14.0 * s) as u32,
+                        y + band + (4.0 * s) as u32,
+                        len.saturating_sub((28.0 * s) as u32),
+                        seen.saturating_sub(band + (4.0 * s) as u32),
+                    );
+                    let cells = inside.w * inside.h;
+                    let drawn = (inside.y..inside.y + inside.h)
+                        .flat_map(|yy| (inside.x..inside.x + inside.w).map(move |x| (x, yy)))
+                        .filter(|&(x, yy)| !paper(x, yy))
+                        .count() as u32;
+                    if cells == 0 || drawn * 5 < cells {
+                        continue;
+                    }
+                    let p = img.get(mid, y + 2);
+                    // Tap the middle of what shows of it.
+                    let tap = (mid, center.1.min(y + seen / 2));
+                    let talk = self
+                        .bubbles
+                        .iter()
+                        .min_by(|a, b| (a.0 - s).abs().total_cmp(&(b.0 - s).abs()));
+                    let kind = match talk {
+                        Some((_, _, _, _, top)) => {
+                            let (tw, th) = top.size();
+                            let area = Rect::new(l, y, len + tw, (seen + th).min(h - y));
+                            if c.find_all(top, area, CONTENT_THRESHOLD).is_empty() {
+                                BubbleKind::Item
+                            } else {
+                                BubbleKind::Talk
+                            }
+                        }
+                        None => BubbleKind::Item,
+                    };
+                    out.push(Bubble {
+                        center: tap,
+                        tail: (mid, y + (BUBBLE_TO_TIP * s) as u32),
+                        kind,
+                        yellow: p[2] as i32 + 60 < p[0] as i32,
+                        scale: s,
+                        score: 0.0,
+                    });
+                }
             }
             out
         }
