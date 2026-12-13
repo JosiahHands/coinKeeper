@@ -5016,7 +5016,11 @@ impl Brain {
         self.errand = None;
         // A round of its own, not one an errand left (its allowance would forgive a crafting
         // menu that won't read, opened again within seconds): only the trip's own clicks are
-        // forgiven (see `Round::trip`).
+        // forgiven (see `Round::trip`). A round still open (a trip cut short straight onto the
+        // shop) is settled first, its forgiven clicks kept.
+        if let Some(old) = self.round.take() {
+            self.excused += old.forgiven();
+        }
         self.round = Some(Round {
             clicks: 0,
             excuse: 0,
