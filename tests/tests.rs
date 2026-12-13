@@ -3754,6 +3754,10 @@ mod bot {
         let (at, why) = clicked(b.decide(&picker, s(4_000)));
         assert_eq!(Some(at), picker.button(Button::Close), "{why}");
         assert!(b.take_notes().iter().any(|n| n.contains("100000 gold")));
+        assert!(
+            !b.take_picture(),
+            "nothing worth listing is routine: no picture"
+        );
         // The game takes 6 in one offer (22,110 gold): under 30,000 it is closed there, before
         // its price is set.
         let quantity = big("offer_quantity_max_big_hud_960x540");
@@ -3771,6 +3775,10 @@ mod bot {
                 .iter()
                 .any(|n| n.contains("22110 gold after tax"))
         );
+        assert!(
+            b.take_picture(),
+            "an offer given up on half way: a picture of why"
+        );
         // At 22,000 it goes on to the price.
         let mut b = to_picker(22_000);
         for (r, ms) in [
@@ -3781,6 +3789,89 @@ mod bot {
         }
         let (at, why) = clicked(b.decide(&quantity, s(7_000)));
         assert_eq!(Some(at), quantity.button(Button::Next), "{why}");
+    }
+
+    #[test]
+    fn an_empty_item_picker_is_opened_again_only_once_stock_may_have_changed() {
+        // Live in v0.4.1, with nothing spare to sell, every market visit (every 15 minutes)
+        // opened the item picker only to close it, and kept a "gave-up" picture of it each time.
+        let t0 = Instant::now();
+        let m = |min: u64| t0 + Duration::from_secs(min * 60);
+        let sec = |t: Instant, n: u64| t + Duration::from_secs(n);
+        // One stack, 1 in stock, keeping 3: with the minimum listing value (5,000 gold) two
+        // must be spare at 3,685 each after tax, so 4 more must come in first.
+        let mut picker = big("offer_picker_big_hud_960x540");
+        picker.offer_cards = vec![vision::OfferCard {
+            at: (300, 250),
+            count: Some(1),
+            value: Some(3150),
+        }];
+        let settings = Settings {
+            market_keep: 3,
+            ..Settings::default()
+        };
+        let mut b = real_brain(settings.clone());
+        // On the listings: does it tap the free slot?
+        let opens = |b: &mut Brain, t: Instant| {
+            let r = listings();
+            matches!(b.decide(&r, t), Action::Click { at, .. } if Some(at) == r.button(Button::MarketSlot))
+        };
+        // A look: the slot, Create Offer, and the picker closed again.
+        let look = |b: &mut Brain, t: Instant| {
+            assert!(opens(b, t));
+            clicked(b.decide(&big("create_listing_big_hud_960x540"), sec(t, 2)));
+            let (at, why) = clicked(b.decide(&picker, sec(t, 4)));
+            assert_eq!(Some(at), picker.button(Button::Close), "{why}");
+        };
+        let collect_craft = |b: &mut Brain, t: Instant| {
+            let r = Reading {
+                size: (960, 540),
+                shop: true,
+                buttons: vec![(Button::CollectCraft, (850, 500))],
+                ..Reading::default()
+            };
+            assert_eq!(act(b, &r, t).1, Intent::CollectCraft);
+        };
+        look(&mut b, m(0));
+        assert!(
+            b.take_notes()
+                .iter()
+                .any(|n| n.contains("nothing to spare"))
+        );
+        assert!(!b.take_picture(), "a routine outcome: no picture");
+        // The next visits leave the picker shut (saying so once).
+        assert!(!opens(&mut b, m(20)));
+        assert!(
+            b.take_notes()
+                .iter()
+                .any(|n| n.contains("not opening the item picker"))
+        );
+        assert!(!opens(&mut b, m(40)));
+        assert!(b.take_notes().is_empty());
+        // A craft collected (two items at most): still short.
+        collect_craft(&mut b, m(41));
+        assert!(!opens(&mut b, m(60)));
+        // Another: there may be enough now.
+        collect_craft(&mut b, m(61));
+        look(&mut b, m(80));
+        assert!(!opens(&mut b, m(100)));
+        // Keeping fewer for customers: something may be spare now.
+        b.set_settings(Settings {
+            market_keep: 1,
+            ..settings.clone()
+        });
+        look(&mut b, m(120));
+        assert!(!opens(&mut b, m(140)));
+        // And whatever the stock, after two hours (something it couldn't count).
+        assert!(!opens(&mut b, m(239)));
+        look(&mut b, m(241));
+        // A finished trade collected whose gold didn't read may be an offer that didn't sell,
+        // its items back.
+        let mut trade = listings();
+        trade.buttons.push((Button::CollectMarket, (600, 200)));
+        trade.trade_gold = None;
+        assert_eq!(act(&mut b, &trade, m(260)).1, Intent::Collect);
+        look(&mut b, m(261));
     }
 
     #[test]
@@ -5684,6 +5775,56 @@ missing_requirements_960x540 1.6 |
     }
 
     #[test]
+    fn the_last_look_for_furniture_is_remembered_across_sessions() {
+        use coinkeeper::bot::Memory;
+        // Each Start used to look for furniture straight away (and spend: 12,500, then 25,000
+        // gold one night). When the last look started is kept next to the settings...
+        let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("memory");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(Memory::load(&dir), Memory::default());
+        let m = Memory {
+            upgrade_look: Some(1_700_000_000),
+        };
+        m.save(&dir);
+        assert_eq!(Memory::load(&dir), m);
+        // ...and a new session waits out the rest of the interval (6 hours by default).
+        let t0 = Instant::now();
+        let h = |n: u64| t0 + Duration::from_secs(n * 60 * 60);
+        let design = Reading {
+            size: (600, 338),
+            buttons: vec![(Button::DesignDone, (301, 304))],
+            ..Reading::default()
+        };
+        // Does the bot go looking at `t`? (After hours without a customer it first brings the
+        // counter back into view.)
+        let looks = |b: &mut Brain, t: Instant| {
+            let furniture =
+                |a: &Action| matches!(a, Action::Click { why, .. } if why.contains("furniture"));
+            let a = b.decide(&build_shop(30_000_000), t);
+            if recenters(&a) {
+                b.decide(&design, t + Duration::from_secs(2));
+                return furniture(&b.decide(&build_shop(30_000_000), t + Duration::from_secs(4)));
+            }
+            furniture(&a)
+        };
+        let mut b = build_brain(upgrades_only());
+        trust_gold(&mut b, 30_000_000);
+        b.upgrade_looked_ago(Duration::from_secs(60 * 60), t0);
+        assert!(!looks(&mut b, t0));
+        assert!(!b.take_upgrade_look());
+        assert!(!looks(&mut b, h(4)));
+        assert!(looks(&mut b, h(5) + Duration::from_secs(10)));
+        // That look is for the bot loop to remember, once.
+        assert!(b.take_upgrade_look());
+        assert!(!b.take_upgrade_look());
+        // Longer ago than the interval: due at once.
+        let mut b = build_brain(upgrades_only());
+        trust_gold(&mut b, 30_000_000);
+        b.upgrade_looked_ago(Duration::from_secs(7 * 60 * 60), t0);
+        assert!(looks(&mut b, t0));
+    }
+
+    #[test]
     fn a_look_ends_when_the_arrow_shows_the_same_piece_again() {
         // Trunks it won't buy (over 10% of the gold): the arrow once, then the same trunk again
         // (identical trunks; the screen doesn't even change): the dialog is closed, the look
@@ -6165,8 +6306,37 @@ missing_requirements_960x540 1.6 |
             recentre_times(&mut b, &quiet, t0, 0, 2_700),
             [180, 540, 1_260, 1_980, 2_700]
         );
-        // A customer shows: back to 3 minutes.
-        let with_customer = Reading {
+        // One customer isn't a busy shop: the wait stays at 12 minutes. (v0.4.1 went back to 3
+        // on any customer, and re-centred 17 times in under 3 hours of a shop one came to every
+        // few minutes.)
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let customer = with_customer(&quiet);
+        let serve = |b: &mut Brain, n: u64| {
+            let (at, why) = clicked(b.decide(&customer, s(n)));
+            assert!(why.contains("customer"), "{why}");
+            b.clicked(at, s(n));
+        };
+        serve(&mut b, 2_800);
+        assert_eq!(recentre_times(&mut b, &quiet, t0, 2_805, 3_700), [3_520]);
+        // Customers showing steadily for 10 minutes (one a minute, the shop read every 5 s in
+        // between): back to 3 minutes.
+        for n in (3_705..=4_365).step_by(5) {
+            if (n - 3_705) % 60 == 0 {
+                serve(&mut b, n);
+            } else {
+                assert!(!recenters(&b.decide(&quiet, s(n))), "{n}");
+            }
+        }
+        assert_eq!(recentre_times(&mut b, &quiet, t0, 4_370, 4_600), [4_545]);
+        // A restarted game starts afresh too.
+        recentre_times(&mut b, &quiet, t0, 4_605, 5_000);
+        b.restarted(s(5_000));
+        assert_eq!(recentre_times(&mut b, &quiet, t0, 5_005, 5_200), [5_185]);
+    }
+
+    /// `shop` with a customer waiting.
+    fn with_customer(shop: &Reading) -> Reading {
+        Reading {
             bubbles: vec![Bubble {
                 center: (200, 150),
                 tail: (200, 170),
@@ -6175,20 +6345,114 @@ missing_requirements_960x540 1.6 |
                 scale: 1.0,
                 score: 0.9,
             }],
-            ..quiet.clone()
-        };
+            ..shop.clone()
+        }
+    }
+
+    #[test]
+    fn a_shop_a_customer_comes_to_every_few_minutes_is_seldom_recentred() {
+        // Live in v0.4.1: 17 re-centrings in under 3 hours, each customer putting the wait back
+        // to 3 minutes. Now one, after the first 3 quiet minutes; the next wait (6 minutes) is
+        // longer than the gap between two customers.
+        let t0 = Instant::now();
         let s = |n: u64| t0 + Duration::from_secs(n);
-        let (at, why) = clicked(b.decide(&with_customer, s(2_800)));
-        assert!(why.contains("customer"), "{why}");
-        b.clicked(at, s(2_800));
+        let quiet = build_shop(30_000_000);
+        let customer = with_customer(&quiet);
+        let mut b = build_brain(no_build());
+        let mut times = Vec::new();
+        for from in (0..3 * 60 * 60).step_by(5 * 60) {
+            let (at, why) = clicked(b.decide(&customer, s(from)));
+            assert!(why.contains("customer"), "{why}");
+            b.clicked(at, s(from));
+            times.extend(recentre_times(&mut b, &quiet, t0, from + 5, from + 295));
+        }
+        assert_eq!(times, [180]);
+    }
+
+    #[test]
+    fn a_look_for_furniture_brings_the_counter_back_straight_after() {
+        // Its taps on the shop floor may have moved the camera: the counter is brought back
+        // as soon as the look is over, not minutes later for want of a customer (however long
+        // the wait has grown in a quiet shop).
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let shop = build_shop(30_000_000);
+        let bar = Reading {
+            size: (600, 338),
+            buttons: vec![
+                (Button::FurnitureUpgrade, (444, 303)),
+                (Button::Back, (323, 305)),
+            ],
+            ..Reading::default()
+        };
+        let mut b = build_brain(upgrades_only());
+        trust_gold(&mut b, 30_000_000);
+        let (_, intent) = act(&mut b, &shop, s(0));
+        assert_eq!(intent, Intent::Navigate);
+        assert_eq!(act(&mut b, &bar, s(2)).0, (444, 303));
+        let dialog = upgrade_dialog(Furniture::Rack, 100_000, 30_000_000);
+        assert_eq!(act(&mut b, &dialog, s(4)).1, Intent::Upgrade);
+        // Paid for; Back out of the piece's bar...
+        assert_eq!(act(&mut b, &bar, s(6)).0, (323, 305));
+        // ...and straight into Design, then Done.
+        let a = b.decide(&shop, s(8));
+        assert!(recenters(&a), "{a:?}");
+    }
+
+    #[test]
+    fn routine_checks_that_find_nothing_are_not_going_round_in_circles() {
+        // A quiet night: the crafting menu with nothing to make every 3 minutes, a re-centring
+        // now and then, the city, Goals. Such clicks get nothing counted done, and in v0.4.1
+        // they added up to "30 clicks without getting anything done": 3 needless restarts of
+        // the game. Back in the shop, a routine round's clicks are forgiven.
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let shop = Reading {
+            size: (960, 540),
+            shop: true,
+            craft_slot_free: true,
+            buttons: vec![(Button::City, (29, 507)), (Button::Craft, (902, 508))],
+            ..Reading::default()
+        };
+        let mut menu = read("craft_menu_1280x673.png");
+        menu.buttons.retain(|(k, _)| *k != Button::CraftAgain);
+        let mut b = real_brain(no_build());
+        assert_eq!(act(&mut b, &shop, s(0)).0, (902, 508));
+        let (at, intent) = act(&mut b, &menu, s(2));
         assert_eq!(
-            recentre_times(&mut b, &quiet, t0, 2_805, 3_700),
-            [2_980, 3_340]
+            (menu.button(Button::Close), intent),
+            (Some(at), Intent::Close)
         );
-        // A restarted game starts afresh too.
-        recentre_times(&mut b, &quiet, t0, 3_705, 4_000);
-        b.restarted(s(4_000));
-        assert_eq!(recentre_times(&mut b, &quiet, t0, 4_005, 4_200), [4_185]);
+        assert_eq!(b.take_excused(), 0, "not before it is back in the shop");
+        assert_eq!(
+            b.routine_clicks(),
+            2,
+            "though the restart check leaves them out already"
+        );
+        b.decide(&shop, s(4));
+        assert_eq!(b.take_excused(), 2, "the menu opened and closed");
+
+        // A crafting menu that doesn't read is opened again within seconds: no routine look,
+        // its clicks still count.
+        let unread = Reading {
+            size: (960, 540),
+            buttons: vec![(Button::Close, (941, 61))],
+            ..Reading::default()
+        };
+        let mut b = real_brain(no_build());
+        assert_eq!(act(&mut b, &shop, s(0)).0, (902, 508));
+        assert!(matches!(b.decide(&unread, s(2)), Action::Wait(_)));
+        assert_eq!(act(&mut b, &unread, s(15)).0, (941, 61));
+        assert_eq!(b.routine_clicks(), 0);
+        b.decide(&shop, s(17));
+        assert_eq!(b.take_excused(), 0);
+
+        // A re-centring for want of customers: Design, then Done.
+        let quiet = build_shop(30_000_000);
+        let mut b = build_brain(no_build());
+        assert_eq!(recentre_times(&mut b, &quiet, t0, 0, 180), [180]);
+        b.decide(&quiet, s(185));
+        assert_eq!(b.take_excused(), 2);
     }
 
     #[test]

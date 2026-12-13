@@ -70,6 +70,41 @@ pub fn record_dir() -> std::path::PathBuf {
         .unwrap_or_else(|| ".".into())
 }
 
+/// What the bot remembers from one session to the next, in `memory.json` in the
+/// [`record_dir`]: when it last looked for furniture to upgrade (seconds since 1970), so that
+/// [`Settings::upgrade_every`] holds across Stop / Start and app restarts. (Each Start used to
+/// look straight away, and spend: 12,500 then 25,000 gold one night.)
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Memory {
+    pub upgrade_look: Option<u64>,
+}
+
+impl Memory {
+    fn path(dir: &std::path::Path) -> std::path::PathBuf {
+        dir.join("memory.json")
+    }
+
+    /// What was remembered in `dir` (nothing if there is no file or it doesn't read).
+    pub fn load(dir: &std::path::Path) -> Self {
+        std::fs::read_to_string(Self::path(dir))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    /// Remember this in `dir`. Best effort: a full disk never stops the bot.
+    pub fn save(&self, dir: &std::path::Path) {
+        let _ = std::fs::create_dir_all(dir);
+        let (path, tmp) = (Self::path(dir), dir.join("memory.json.tmp"));
+        if let Ok(text) = serde_json::to_string_pretty(self)
+            && std::fs::write(&tmp, text).is_ok()
+        {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+}
+
 /// The activity log is started over (the old one kept as `activity.old.log`) past this size.
 const RECORD_LOG_MAX: u64 = 2_000_000;
 
@@ -692,6 +727,13 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
     ctl.log("Watching Shop Titans");
     let lib = vision::Library::get();
     let mut brain = Brain::new(settings.clone(), |b| lib.knows(b));
+    // The last look for furniture, in an earlier session: the next waits out its interval.
+    if let Some(dir) = &ctl.shared.record
+        && let Some(at) = Memory::load(dir).upgrade_look
+    {
+        let ago = Duration::from_secs(unix_secs().saturating_sub(at));
+        brain.upgrade_looked_ago(ago, Instant::now());
+    }
     let mut rng = Rng::new(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -830,7 +872,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
             ctl.note_memory();
         }
         let thumb = Thumb::new(&frame);
-        let circling = circles.going(seen_at, &settings);
+        let circling = circles.going(seen_at, &settings, brain.routine_clicks());
         let due = circling || stuck.frozen(&thumb, seen_at) || brain.wants_restart(seen_at);
         let restart = due
             && match restarts.allow(&thumb, seen_at) {
@@ -978,13 +1020,24 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
         // decide
         let action = brain.decide(&reading, seen_at);
         let notes = brain.take_notes();
-        if !notes.is_empty() && last_record.is_none_or(|t| t.elapsed() >= RECORD_SCREEN_EVERY) {
-            // The bot gave up on something (a sale, a button): keep a picture of why.
+        if brain.take_picture() && last_record.is_none_or(|t| t.elapsed() >= RECORD_SCREEN_EVERY) {
+            // The bot gave up on something (a sale, a button): keep a picture of why. (Not for
+            // a routine "nothing to do", such as nothing spare to put up for sale.)
             last_record = Some(Instant::now());
             ctl.record_screen(&frame, "gave-up");
         }
         for note in notes {
             ctl.log(note);
+        }
+        // Paced rounds of checks that found nothing to do aren't clicks going round in circles.
+        circles.clicks = circles.clicks.saturating_sub(brain.take_excused());
+        if brain.take_upgrade_look()
+            && let Some(dir) = &ctl.shared.record
+        {
+            Memory {
+                upgrade_look: Some(unix_secs()),
+            }
+            .save(dir);
         }
         if let Some(intent) = brain.take_done() {
             report(ctl, intent, "");
@@ -1241,9 +1294,11 @@ impl Circles {
         *self = Self::new();
     }
 
-    fn going(&self, now: Instant, settings: &Settings) -> bool {
+    /// Going round in circles, the `routine` clicks of a round of checks still under way (see
+    /// [`Brain::routine_clicks`]) aside?
+    fn going(&self, now: Instant, settings: &Settings, routine: u32) -> bool {
         settings.stuck_restart_secs > 0
-            && self.clicks >= CIRCLE_CLICKS
+            && self.clicks.saturating_sub(routine) >= CIRCLE_CLICKS
             && now.duration_since(self.since) >= CIRCLE_TIME
     }
 }
@@ -2159,10 +2214,35 @@ const RECENTER: &[Step] = &[
 /// come every few seconds to it), and brought back ([`RECENTER`]). If still none shows, the
 /// shop is more likely just quiet: the wait for the next doubles each time, up to
 /// [`COUNTER_LOST_MAX`] (a live session re-centred every 3 minutes for 20 minutes of an empty
-/// shop), and is back to this once a customer shows.
+/// shop), and is back to this only once customers have been showing steadily
+/// ([`STEADY_FOR`]): in v0.4.1 any one customer put it back, and a shop where one came every
+/// few minutes was re-centred 17 times in under 3 hours. (A tap that may have moved the
+/// camera brings the counter back at once, whatever the wait.)
 const COUNTER_LOST_AFTER: Duration = Duration::from_secs(3 * 60);
 /// The longest wait between two re-centrings while no customer shows (3, 6, then 12 minutes).
 const COUNTER_LOST_MAX: Duration = Duration::from_secs(12 * 60);
+/// Customers count as showing steadily once they have kept showing this long (time spent
+/// looking at the shop) with no gap longer than [`STEADY_GAP`] between two of them.
+const STEADY_FOR: Duration = Duration::from_secs(10 * 60);
+const STEADY_GAP: Duration = Duration::from_secs(2 * 60);
+/// The clicks of one paced round of checks (see [`Round`]) forgiven at most, so a loop inside
+/// one is still caught.
+const ROUND_EXCUSED_MAX: u32 = 10;
+
+/// A round of checks the bot makes on a timer (the city, Goals, the market, a re-centring, a
+/// look for furniture; the crafting menu once it showed nothing to make), from the shop view
+/// back to it. Its clicks get nothing counted done when there is nothing to do, and a quiet
+/// shop then ran up 30 such clicks between two sales: 3 needless game restarts one night
+/// (see `Circles`). Back in the shop, the clicks of a paced round are forgiven
+/// ([`Brain::take_excused`]), up to [`ROUND_EXCUSED_MAX`].
+#[derive(Clone, Copy, Debug)]
+struct Round {
+    clicks: u32,
+    /// Paced by its timer (else not forgiven: a crafting menu that won't read is opened again
+    /// within seconds).
+    paced: bool,
+}
+
 /// A gap this long between two looks at the shop view was time spent elsewhere (see
 /// [`Brain::shop_view`]); the shop is otherwise read about every second.
 const SHOP_AWAY: Duration = Duration::from_secs(15);
@@ -2204,6 +2284,31 @@ const LISTINGS_PER_VISIT: u32 = 12;
 const OFFER_CAP_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 /// Give up on a new offer that isn't confirmed this long after its slot was tapped.
 const LISTING_MAX: Duration = Duration::from_secs(3 * 60);
+/// The item picker that last showed nothing worth listing is opened again only once this
+/// many items per collected craft (or quest loot, reward, gift) may have come into stock
+/// since (a craft can turn out two)...
+const STOCK_PER_COLLECT: u64 = 2;
+/// ...or, whatever the stock, once this long has passed (a card that didn't read, one out of
+/// view: something the bot couldn't count).
+const NOTHING_SPARE_FOR: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// The item picker's last look found nothing worth a trade slot (see [`Brain::list_offer`]):
+/// it isn't opened again (every visit to the market did, only to close it) until more may be
+/// in stock than [`NothingSpare::need`] short of it, the market settings changed, or
+/// [`NOTHING_SPARE_FOR`] passed.
+#[derive(Clone, Copy, Debug)]
+struct NothingSpare {
+    at: Instant,
+    /// Items that must come into stock before any stack could be worth listing.
+    need: u64,
+    /// [`Brain::stock_in`] at the look.
+    stock_in: u64,
+    /// The settings it was judged by: kept, minimum listing value, markup.
+    judged: (u32, u64, u16),
+    /// Its skip has been logged.
+    told: bool,
+}
+
 /// After an arrow press, wait this long for the number to change before pressing again; one
 /// that hasn't changed by then did nothing (the end of its range).
 const ARROW_WAIT: Duration = Duration::from_millis(1500);
@@ -2547,6 +2652,20 @@ pub struct Brain {
     /// A tap may just have moved the camera (onto a "COMPLETE"): bring the counter back the
     /// next time the shop shows no customer.
     recenter_soon: bool,
+    /// When a customer last showed, and since when they have been showing steadily (see
+    /// [`STEADY_FOR`]); moved on by time spent away like `customer_seen`.
+    last_customer: Option<Instant>,
+    steady_since: Option<Instant>,
+    /// The paced round of checks under way, and clicks of finished ones for the bot loop to
+    /// forgive (see [`Round`]).
+    round: Option<Round>,
+    excused: u32,
+    /// A look for furniture started: for the bot loop to remember across sessions
+    /// ([`Brain::take_upgrade_look`]).
+    upgrade_look: bool,
+    /// The notes since last asked include one worth a picture (the bot gave up on something;
+    /// not a routine "nothing to do"): see [`Brain::take_picture`].
+    picture: bool,
     spending: Option<Spend>,
     spent: Option<u64>,
     gold: GoldWatch,
@@ -2561,6 +2680,10 @@ pub struct Brain {
     offer_caps: Vec<(u64, u64, Instant)>,
     listing_undo: Option<Option<Listing>>,
     listings_left: u32,
+    /// The item picker's last look found nothing worth listing (see [`NothingSpare`]), and
+    /// items that may have come into stock so far (by [`STOCK_PER_COLLECT`]).
+    nothing_spare: Option<NothingSpare>,
+    stock_in: u64,
     slot_trip: Option<Instant>,
     slot_next: Option<Instant>,
     /// The market's requests (see [`Brain::in_requests`]): not before this, the look under
@@ -2644,6 +2767,12 @@ impl Brain {
             counter_lost_after: COUNTER_LOST_AFTER,
             shop_last: None,
             recenter_soon: false,
+            last_customer: None,
+            steady_since: None,
+            round: None,
+            excused: 0,
+            upgrade_look: false,
+            picture: false,
             spending: None,
             spent: None,
             gold: GoldWatch::default(),
@@ -2651,6 +2780,8 @@ impl Brain {
             offer_caps: Vec::new(),
             listing_undo: None,
             listings_left: LISTINGS_PER_VISIT,
+            nothing_spare: None,
+            stock_in: 0,
             slot_trip: None,
             slot_next: None,
             requests_next: None,
@@ -2689,6 +2820,47 @@ impl Brain {
     /// What the brain found worth logging since last asked (e.g. a customer it can't sell to).
     pub fn take_notes(&mut self) -> Vec<String> {
         std::mem::take(&mut self.notes)
+    }
+
+    /// Whether the notes since last asked say the bot gave up on something (a sale, a button,
+    /// an offer that didn't read): worth a picture of the screen. A routine "nothing to do"
+    /// (nothing spare to list, a trade slot over the limit) isn't. Taken once.
+    pub fn take_picture(&mut self) -> bool {
+        std::mem::take(&mut self.picture)
+    }
+
+    /// Log `note`, and keep a picture of the screen it was given up on.
+    fn give_up(&mut self, note: String) {
+        self.notes.push(note);
+        self.picture = true;
+    }
+
+    /// Clicks of paced rounds of checks that just ended back in the shop (see [`Round`]): the
+    /// bot loop doesn't count them towards a restart for getting nothing done. Taken once.
+    pub fn take_excused(&mut self) -> u32 {
+        std::mem::take(&mut self.excused)
+    }
+
+    /// Clicks of the paced round of checks still under way, as [`Brain::take_excused`] will
+    /// forgive them once it is back in the shop (so its last click, the one back, never tips
+    /// the count over first).
+    pub fn routine_clicks(&self) -> u32 {
+        self.round
+            .filter(|r| r.paced)
+            .map_or(0, |r| r.clicks.min(ROUND_EXCUSED_MAX))
+    }
+
+    /// A look for furniture to upgrade has started (the bot loop remembers when, so the next
+    /// session waits out [`Settings::upgrade_every`] too: see [`Memory`]). Taken once.
+    pub fn take_upgrade_look(&mut self) -> bool {
+        std::mem::take(&mut self.upgrade_look)
+    }
+
+    /// The last look for furniture started `ago` (in an earlier session): the next one is due
+    /// [`Settings::upgrade_every`] after it, not straight away.
+    pub fn upgrade_looked_ago(&mut self, ago: Duration, now: Instant) {
+        let wait = self.settings.upgrade_every().saturating_sub(ago);
+        self.upgrade_next = Some(now + wait);
     }
 
     /// Decide by `settings` from now on (the user changed them mid-session). Everything else
@@ -2753,6 +2925,17 @@ impl Brain {
     /// Record a click that was sent.
     pub fn clicked(&mut self, at: (u32, u32), now: Instant) {
         self.recent.push((at, now));
+        if let Some(round) = self.round.as_mut() {
+            round.clicks += 1;
+        }
+        // A tap on the shop floor, looking for furniture: it may take the camera off the
+        // counter, so bring it back once the look is over (unless a customer shows first).
+        if self
+            .build
+            .is_some_and(|t| t.probe.is_some_and(|(p, _)| p == at))
+        {
+            self.recenter_soon = true;
+        }
         // The upgrade dialog's arrow: the piece it showed is now looked at.
         if let Some(trip) = self.build.as_mut()
             && let Some(p) = trip.paging.as_mut()
@@ -2798,11 +2981,20 @@ impl Brain {
         let Some(d) = self.decided.take().filter(|d| d.at == at) else {
             return;
         };
+        // What may bring items into stock (see `NothingSpare`). A finished trade that isn't
+        // known to pay gold may be an offer that didn't sell, its items back: any number.
+        match d.intent {
+            Intent::CollectCraft | Intent::QuestCollect | Intent::Claim | Intent::Gift => {
+                self.stock_in += STOCK_PER_COLLECT;
+            }
+            Intent::Collect if d.market_gold.is_none() => self.nothing_spare = None,
+            _ => {}
+        }
         if matches!(d.intent, Intent::Sell | Intent::Gift) {
             self.sale_tries += 1;
             if self.sale_tries >= SALE_TRIES && !self.unsellable {
                 self.unsellable = true;
-                self.notes.push(format!(
+                self.give_up(format!(
                     "Pressed Sell {SALE_TRIES} times and the customer is still there; turning \
                      them away"
                 ));
@@ -2830,11 +3022,27 @@ impl Brain {
         }
     }
 
-    /// A customer showed: the camera is on the counter, and the shop isn't quiet.
+    /// A customer showed: the camera is on the counter. Only customers showing steadily
+    /// ([`STEADY_FOR`]) say the shop isn't quiet, and put the wait before a re-centring back
+    /// to [`COUNTER_LOST_AFTER`].
     fn counter_in_view(&mut self, now: Instant) {
+        // (A customer's dialog is time spent looking at the counter too.)
+        self.shop_last = Some(now);
+        let steady = self
+            .last_customer
+            .is_some_and(|t| now.saturating_duration_since(t) <= STEADY_GAP);
+        if !steady {
+            self.steady_since = Some(now);
+        }
+        self.last_customer = Some(now);
         self.customer_seen = Some(now);
         self.recenter_soon = false;
-        self.counter_lost_after = COUNTER_LOST_AFTER;
+        if self
+            .steady_since
+            .is_some_and(|t| now.saturating_duration_since(t) >= STEADY_FOR)
+        {
+            self.counter_lost_after = COUNTER_LOST_AFTER;
+        }
     }
 
     /// The counter is being brought back into view ([`RECENTER`]) at `now`. If that was for
@@ -2854,10 +3062,19 @@ impl Brain {
     /// long trip, the counter is taken to be out of view only if the shop then still shows no
     /// customer for long enough.
     fn shop_view(&mut self, now: Instant) {
-        if let (Some(last), Some(seen)) = (self.shop_last, self.customer_seen.as_mut()) {
+        if let Some(last) = self.shop_last {
             let away = now.saturating_duration_since(last);
             if away > SHOP_AWAY {
-                *seen += away;
+                for t in [
+                    &mut self.customer_seen,
+                    &mut self.last_customer,
+                    &mut self.steady_since,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    *t += away;
+                }
             }
         }
         self.shop_last = Some(now);
@@ -2894,7 +3111,12 @@ impl Brain {
         self.text_since = None;
         self.no_sell_since = None;
         self.customer_seen = None;
+        self.last_customer = None;
+        self.steady_since = None;
         self.counter_lost_after = COUNTER_LOST_AFTER;
+        self.round = None;
+        // (The user may have played meanwhile: the stock may be anything.)
+        self.nothing_spare = None;
     }
 
     /// The game was restarted: forget screen-specific memory.
@@ -2902,8 +3124,11 @@ impl Brain {
         self.errand = None;
         // (A new game starts with the camera on the counter.)
         self.customer_seen = None;
+        self.last_customer = None;
+        self.steady_since = None;
         self.counter_lost_after = COUNTER_LOST_AFTER;
         self.recenter_soon = false;
+        self.round = None;
         self.unknown_since = None;
         self.text_since = None;
         self.no_sell_since = None;
@@ -2976,7 +3201,7 @@ impl Brain {
             self.refused = Some((a.at, a.intent, now));
             if a.intent.sale() && !self.unsellable {
                 self.unsellable = true;
-                self.notes.push(
+                self.give_up(
                     "The game won't make that sale (the item is locked, or missing \
                      requirements); turning the customer away"
                         .into(),
@@ -3069,6 +3294,13 @@ impl Brain {
             next: 0,
             since: now,
         });
+        // Every errand is paced by its timer (the city, Goals, the market, a re-centring), but
+        // crafting: its menu is opened again within seconds of one that didn't read. Its
+        // round is paced only once the menu showed nothing to make (see `errand_step`).
+        self.round.get_or_insert(Round {
+            clicks: 0,
+            paced: steps != RESTART_CRAFT,
+        });
     }
 
     /// What to do on the screen `r`, seen at `now`.
@@ -3076,6 +3308,20 @@ impl Brain {
         self.judge(r, now);
         if r.shop {
             self.shop_view(now);
+        }
+        // Back in the shop with nothing over it, the round of checks done: forgive its clicks
+        // if it was a paced one (see `Round`).
+        let errand_done = self.errand.as_ref().is_none_or(|e| e.next >= e.steps.len());
+        if r.shop
+            && r.button(Button::Close).is_none()
+            && !r.craft_menu
+            && errand_done
+            && self.build.is_none()
+            && self.listing.is_none()
+            && let Some(round) = self.round.take()
+            && round.paced
+        {
+            self.excused += round.clicks.min(ROUND_EXCUSED_MAX);
         }
         self.blocked
             .retain(|&(_, t)| now.duration_since(t) < BLOCKED_FOR);
@@ -3089,7 +3335,7 @@ impl Brain {
             self.held(at, now);
             self.blocked.push((at, now));
             self.refused = None;
-            self.notes.push(format!(
+            self.give_up(format!(
                 "That button only opens a popup saying no; leaving it alone for {} min ({intent:?})",
                 BLOCKED_FOR.as_secs() / 60
             ));
@@ -3598,13 +3844,16 @@ impl Brain {
                 );
             }
             if ours {
-                self.notes.push(match price {
-                    Some(p) => format!(
+                match price {
+                    // (Routine: no picture of it.)
+                    Some(p) => self.notes.push(format!(
                         "Not buying a trade slot for {p} gold (over the limit, or more of the \
                          gold than building may spend)"
-                    ),
-                    None => "Couldn't read the trade slot's price; not buying it".into(),
-                });
+                    )),
+                    None => {
+                        self.give_up("Couldn't read the trade slot's price; not buying it".into())
+                    }
+                }
             }
             return None;
         }
@@ -3619,6 +3868,21 @@ impl Brain {
                 || !self.can(LIST_OFFER)
                 || self.cooling(at, now)
             {
+                return None;
+            }
+            // The picker showed nothing worth listing last time, and not enough can have come
+            // into stock since: no need to open it only to close it again.
+            if self.nothing_new_to_list(now) {
+                if let Some(n) = self.nothing_spare.as_mut()
+                    && !n.told
+                {
+                    n.told = true;
+                    self.notes.push(
+                        "Nothing new to put up for sale since the last look (no spare stock); \
+                         not opening the item picker until there may be"
+                            .into(),
+                    );
+                }
                 return None;
             }
             self.listings_left -= 1;
@@ -3651,9 +3915,45 @@ impl Brain {
     fn stop_listing(&mut self, now: Instant, why: &str) -> Option<Action> {
         self.listing = None;
         self.offer_next = Some(now + MARKET_EVERY);
-        self.notes
-            .push(format!("Not putting that item up for sale: {why}"));
+        self.give_up(format!("Not putting that item up for sale: {why}"));
         None
+    }
+
+    /// The item picker had nothing worth a trade slot: like [`Brain::stop_listing`], but a
+    /// routine outcome (no picture), and remembered so the picker isn't opened again until
+    /// `need` more items may have come into stock (see [`NothingSpare`]).
+    fn nothing_to_list(&mut self, now: Instant, need: u64, why: &str) -> Option<Action> {
+        self.listing = None;
+        self.offer_next = Some(now + MARKET_EVERY);
+        self.notes
+            .push(format!("Not putting anything up for sale: {why}"));
+        self.nothing_spare = Some(NothingSpare {
+            at: now,
+            need: need.max(1),
+            stock_in: self.stock_in,
+            judged: self.spare_settings(),
+            told: false,
+        });
+        None
+    }
+
+    /// The settings what is spare and worth listing is judged by.
+    fn spare_settings(&self) -> (u32, u64, u16) {
+        (
+            self.settings.market_keep,
+            self.settings.market_min_listing,
+            self.settings.market_markup_pct,
+        )
+    }
+
+    /// The picker's last look found nothing worth listing, and nothing since says there may be
+    /// now (see [`NothingSpare`]).
+    fn nothing_new_to_list(&self, now: Instant) -> bool {
+        self.nothing_spare.is_some_and(|n| {
+            now.saturating_duration_since(n.at) < NOTHING_SPARE_FOR
+                && self.stock_in.saturating_sub(n.stock_in) < n.need
+                && n.judged == self.spare_settings()
+        })
     }
 
     /// The screens of a new offer the bot started (see [`LIST_OFFER`]), by what they read:
@@ -3777,15 +4077,41 @@ impl Brain {
                 .filter(|(_, c)| pays(c))
                 .max_by_key(|(w, _)| *w);
             let Some(&(worth, card)) = best else {
-                return self.stop_listing(
-                    now,
-                    &if spare.is_empty() {
-                        "the shop has nothing to spare beyond what it keeps for customers".into()
-                    } else {
-                        format!("no spare stack would bring {min} gold after tax")
-                    },
-                );
+                // How many more items must come into stock before some stack could be worth
+                // listing: for each card read, those short of as many spare as would bring the
+                // minimum (none, past what the game took of it in one offer); for an item not
+                // in stock yet, at least one more than is kept. (A card that didn't read can't
+                // be picked now either.)
+                let need = r
+                    .offer_cards
+                    .iter()
+                    .filter_map(|c| {
+                        let (count, value) = (c.count?, c.value?);
+                        let each = after_tax(self.settings.offer_price(value));
+                        let n = match (min, each) {
+                            (0, _) => 1,
+                            (_, 0) => return None,
+                            _ => min.div_ceil(each),
+                        };
+                        let cap = self
+                            .offer_caps
+                            .iter()
+                            .find(|&&(v, _, _)| v == value)
+                            .map_or(u64::MAX, |&(_, n, _)| n);
+                        (n <= cap).then(|| (keep + n).saturating_sub(count))
+                    })
+                    .chain([keep + 1])
+                    .min()
+                    .unwrap_or(1);
+                let why = if spare.is_empty() {
+                    "the shop has nothing to spare beyond what it keeps for customers".into()
+                } else {
+                    format!("no spare stack would bring {min} gold after tax")
+                };
+                return self.nothing_to_list(now, need, &why);
             };
+            // Something to list: whatever was remembered about an empty look is out of date.
+            self.nothing_spare = None;
             let (Some(count), Some(value)) = (card.count, card.value) else {
                 return None;
             };
@@ -4313,6 +4639,11 @@ impl Brain {
             }
             if upgrade_due && self.settings.build_may_upgrade() {
                 self.upgrade_next = Some(now + every);
+                self.upgrade_look = true;
+                self.round.get_or_insert(Round {
+                    clicks: 0,
+                    paced: true,
+                });
                 self.upgrade_seen.clear();
                 self.build = Some(BuildTrip {
                     expand: false,
@@ -4501,6 +4832,10 @@ impl Brain {
             if s.button == Button::CraftAgain && r.craft_menu && r.button(s.button).is_none() {
                 self.errand = None;
                 self.craft_next = Some(now + NOTHING_TO_CRAFT_WAIT);
+                // A routine look that found nothing, not a menu going round in circles.
+                if let Some(round) = self.round.as_mut() {
+                    round.paced = true;
+                }
                 return None;
             }
             let showing = r
