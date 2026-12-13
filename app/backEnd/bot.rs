@@ -2206,6 +2206,15 @@ const CRAFT_TAB_NAMES: [&str; vision::CRAFT_TABS] =
 const CRAFT_SURVEY_FOR: Duration = Duration::from_secs(10 * 60);
 /// The longest one trip into the crafting menu lasts.
 const CRAFT_TRIP_MAX: Duration = Duration::from_secs(3 * 60);
+/// A frame or two of the open crafting menu may not read (mid-animation): the trip waits this
+/// long for it to read again before it is over.
+const CRAFT_MENU_GRACE: Duration = Duration::from_secs(3);
+/// Clicks on one tab or kind of the crafting menu (held back, or no reaction) before the trip
+/// gives up on getting there.
+const CRAFT_NAV_TRIES: u32 = 3;
+/// When a look that gave up on a tab or kind found nothing craftable, look again this soon
+/// (not [`NOTHING_TO_CRAFT_WAIT`]: the recipes may be there).
+const CRAFT_SKIPPED_WAIT: Duration = Duration::from_secs(2 * 60);
 
 /// A recipe the crafting menu showed craftable (everything for it on hand): its category tab
 /// and kind, where its card was, and its tier (the higher, the more it is worth).
@@ -2217,6 +2226,19 @@ struct Recipe {
     tier: u32,
 }
 
+/// What a look through the crafting menu's categories found craftable, and since when. A
+/// look cut short (the menu closed or covered, the trip out of time) is kept too, with the
+/// views it saw, and the next trip goes on with it.
+#[derive(Clone, Debug)]
+struct RecipeCache {
+    at: Instant,
+    found: Vec<Recipe>,
+    /// Every category seen (else only the views in `seen` and the categories in `tabs_seen`).
+    complete: bool,
+    seen: Vec<(usize, usize)>,
+    tabs_seen: Vec<usize>,
+}
+
 /// A trip into the crafting menu to fill every free crafting slot (see
 /// [`Brain::in_craft_menu`]).
 #[derive(Clone, Debug)]
@@ -2224,6 +2246,10 @@ struct CraftTrip {
     since: Instant,
     /// The menu has shown since the trip began.
     in_menu: bool,
+    /// Where the menu's own X is (a close button anywhere else is a popup over the menu).
+    close: Option<(u32, u32)>,
+    /// Since when the open menu hasn't read (see [`CRAFT_MENU_GRACE`]).
+    unread: Option<Instant>,
     /// Crafts still to start (the free slots the shop's badge showed) and started so far.
     left: u32,
     started: u32,
@@ -2236,10 +2262,25 @@ struct CraftTrip {
     surveying: bool,
     seen: Vec<(usize, usize)>,
     tabs_seen: Vec<usize>,
+    /// A tab or kind the survey gave up getting to (see [`CRAFT_NAV_TRIES`]).
+    skipped: bool,
     /// The view last asked for (when the selected kind doesn't read).
     view: Option<(usize, usize)>,
-    /// The card the click just decided on taps.
+    /// The card the click just decided on taps, and the recipe last tapped.
     tapping: Option<(u32, u32)>,
+    tapped: Option<Recipe>,
+    /// Clicks decided on to get to each tab (kind `None`) or kind (see [`CRAFT_NAV_TRIES`]).
+    tries: Vec<((usize, Option<usize>), u32)>,
+}
+
+/// What [`Brain::nav`] makes of a click to a tab or kind of the crafting menu.
+enum Nav {
+    /// Click it: the first click to get there, or one more.
+    Click { first: bool },
+    /// Wait for the spot to cool (clicked a moment ago with no reaction, or held back).
+    Wait,
+    /// Give up on getting there.
+    GiveUp,
 }
 
 /// Go to the city now and then: finished building upgrades and quests are collected there,
@@ -2273,24 +2314,46 @@ const STEADY_GAP: Duration = Duration::from_secs(2 * 60);
 /// The clicks of one paced round of checks (see [`Round`]) forgiven at most, so a loop inside
 /// one is still caught.
 const ROUND_EXCUSED_MAX: u32 = 10;
-/// A survey of every tab of the crafting menu is some 30 clicks, every one forgiven when it
-/// found nothing to make: it is bounded by the tabs, and comes round only every
-/// [`NOTHING_TO_CRAFT_WAIT`].
+/// A survey of every tab of the crafting menu is some 30 clicks, each of the trip's own
+/// forgiven (see [`Round::trip`]): it is bounded by the tabs, and when it finds nothing it
+/// comes round only every [`NOTHING_TO_CRAFT_WAIT`]. This many at most per trip.
 const CRAFT_SURVEY_EXCUSED_MAX: u32 = 60;
 
 /// A round of checks the bot makes on a timer (the city, Goals, the market, a re-centring, a
-/// look for furniture; the crafting menu once it showed nothing to make), from the shop view
+/// look for furniture; a trip into the crafting menu, its own clicks), from the shop view
 /// back to it. Its clicks get nothing counted done when there is nothing to do, and a quiet
 /// shop then ran up 30 such clicks between two sales: 3 needless game restarts one night
 /// (see `Circles`). Back in the shop, the clicks of a paced round are forgiven
-/// ([`Brain::take_excused`]), up to [`ROUND_EXCUSED_MAX`].
+/// ([`Brain::take_excused`]), up to [`ROUND_EXCUSED_MAX`]; a crafting trip's own clicks even as
+/// they are made ([`Round::trip`]).
 #[derive(Clone, Copy, Debug)]
 struct Round {
     clicks: u32,
     /// Its clicks forgiven at most: [`ROUND_EXCUSED_MAX`] if paced by its timer, none if not
-    /// (a crafting menu that won't read is opened again within seconds), all of a survey of
-    /// the crafting menu that found nothing to make ([`CRAFT_SURVEY_EXCUSED_MAX`]).
+    /// (a crafting menu that won't read is opened again within seconds)...
     excuse: u32,
+    /// ...and, on a trip into the crafting menu, the trip's own clicks, counted as they are
+    /// decided on (the Craft press once the menu read, the first click to each tab and kind,
+    /// the menu's close; up to [`CRAFT_SURVEY_EXCUSED_MAX`]), so a survey never tips the
+    /// restart guard while it runs. Clicks it repeats (no reaction), and any on a menu that
+    /// doesn't read or a popup over it, still count.
+    trip: u32,
+}
+
+impl Round {
+    /// The round of an errand paced by its timer.
+    fn paced() -> Self {
+        Self {
+            clicks: 0,
+            excuse: ROUND_EXCUSED_MAX,
+            trip: 0,
+        }
+    }
+
+    /// Its clicks forgiven so far.
+    fn forgiven(&self) -> u32 {
+        self.clicks.min(self.excuse + self.trip)
+    }
 }
 
 /// A gap this long between two looks at the shop view was time spent elsewhere (see
@@ -2335,8 +2398,8 @@ const OFFER_CAP_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 /// Give up on a new offer that isn't confirmed this long after its slot was tapped.
 const LISTING_MAX: Duration = Duration::from_secs(3 * 60);
 /// The item picker that last showed nothing worth listing is opened again only once this
-/// many items per collected craft (or quest loot, reward, gift) may have come into stock
-/// since (a craft can turn out two)...
+/// many items per collected craft may have come into stock since (a craft can turn out two;
+/// quest loot, a reward or a gift, any number of items, opens it again at once)...
 const STOCK_PER_COLLECT: u64 = 2;
 /// ...or, whatever the stock, once this long has passed (a card that didn't read, one out of
 /// view: something the bot couldn't count).
@@ -2746,7 +2809,12 @@ pub struct Brain {
     /// The trip into the crafting menu under way, and what the last look through its
     /// categories found craftable (and when).
     crafting: Option<CraftTrip>,
-    recipes: Option<(Instant, Vec<Recipe>)>,
+    recipes: Option<RecipeCache>,
+    /// The free crafting slots the last shop view read, and the count two shop views in a row
+    /// agreed on (see [`Brain::start_crafting`]); a Craft press waited a view for that.
+    slots_last: Option<u32>,
+    slots_agreed: Option<u32>,
+    slots_waited: bool,
 }
 
 /// A look through the market's requests: when it started, the cards opened so far.
@@ -2844,6 +2912,9 @@ impl Brain {
             market_earned: None,
             crafting: None,
             recipes: None,
+            slots_last: None,
+            slots_agreed: None,
+            slots_waited: false,
         }
     }
 
@@ -2901,7 +2972,7 @@ impl Brain {
     /// forgive them once it is back in the shop (so its last click, the one back, never tips
     /// the count over first).
     pub fn routine_clicks(&self) -> u32 {
-        self.round.map_or(0, |r| r.clicks.min(r.excuse))
+        self.round.map_or(0, |r| r.forgiven())
     }
 
     /// A look for furniture to upgrade has started (the bot loop remembers when, so the next
@@ -2935,6 +3006,10 @@ impl Brain {
         self.unask_request();
         self.unpage();
         self.untap();
+        // A Craft press not sent: no trip under way.
+        if self.crafting.as_ref().is_some_and(|t| !t.in_menu) {
+            self.crafting = None;
+        }
         self.tapped_bubble = None;
         self.decided = None;
         self.spending = None;
@@ -3066,10 +3141,11 @@ impl Brain {
         };
         // What may bring items into stock (see `NothingSpare`). A finished trade that isn't
         // known to pay gold may be an offer that didn't sell, its items back: any number.
+        // Quest loot, a reward or a gift is any number of items (a quest brings back a
+        // handful): the picker may find something to list again.
         match d.intent {
-            Intent::CollectCraft | Intent::QuestCollect | Intent::Claim | Intent::Gift => {
-                self.stock_in += STOCK_PER_COLLECT;
-            }
+            Intent::CollectCraft => self.stock_in += STOCK_PER_COLLECT,
+            Intent::QuestCollect | Intent::Claim | Intent::Gift => self.nothing_spare = None,
             Intent::Collect if d.market_gold.is_none() => self.nothing_spare = None,
             _ => {}
         }
@@ -3198,8 +3274,14 @@ impl Brain {
         self.steady_since = None;
         self.counter_lost_after = COUNTER_LOST_AFTER;
         self.round = None;
-        // (The user may have played meanwhile: the stock may be anything.)
+        // (The user may have played meanwhile: the stock may be anything, crafts started by
+        // hand may have taken the free slots, the crafting menu may be left anywhere.)
         self.nothing_spare = None;
+        self.crafting = None;
+        self.recipes = None;
+        self.slots_last = None;
+        self.slots_agreed = None;
+        self.slots_waited = false;
     }
 
     /// The game was restarted: forget screen-specific memory.
@@ -3329,6 +3411,14 @@ impl Brain {
             // That request is gone: the card after it moved up into its place, unopened.
             look.opened.retain(|&o| !near(o, card));
         }
+        // Something got done: the bot loop counts clicks towards a restart afresh, and so does
+        // the round under way (else its clicks before would be forgiven from those after).
+        if counts(a.intent)
+            && let Some(round) = self.round.as_mut()
+        {
+            round.clicks = 0;
+            round.trip = 0;
+        }
         self.market_earned = a.market_gold;
         self.done = Some(a.intent);
     }
@@ -3380,10 +3470,7 @@ impl Brain {
         });
         // Every errand is paced by its timer (the city, Goals, the market, a re-centring).
         // Crafting is not an errand: see `start_crafting`.
-        self.round.get_or_insert(Round {
-            clicks: 0,
-            excuse: ROUND_EXCUSED_MAX,
-        });
+        self.round.get_or_insert_with(Round::paced).excuse = ROUND_EXCUSED_MAX;
     }
 
     /// What to do on the screen `r`, seen at `now`.
@@ -3391,6 +3478,9 @@ impl Brain {
         self.judge(r, now);
         if r.shop {
             self.shop_view(now);
+            // The free slots on Craft's badge, trusted once two shop views in a row agree.
+            self.slots_agreed = r.craft_slots.filter(|&n| self.slots_last == Some(n));
+            self.slots_last = r.craft_slots;
         }
         // Back in the shop with nothing over it, the round of checks done: forgive its clicks
         // if it was a paced one (see `Round`).
@@ -3401,9 +3491,10 @@ impl Brain {
             && errand_done
             && self.build.is_none()
             && self.listing.is_none()
+            && self.crafting.is_none()
             && let Some(round) = self.round.take()
         {
-            self.excused += round.clicks.min(round.excuse);
+            self.excused += round.forgiven();
         }
         self.blocked
             .retain(|&(_, t)| now.duration_since(t) < BLOCKED_FOR);
@@ -3718,14 +3809,24 @@ impl Brain {
             //    Crafting only while the shop shows a free slot, and only as many crafts as it
             //    shows free, so a card tap never meets a full queue (which offers to buy a slot
             //    with gems).
-            let craft_due = r.craft_slot_free && self.craft_next.is_none_or(|t| now >= t);
+            let craft_due = r.craft_slot_free
+                && self.craft_next.is_none_or(|t| now >= t)
+                && !self.nothing_to_craft(now);
             if craft_due
                 && CRAFTING.iter().all(|&b| (self.known)(b))
                 && let Some(at) = r.button(Button::Craft)
                 && !self.cooling(at, now)
             {
+                // More than one free slot only counts once two views agree on it (a misread
+                // badge would mean taps into a full queue): give it one more look first.
+                let unsure = r.craft_slots.is_some_and(|n| n > 1) && self.slots_agreed.is_none();
+                if unsure && !self.slots_waited {
+                    self.slots_waited = true;
+                    return Action::Wait("Reading how many crafting slots are free".into());
+                }
+                self.slots_waited = false;
                 self.arm(Timer::Craft, Some(now + CRAFT_RETRY));
-                self.start_crafting(r, now);
+                self.start_crafting(now);
                 return click(at, "Opening the crafting menu", Intent::Navigate);
             }
             let goals_due = self.goals_next.is_none_or(|t| now >= t);
@@ -4731,10 +4832,7 @@ impl Brain {
             if upgrade_due && self.settings.build_may_upgrade() {
                 self.upgrade_next = Some(now + every);
                 self.upgrade_look = true;
-                self.round.get_or_insert(Round {
-                    clicks: 0,
-                    excuse: ROUND_EXCUSED_MAX,
-                });
+                self.round.get_or_insert_with(Round::paced).excuse = ROUND_EXCUSED_MAX;
                 self.upgrade_seen.clear();
                 self.build = Some(BuildTrip {
                     expand: false,
@@ -4911,32 +5009,46 @@ impl Brain {
     }
 
     /// Begin a trip into the crafting menu (its Craft press is being decided on) to start as
-    /// many crafts as the shop shows free slots (one if the number didn't read).
-    fn start_crafting(&mut self, r: &Reading, now: Instant) {
+    /// many crafts as the shop shows free slots: the badge's count once two shop views in a
+    /// row agreed on it, else one (a misread count would tap cards into a full queue, which
+    /// offers to buy a slot with gems).
+    fn start_crafting(&mut self, now: Instant) {
         self.errand = None;
-        // Not paced: a crafting menu that won't read is opened again within seconds. The
-        // round is paced only once the menu showed nothing to make (see the trip's end).
-        self.round.get_or_insert(Round {
+        // A round of its own, not one an errand left (its allowance would forgive a crafting
+        // menu that won't read, opened again within seconds): only the trip's own clicks are
+        // forgiven (see `Round::trip`).
+        self.round = Some(Round {
             clicks: 0,
             excuse: 0,
+            trip: 0,
         });
-        let cached = self
+        let cache = self
             .recipes
             .as_ref()
-            .filter(|(t, _)| now.duration_since(*t) < CRAFT_SURVEY_FOR)
-            .map(|(_, found)| found.clone());
+            .filter(|c| now.duration_since(c.at) < CRAFT_SURVEY_FOR);
+        // A whole look: straight to the best of it. One cut short: go on with it.
+        let (found, cached, seen, tabs_seen) = match cache {
+            Some(c) if c.complete => (c.found.clone(), true, Vec::new(), Vec::new()),
+            Some(c) => (c.found.clone(), false, c.seen.clone(), c.tabs_seen.clone()),
+            None => Default::default(),
+        };
         self.crafting = Some(CraftTrip {
             since: now,
             in_menu: false,
-            left: r.craft_slots.unwrap_or(1),
+            close: None,
+            unread: None,
+            left: self.slots_agreed.filter(|&n| n > 1).unwrap_or(1),
             started: 0,
-            surveying: cached.is_none(),
-            cached: cached.is_some(),
-            found: cached.unwrap_or_default(),
-            seen: Vec::new(),
-            tabs_seen: Vec::new(),
+            surveying: !cached,
+            cached,
+            found,
+            seen,
+            tabs_seen,
+            skipped: false,
             view: None,
             tapping: None,
+            tapped: None,
+            tries: Vec::new(),
         });
     }
 
@@ -4947,24 +5059,150 @@ impl Brain {
         }
     }
 
+    /// The last look through the crafting menu found nothing craftable, a moment ago.
+    fn nothing_to_craft(&self, now: Instant) -> bool {
+        self.recipes.as_ref().is_some_and(|c| {
+            c.complete && c.found.is_empty() && now.duration_since(c.at) < CRAFT_SURVEY_FOR
+        })
+    }
+
+    /// One more of the crafting trip's own clicks (see [`Round::trip`]).
+    fn forgive_trip_click(&mut self) {
+        if let Some(round) = self.round.as_mut() {
+            round.trip = (round.trip + 1).min(CRAFT_SURVEY_EXCUSED_MAX);
+        }
+    }
+
+    /// A click at `at` to get to tab or kind `key` of the crafting menu on `trip`: never on a
+    /// spot left alone for good, at most [`CRAFT_NAV_TRIES`] in a row, and not while the spot
+    /// cools (a click there a moment ago, with no reaction or held back).
+    fn nav(
+        &self,
+        trip: &mut CraftTrip,
+        key: (usize, Option<usize>),
+        at: (u32, u32),
+        now: Instant,
+    ) -> Nav {
+        if blocked_at(&self.blocked, at, now) {
+            return Nav::GiveUp;
+        }
+        let i = match trip.tries.iter().position(|(k, _)| *k == key) {
+            Some(i) => i,
+            None => {
+                trip.tries.push((key, 0));
+                trip.tries.len() - 1
+            }
+        };
+        if trip.tries[i].1 >= CRAFT_NAV_TRIES {
+            return Nav::GiveUp;
+        }
+        if self.cooling(at, now) {
+            return Nav::Wait;
+        }
+        trip.tries[i].1 += 1;
+        Nav::Click {
+            first: trip.tries[i].1 == 1,
+        }
+    }
+
+    /// What the crafting trip saw, kept for the next one (see [`RecipeCache`]).
+    fn keep_recipes(&mut self, trip: &CraftTrip, now: Instant) {
+        if !trip.surveying {
+            // (A whole look was kept as it ended; what is still craftable of it now.)
+            if let Some(c) = self.recipes.as_mut() {
+                c.found.clone_from(&trip.found);
+            }
+        } else if trip.in_menu {
+            // A look cut short: the next trip goes on from here (while it is fresh).
+            let at = self
+                .recipes
+                .as_ref()
+                .filter(|c| !c.complete && now.duration_since(c.at) < CRAFT_SURVEY_FOR)
+                .map_or(trip.since, |c| c.at);
+            self.recipes = Some(RecipeCache {
+                at,
+                found: trip.found.clone(),
+                complete: false,
+                seen: trip.seen.clone(),
+                tabs_seen: trip.tabs_seen.clone(),
+            });
+        }
+    }
+
     /// In the crafting menu on a trip to fill the free crafting slots ([`CraftTrip`]): look
     /// through its categories, each of their kinds (swords, axes...), for recipes there is
     /// everything for (no requirement shown in red), unless a recent look did; then craft the
     /// highest-tier one into every free slot (again while it stays craftable, then the next
     /// best), and close the menu. Works whichever category the game opens the menu on (it
-    /// remembers the last one). Nothing here costs gems: only cards with everything on hand
-    /// are tapped, and no more of them than the slots the shop showed free.
+    /// remembers the last one), and never taps a tab or kind already showing. Nothing here
+    /// costs gems: only cards with everything on hand are tapped, no more of them than the
+    /// slots the shop showed free, and the trip ends at the first popup over the menu (the
+    /// game saying no to a craft) rather than tap on.
     fn in_craft_menu(&mut self, r: &Reading, now: Instant) -> Option<Action> {
         let mut trip = self.crafting.take()?;
-        if !r.craft_menu {
-            // Closed (or a popup over it): the trip is over. Not open yet: wait for it a while.
-            if trip.in_menu || now.duration_since(trip.since) >= ERRAND_STEP_TIMEOUT {
-                return None;
+        // The game said no to a card tap (a popup instead of the craft: something missing
+        // after all, or no free slot), or something else came up over the menu: what the trip
+        // took for craftable, or for free slots, may not be so. That popup is closed like any
+        // other; the menu after it too.
+        let refused = self
+            .refused
+            .is_some_and(|(_, i, t)| i == Intent::StartCraft && t >= trip.since);
+        let popup = trip.close.is_some_and(|c| {
+            r.buttons
+                .iter()
+                .any(|&(b, p)| b == Button::Close && !near(p, c))
+        });
+        if refused || popup {
+            if refused {
+                if let Some(t) = trip.tapped {
+                    trip.found.retain(|f| *f != t);
+                }
+                self.craft_next = Some(now + NOTHING_TO_CRAFT_WAIT);
+                self.notes.push(format!(
+                    "The game said no to a craft; leaving the crafting menu and trying again in \
+                     {} min",
+                    NOTHING_TO_CRAFT_WAIT.as_secs() / 60
+                ));
             }
-            self.crafting = Some(trip);
-            return Some(Action::Wait("Opening the crafting menu...".into()));
+            self.keep_recipes(&trip, now);
+            return None;
         }
-        trip.in_menu = true;
+        if !r.craft_menu {
+            if !trip.in_menu {
+                // Not open yet: wait for it a while.
+                if now.duration_since(trip.since) >= ERRAND_STEP_TIMEOUT {
+                    return None;
+                }
+                self.crafting = Some(trip);
+                return Some(Action::Wait("Opening the crafting menu...".into()));
+            }
+            // A view of the open menu that didn't read (mid-animation): wait a moment for it
+            // rather than drop the trip, while nothing else shows (its X still there, or nothing
+            // known at all).
+            let menu_x = trip
+                .close
+                .is_some_and(|c| r.button(Button::Close).is_some_and(|x| near(x, c)));
+            let elsewhere = r.shop || r.selling() || (r.recognized() && !menu_x);
+            let since = *trip.unread.get_or_insert(now);
+            if !elsewhere && now.duration_since(since) < CRAFT_MENU_GRACE {
+                self.crafting = Some(trip);
+                return Some(Action::Wait(
+                    "Waiting for the crafting menu to read again".into(),
+                ));
+            }
+            // Closed (or it won't read): the trip is over. What it saw is kept.
+            self.keep_recipes(&trip, now);
+            return None;
+        }
+        trip.unread = None;
+        if !trip.in_menu {
+            trip.in_menu = true;
+            // The Craft press opened the menu: the trip's own click.
+            self.forgive_trip_click();
+        }
+        if trip.close.is_none() {
+            trip.close = r.button(Button::Close);
+        }
         let tab = r.craft_tab;
         // The view showing: its category, and its kind (as read, else as last asked for).
         let view = tab.filter(|t| CRAFT_SURVEY_TABS.contains(t)).and_then(|t| {
@@ -4972,9 +5210,14 @@ impl Brain {
                 .or_else(|| trip.view.filter(|v| v.0 == t).map(|v| v.1))
                 .map(|k| (t, k))
         });
+        // Got to that category and kind: clicks to get there start over.
+        if let Some(t) = tab {
+            trip.tries.retain(|(k, _)| *k != (t, None));
+        }
         // What it shows craftable replaces what was known of it (the recipes still there keep
         // their place in the list, which settles ties).
         if let Some((t, k)) = view {
+            trip.tries.retain(|(key, _)| *key != (t, Some(k)));
             if !trip.tabs_seen.contains(&t) {
                 trip.tabs_seen.push(t);
             }
@@ -5009,7 +5252,8 @@ impl Brain {
             }
             if trip.surveying {
                 // Next, a kind of the category showing not seen yet (the first, if which one
-                // is selected doesn't read), else a category not looked in yet.
+                // is selected doesn't read), else a category not looked in yet. A view counts
+                // as seen once it shows (not for a click toward it that was held back).
                 let here = tab.filter(|t| CRAFT_SURVEY_TABS.contains(t));
                 let kind = here.and_then(|t| {
                     let unseen = |k: &usize| !trip.seen.contains(&(t, *k));
@@ -5021,21 +5265,34 @@ impl Brain {
                     k.and_then(|k| Some((r.craft_kinds.get(k).copied()?, (t, k))))
                 });
                 if let Some((at, v)) = kind {
-                    if self.cooling(at, now) {
-                        // (It didn't react: already selected, or not a kind after all.)
-                        trip.seen.push(v);
-                        if view.is_none() && !trip.tabs_seen.contains(&v.0) {
-                            trip.tabs_seen.push(v.0);
+                    match self.nav(&mut trip, (v.0, Some(v.1)), at, now) {
+                        Nav::GiveUp => {
+                            // (It won't take: not a kind after all.)
+                            trip.skipped = true;
+                            trip.seen.push(v);
+                            if view.is_none() && !trip.tabs_seen.contains(&v.0) {
+                                trip.tabs_seen.push(v.0);
+                            }
+                            continue;
                         }
-                        continue;
+                        Nav::Wait => {
+                            action =
+                                Some(Action::Wait("Looking through the crafting menu...".into()));
+                            break;
+                        }
+                        Nav::Click { first } => {
+                            if first {
+                                self.forgive_trip_click();
+                            }
+                            trip.view = Some(v);
+                            let why = format!(
+                                "Looking through the crafting menu for recipes ({})",
+                                CRAFT_TAB_NAMES[v.0]
+                            );
+                            action = Some(click(at, why, Intent::Navigate));
+                            break;
+                        }
                     }
-                    trip.view = Some(v);
-                    let why = format!(
-                        "Looking through the crafting menu for recipes ({})",
-                        CRAFT_TAB_NAMES[v.0]
-                    );
-                    action = Some(click(at, why, Intent::Navigate));
-                    break;
                 }
                 if let Some(t) = here
                     && !trip.tabs_seen.contains(&t)
@@ -5048,22 +5305,42 @@ impl Brain {
                     .find(|t| !trip.tabs_seen.contains(t));
                 if let Some(t) = next {
                     let at = vision::craft_tab_at(r.size, t);
-                    if self.cooling(at, now) {
-                        trip.tabs_seen.push(t);
-                        continue;
+                    match self.nav(&mut trip, (t, None), at, now) {
+                        Nav::GiveUp => {
+                            trip.skipped = true;
+                            trip.tabs_seen.push(t);
+                            continue;
+                        }
+                        Nav::Wait => {
+                            action =
+                                Some(Action::Wait("Looking through the crafting menu...".into()));
+                            break;
+                        }
+                        Nav::Click { first } => {
+                            if first {
+                                self.forgive_trip_click();
+                            }
+                            trip.view = None;
+                            let why = format!(
+                                "Looking through the crafting menu for recipes ({})",
+                                CRAFT_TAB_NAMES[t]
+                            );
+                            action = Some(click(at, why, Intent::Navigate));
+                            break;
+                        }
                     }
-                    trip.view = None;
-                    let why = format!(
-                        "Looking through the crafting menu for recipes ({})",
-                        CRAFT_TAB_NAMES[t]
-                    );
-                    action = Some(click(at, why, Intent::Navigate));
-                    break;
                 }
-                // Every category seen.
+                // Every category seen (one that wouldn't show left out: looked at again soon,
+                // see the trip's end).
                 trip.surveying = false;
                 trip.cached = false;
-                self.recipes = Some((now, trip.found.clone()));
+                self.recipes = Some(RecipeCache {
+                    at: now,
+                    found: trip.found.clone(),
+                    complete: true,
+                    seen: Vec::new(),
+                    tabs_seen: Vec::new(),
+                });
             }
             if trip.left == 0 {
                 break;
@@ -5088,11 +5365,18 @@ impl Brain {
                 break;
             };
             let drop = |trip: &mut CraftTrip| trip.found.retain(|f| *f != best);
-            if view == Some((best.tab, best.kind)) {
-                let card = r
-                    .craft_cards
-                    .iter()
-                    .find(|c| c.craftable && c.at.0.abs_diff(best.at.0) <= 12);
+            let card = r
+                .craft_cards
+                .iter()
+                .find(|c| c.craftable && c.at.0.abs_diff(best.at.0) <= 12);
+            // Showing: its kind is selected, or (the selected kind not reading, as when the game
+            // reopens the menu where it was left) its card is there, craftable, of its tier.
+            let showing = view == Some((best.tab, best.kind))
+                || (tab == Some(best.tab)
+                    && r.craft_kind.is_none()
+                    && trip.view.is_none_or(|v| v == (best.tab, best.kind))
+                    && card.is_some_and(|c| c.tier == Some(best.tier)));
+            if showing {
                 let Some(card) = card.filter(|c| !blocked_at(&self.blocked, c.at, now)) else {
                     drop(&mut trip);
                     continue;
@@ -5102,7 +5386,9 @@ impl Brain {
                     action = Some(Action::Wait("Waiting for the craft to start".into()));
                     break;
                 }
+                trip.view = Some((best.tab, best.kind));
                 trip.tapping = Some(card.at);
+                trip.tapped = Some(best);
                 let why = format!(
                     "Crafting the best recipe there is everything for (tier {}, {})",
                     best.tier, CRAFT_TAB_NAMES[best.tab]
@@ -5110,16 +5396,28 @@ impl Brain {
                 action = Some(click(card.at, why, Intent::StartCraft));
                 break;
             }
-            // Go to it: its category, then its kind.
-            let at = if tab != Some(best.tab) {
-                trip.view = None;
-                Some(vision::craft_tab_at(r.size, best.tab))
+            // Go to it: its category, then its kind (never one already selected).
+            let (key, at) = if tab != Some(best.tab) {
+                ((best.tab, None), vision::craft_tab_at(r.size, best.tab))
+            } else if let Some(&at) = r.craft_kinds.get(best.kind) {
+                ((best.tab, Some(best.kind)), at)
             } else {
-                trip.view = Some((best.tab, best.kind));
-                r.craft_kinds.get(best.kind).copied()
+                drop(&mut trip);
+                continue;
             };
-            match at.filter(|&at| !self.cooling(at, now)) {
-                Some(at) => {
+            match self.nav(&mut trip, key, at, now) {
+                Nav::GiveUp => drop(&mut trip),
+                Nav::Wait => {
+                    action = Some(Action::Wait(
+                        "Going to the best recipe there is everything for...".into(),
+                    ));
+                    break;
+                }
+                Nav::Click { first } => {
+                    if first {
+                        self.forgive_trip_click();
+                    }
+                    trip.view = key.1.map(|k| (best.tab, k));
                     let why = format!(
                         "Going to the best recipe there is everything for ({})",
                         CRAFT_TAB_NAMES[best.tab]
@@ -5127,7 +5425,6 @@ impl Brain {
                     action = Some(click(at, why, Intent::Navigate));
                     break;
                 }
-                None => drop(&mut trip),
             }
         }
         if action.is_some() {
@@ -5136,23 +5433,27 @@ impl Brain {
         }
         // Done: every slot filled, or nothing (more) to craft. Remember what is still
         // craftable for the next trip, and close the menu.
-        if let Some((_, known)) = self.recipes.as_mut() {
-            known.clone_from(&trip.found);
-        }
-        if trip.started == 0 && trip.found.is_empty() {
-            self.craft_next = Some(now + NOTHING_TO_CRAFT_WAIT);
-            // A routine look that found nothing: paced by its timer, so its clicks are
-            // forgiven by the restart guard (see `Round`).
-            if let Some(round) = self.round.as_mut() {
-                round.excuse = CRAFT_SURVEY_EXCUSED_MAX;
+        self.keep_recipes(&trip, now);
+        if !trip.surveying && trip.found.is_empty() {
+            // Nothing (more) craftable anywhere: no use opening the menu again for a while,
+            // slots free or not. Unless a category wouldn't show: then look again soon.
+            if trip.skipped {
+                self.recipes = None;
+                self.craft_next = Some(now + CRAFT_SKIPPED_WAIT);
+            } else {
+                self.craft_next = Some(now + NOTHING_TO_CRAFT_WAIT);
             }
-            self.notes.push(format!(
-                "Nothing in the crafting menu can be crafted with what is on hand; looking again \
-                 in {} min",
-                NOTHING_TO_CRAFT_WAIT.as_secs() / 60
-            ));
+            if trip.started == 0 {
+                self.notes.push(format!(
+                    "Nothing in the crafting menu can be crafted with what is on hand; looking \
+                     again in {} min",
+                    self.craft_next
+                        .map_or(0, |t| t.saturating_duration_since(now).as_secs() / 60)
+                ));
+            }
         }
         let at = close.filter(|&at| !self.cooling(at, now))?;
+        self.forgive_trip_click();
         Some(click(at, "Closing the crafting menu".into(), Intent::Close))
     }
 
