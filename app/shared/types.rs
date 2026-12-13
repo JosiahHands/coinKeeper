@@ -70,6 +70,9 @@ impl AutoScope {
 /// How often Auto may correct the settings (minutes per test), as offered in the GUI.
 pub const AUTO_EVERY_MINS: &[u32] = &[30, 60, 120, 240, 480, 1440];
 
+/// How often the bot may look for furniture to upgrade (hours), as offered in the GUI.
+pub const UPGRADE_EVERY_HOURS: &[u32] = &[1, 2, 3, 6, 12, 24];
+
 /// Everything the user can change in the GUI. Saved as TOML in the OS config dir.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -144,6 +147,10 @@ pub struct Settings {
     pub build_list: Vec<BuildTask>,
     /// [`BuildMode::Auto`]: how much each kind of build is worth (0 = never).
     pub build_weights: BuildWeights,
+    /// Look for furniture to upgrade at most this often, in hours (every mode). One of
+    /// [`UPGRADE_EVERY_HOURS`]. A look taps the shop floor to find a piece, and each tap can
+    /// select furniture or move the camera, time the counter isn't served: so only now and then.
+    pub upgrade_every_hours: u32,
 }
 
 /// How the bot decides what to build. Whatever the mode, it pays in gold only (never gems)
@@ -362,6 +369,11 @@ impl Settings {
         }
     }
 
+    /// How long between looks for furniture to upgrade ([`Self::upgrade_every_hours`]).
+    pub fn upgrade_every(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(u64::from(self.upgrade_every_hours.max(1)) * 60 * 60)
+    }
+
     /// [`Self::build_may`] for upgrading some kind of furniture.
     pub fn build_may_upgrade(&self) -> bool {
         Furniture::ALL
@@ -409,6 +421,7 @@ impl Default for Settings {
                 BuildTask::Upgrade(Furniture::Storage),
             ],
             build_weights: BuildWeights::default(),
+            upgrade_every_hours: 6,
             tuning: Tuning::Manual,
             auto_every_mins: 60,
             auto_scope: AutoScope::FULL,

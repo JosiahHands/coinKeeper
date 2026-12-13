@@ -2108,6 +2108,19 @@ const RESTART_CRAFT: &[Step] = &[
 /// new quests started and the market visited (see [`Brain::in_city`]).
 const GO_TO_CITY: &[Step] = &[step(Button::City, Intent::Navigate)];
 
+/// Bring the counter back into view: design mode and straight out again ("Done" always leaves
+/// the camera on the counter). A tap on the shop floor (looking for furniture, onto a finished
+/// expansion's "COMPLETE") can leave the camera elsewhere, and customers then queue out of
+/// sight: once a live session lost 45 minutes of sales so.
+const RECENTER: &[Step] = &[
+    step(Button::Design, Intent::Navigate),
+    step(Button::DesignDone, Intent::Close),
+];
+
+/// The shop has shown no customer this long: the counter is taken to be out of view (they
+/// come every few seconds to it), and brought back ([`RECENTER`]). Again only after as long.
+const COUNTER_LOST_AFTER: Duration = Duration::from_secs(3 * 60);
+
 /// From the city: into the market, collecting every finished trade. The bot then puts an
 /// item up for sale if a trade slot is free ([`LIST_OFFER`]) and closes the market.
 const VISIT_MARKET: &[Step] = &[
@@ -2250,11 +2263,6 @@ const CHECK_GOALS: &[Step] = &[
 
 // ---- Building: furniture upgrades and shop expansions (see `Brain::build`) ----
 
-/// Look for furniture to upgrade this often, and this long after starting an upgrade (the
-/// game upgrades one piece at a time; one still going says so and is left to finish).
-const UPGRADE_EVERY: Duration = Duration::from_secs(10 * 60);
-/// After a look that found nothing to upgrade, or an upgrade still going.
-const UPGRADE_RETRY: Duration = Duration::from_secs(30 * 60);
 /// Look into expanding the shop this often (an expansion takes most of a day).
 const EXPAND_EVERY: Duration = Duration::from_secs(2 * 60 * 60);
 /// A look for something to build gives up after this long.
@@ -2262,7 +2270,8 @@ const BUILD_TRIP_MAX: Duration = Duration::from_secs(2 * 60);
 /// Taps on the shop floor to find a piece of furniture, and the wait after each for its bar.
 const PROBES_MAX: u32 = 6;
 const PROBE_WAIT: Duration = Duration::from_millis(1500);
-/// Pieces looked at in one upgrade dialog (its arrow goes round the pieces of one kind).
+/// Pieces looked at in one upgrade dialog (its arrow goes round the pieces of one kind). A
+/// look ends sooner once the arrow shows a piece it already showed (see [`Brain::build`]).
 const UPGRADE_LOOKS_MAX: u32 = 30;
 /// Where furniture usually stands in the shop view, as fractions of the window (the walls'
 /// shelves, tables and trunks, away from the HUD), tried after spots that worked before.
@@ -2457,6 +2466,15 @@ pub struct Brain {
     upgrade_next: Option<Instant>,
     expand_next: Option<Instant>,
     furniture_at: Vec<((u32, u32), Furniture)>,
+    /// The pieces the upgrade dialog showed on this look (kind and price), to stop once its
+    /// arrow comes back round to one of them.
+    upgrade_seen: Vec<(Furniture, Option<u64>)>,
+    /// When a customer was last seen (waiting in the shop, or at the counter's sell dialog),
+    /// or the counter last brought back into view ([`RECENTER`]).
+    customer_seen: Option<Instant>,
+    /// A tap may just have moved the camera (onto a "COMPLETE"): bring the counter back the
+    /// next time the shop shows no customer.
+    recenter_soon: bool,
     spending: Option<Spend>,
     spent: Option<u64>,
     gold: GoldWatch,
@@ -2544,6 +2562,9 @@ impl Brain {
             upgrade_next: None,
             expand_next: None,
             furniture_at: Vec::new(),
+            upgrade_seen: Vec::new(),
+            customer_seen: None,
+            recenter_soon: false,
             spending: None,
             spent: None,
             gold: GoldWatch::default(),
@@ -2717,6 +2738,13 @@ impl Brain {
         }
     }
 
+    /// A customer showed (or the counter was just brought back into view): the camera is on
+    /// the counter.
+    fn counter_in_view(&mut self, now: Instant) {
+        self.customer_seen = Some(now);
+        self.recenter_soon = false;
+    }
+
     /// The customer at the counter left (sold to, or turned away): forget what was learned
     /// about them.
     fn next_customer(&mut self) {
@@ -2738,11 +2766,15 @@ impl Brain {
         self.unknown_since = None;
         self.text_since = None;
         self.no_sell_since = None;
+        self.customer_seen = None;
     }
 
     /// The game was restarted: forget screen-specific memory.
     pub fn restarted(&mut self, _now: Instant) {
         self.errand = None;
+        // (A new game starts with the camera on the counter.)
+        self.customer_seen = None;
+        self.recenter_soon = false;
         self.unknown_since = None;
         self.text_since = None;
         self.no_sell_since = None;
@@ -3077,6 +3109,7 @@ impl Brain {
         if r.selling() {
             self.errand = None;
             self.tapped_bubble = None;
+            self.counter_in_view(now);
             return self.serve(r, now);
         }
         self.no_sell_since = None;
@@ -3106,7 +3139,7 @@ impl Brain {
             (Button::Continue, "Collecting a reward", Intent::Close),
             (
                 Button::FurnitureComplete,
-                "Collecting a finished furniture upgrade",
+                "Finishing a completed furniture upgrade or shop expansion",
                 Intent::Navigate,
             ),
             (
@@ -3118,6 +3151,8 @@ impl Brain {
             if let Some(at) = r.button(b)
                 && !self.cooling(at, now)
             {
+                // (Tapping it can take the camera to it, away from the counter.)
+                self.recenter_soon |= b == Button::FurnitureComplete;
                 return click(at, why, intent);
             }
         }
@@ -3158,6 +3193,11 @@ impl Brain {
                 .iter()
                 .filter(|b| b.kind != BubbleKind::Talk)
                 .collect();
+            if waiting.is_empty() {
+                self.customer_seen.get_or_insert(now);
+            } else {
+                self.counter_in_view(now);
+            }
             if !waiting.is_empty() && !(self.known)(Button::Sell) {
                 return Action::Wait(format!(
                     "{} customer(s) waiting; serving them needs sell-dialog templates",
@@ -3183,8 +3223,29 @@ impl Brain {
                 return click(b.center, "Serving a customer", Intent::Customer);
             }
 
-            // 7. Nobody to serve: errands. Crafting only while the shop shows a free slot, so a
-            //    card tap never meets a full queue (which offers to buy a slot with gems).
+            // 7. Nobody to serve: errands. First, no customer for so long (or a tap that may
+            //    have moved the camera): bring the counter back into view.
+            let lost = self.recenter_soon
+                || self
+                    .customer_seen
+                    .is_some_and(|t| now.duration_since(t) >= COUNTER_LOST_AFTER);
+            if lost
+                && self.build.is_none()
+                && r.button(Button::Design).is_some()
+                && self.can(RECENTER)
+            {
+                self.counter_in_view(now);
+                self.start(
+                    "Bringing the counter back into view (Design, then Done)",
+                    RECENTER,
+                    now,
+                );
+                if let Some(a) = self.errand_step(r, now) {
+                    return a;
+                }
+            }
+            //    Crafting only while the shop shows a free slot, so a card tap never meets a
+            //    full queue (which offers to buy a slot with gems).
             let craft_due = r.craft_slot_free && self.craft_next.is_none_or(|t| now >= t);
             if craft_due && self.can(RESTART_CRAFT) {
                 self.arm(Timer::Craft, Some(now + CRAFT_RETRY));
@@ -3877,11 +3938,15 @@ impl Brain {
     /// spending limits): upgrade furniture and expand the shop.
     ///
     /// - Upgrades: the game upgrades one piece at a time, from the piece's own menu. Every
-    ///   [`UPGRADE_EVERY`] the bot taps the shop floor where furniture stands (spots that
-    ///   worked before first, then [`PROBE_SPOTS`]) until a piece's bar shows, opens its
-    ///   Upgrade, and reads the kind and gold price there. It upgrades a piece it wants, or
-    ///   steps on with the dialog's arrow (round the pieces of that kind); a kind it doesn't
-    ///   want at all is closed at once, and its spot skipped from then on.
+    ///   [`Settings::upgrade_every`] (hours: each tap can move the camera off the counter) the
+    ///   bot taps the shop floor where furniture stands (spots that worked before first, then
+    ///   [`PROBE_SPOTS`]) until a piece's bar shows, opens its Upgrade, and reads the kind and
+    ///   gold price there. It upgrades a piece it wants, or steps on with the dialog's arrow
+    ///   (round the pieces of that kind); a kind it doesn't want at all is closed at once, and
+    ///   its spot skipped from then on. The look ends once the arrow shows a piece already
+    ///   looked at: round the kind and back, or a piece just like one before it (same kind and
+    ///   price, so decided on the same way; identical trunks page by without the screen even
+    ///   changing).
     /// - Expansions: every [`EXPAND_EVERY`], Design, Edit Shop and a "+" plot ([`EXPAND_SHOP`]);
     ///   the "Expand Shop" dialog's gold Expand if the price is right.
     ///
@@ -3896,10 +3961,11 @@ impl Brain {
         {
             self.build = None;
         }
+        let every = self.settings.upgrade_every();
         // An upgrade still going: closed (step 8), tried again later.
         if r.upgrade_busy {
             self.build = None;
-            self.upgrade_next = Some(now + UPGRADE_RETRY);
+            self.upgrade_next = Some(now + every);
             return None;
         }
 
@@ -3907,6 +3973,13 @@ impl Brain {
         if let Some((kind, price)) = r.upgrade {
             let mut trip = self.build.filter(|t| !t.expand)?;
             let task = BuildTask::Upgrade(kind);
+            let piece = (kind, price);
+            if trip.looked > 0 && self.upgrade_seen.contains(&piece) {
+                // The arrow came back to a piece already looked at: nothing new on this look.
+                self.build = None;
+                self.upgrade_next = Some(now + every);
+                return None;
+            }
             if let Some((spot, _)) = trip.probe.take() {
                 self.furniture_at.retain(|&(p, _)| !near(p, spot));
                 self.furniture_at.insert(0, (spot, kind));
@@ -3917,7 +3990,7 @@ impl Brain {
                 && !self.cooling(at, now)
             {
                 self.build = None;
-                self.arm(Timer::Upgrade, Some(now + UPGRADE_EVERY));
+                self.arm(Timer::Upgrade, Some(now + every));
                 self.spending = Some(Spend { task, price, gold });
                 return click(
                     at,
@@ -3937,6 +4010,7 @@ impl Brain {
                     ));
                 }
                 trip.looked += 1;
+                self.upgrade_seen.push(piece);
                 self.build = Some(trip);
                 return click(
                     at,
@@ -3945,7 +4019,7 @@ impl Brain {
                 );
             }
             self.build = None;
-            self.upgrade_next = Some(now + UPGRADE_RETRY);
+            self.upgrade_next = Some(now + every);
             return None;
         }
 
@@ -4019,7 +4093,8 @@ impl Brain {
                 return self.errand_step(r, now);
             }
             if upgrade_due && self.settings.build_may_upgrade() {
-                self.upgrade_next = Some(now + UPGRADE_RETRY);
+                self.upgrade_next = Some(now + every);
+                self.upgrade_seen.clear();
                 self.build = Some(BuildTrip {
                     expand: false,
                     since: now,
@@ -6536,10 +6611,15 @@ pub mod vision {
                 r.buttons.push((Button::Complete, bar.center()));
                 r.seen.push(("Complete".into(), bar));
             }
-            // Building: a finished furniture upgrade's "COMPLETE" (in the shop), the upgrade
-            // and expansion dialogs' prices (the number under the gold button's label).
+            // Building: a finished furniture upgrade's or shop expansion's "COMPLETE" (in the
+            // shop: by its letters, or else by the shape of its green bar and arrow, which an
+            // expansion's tag, drawn at its own size, shows too), the upgrade and expansion
+            // dialogs' prices (the number under the gold button's label).
             if r.button(Button::City).is_some()
-                && let Some(bar) = complete.into_inner().flatten()
+                && let Some(bar) = complete
+                    .into_inner()
+                    .flatten()
+                    .or_else(|| complete_bars(world.image()).first().copied())
             {
                 let (x, y) = to_hud((bar.x, bar.y));
                 let bar = Rect::new(x, y, (bar.w as f32 / k) as u32, (bar.h as f32 / k) as u32);
@@ -6556,7 +6636,9 @@ pub mod vision {
                     label.w * 5 / 3,
                     label.h + 8,
                 );
-                parse_price(&self.text(c, row.clamp(c.size().0, c.size().1)))
+                // (After the coin's glint, which can read as marks: ",,12,500".)
+                let text = self.text(c, row.clamp(c.size().0, c.size().1));
+                parse_price(text.trim_start_matches(['.', ',']))
             };
             if let Some(kind) = kind
                 && r.button(Button::UpgradeGold).is_some()
@@ -7300,20 +7382,28 @@ pub mod vision {
     /// The green "COMPLETE" bars over city buildings whose upgrade is done, top to bottom. Each
     /// is a long bright-green bar with the up arrow just left of it, sticking out above (the
     /// white "COMPLETE" over it lets different scenery show through, so a template matches
-    /// some bars badly; this shape doesn't vary). Only meaningful on the city view.
+    /// some bars badly; this shape doesn't vary). Only meaningful on the city view, and in the
+    /// shop, where a finished expansion's tag is the same shape drawn at the camera's zoom (its
+    /// arrow up to about twice the bar's height: 24x25 over a 71x14 bar at 960x540).
     pub fn complete_bars(img: &Image) -> Vec<Rect> {
         let area = Rect::new(0, 0, img.w, img.h.saturating_sub(70));
         let found = blobs(img, area, 30, is_bar_green);
         let mut bars: Vec<Rect> = found
             .iter()
-            .filter(|b| (45..=85).contains(&b.w) && (9..=19).contains(&b.h))
+            .filter(|b| {
+                // (Bigger than the city's own, only as long as a bar.)
+                (45..=140).contains(&b.w)
+                    && (9..=28).contains(&b.h)
+                    && (b.h <= 19 || b.w >= b.h * 3)
+            })
             .filter(|bar| {
+                let side = 11..=bar.h * 2 + 6;
                 found.iter().any(|a| {
-                    (11..=24).contains(&a.w)
-                        && (11..=24).contains(&a.h)
+                    side.contains(&a.w)
+                        && side.contains(&a.h)
                         && (a.x + a.w).abs_diff(bar.x) <= 6
                         && a.y < bar.y
-                        && bar.y - a.y <= 12
+                        && bar.y - a.y <= bar.h.max(12)
                 })
             })
             .copied()
