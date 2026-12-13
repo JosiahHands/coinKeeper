@@ -3615,6 +3615,17 @@ mod bot {
         // ...and not opened again for a while.
         let a = b.decide(&two, s(400));
         assert!(!presses_craft(&a, &two), "{a:?}");
+        // A whole new look later finds that recipe again, and leaves it alone: the next best is
+        // crafted instead (live, the game said no to the same one every 2 min).
+        let refused = swords
+            .craft_cards
+            .iter()
+            .find(|c| c.craftable)
+            .map(|c| c.at);
+        let mut later = CraftMenu::on(1);
+        let whys = craft_trip(&mut b, &one, &mut later, s(302 + 11 * 60));
+        assert_eq!(later.taps.len(), 1, "{whys:#?}");
+        assert_ne!(Some(later.taps[0]), refused, "{whys:#?}");
     }
 
     #[test]

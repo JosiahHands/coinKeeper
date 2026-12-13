@@ -2219,6 +2219,10 @@ const CRAFT_SKIPPED_WAIT: Duration = Duration::from_secs(2 * 60);
 /// crafts can take well under a minute, so the slots aren't left idle for long (live: a 10
 /// minute wait cost most of the crafting in a run).
 const CRAFT_REFUSED_WAIT: Duration = Duration::from_secs(2 * 60);
+/// A recipe the game said no to is left alone this long (live: a Spiked Cudgel, whose
+/// Cudgel component was a locked Superior one: "You are about to spend a locked item", every
+/// look found it again).
+const CRAFT_REFUSED_FOR: Duration = Duration::from_secs(60 * 60);
 
 /// A recipe the crafting menu showed craftable (everything for it on hand): its category tab
 /// and kind, where its card was, and its tier (the higher, the more it is worth).
@@ -2819,6 +2823,9 @@ pub struct Brain {
     /// categories found craftable (and when).
     crafting: Option<CraftTrip>,
     recipes: Option<RecipeCache>,
+    /// Recipes the game said no to, and when: left out of what a look finds for
+    /// [`CRAFT_REFUSED_FOR`].
+    craft_refused: Vec<(Recipe, Instant)>,
     /// The free crafting slots the last shop view read, and the count two shop views in a row
     /// agreed on (see [`Brain::start_crafting`]); a Craft press waited a view for that.
     slots_last: Option<u32>,
@@ -2922,6 +2929,7 @@ impl Brain {
             market_earned: None,
             crafting: None,
             recipes: None,
+            craft_refused: Vec::new(),
             slots_last: None,
             slots_agreed: None,
             slots_waited: false,
@@ -5197,6 +5205,9 @@ impl Brain {
             if refused {
                 if let Some(t) = trip.tapped {
                     trip.found.retain(|f| *f != t);
+                    self.craft_refused
+                        .retain(|(_, at)| now.duration_since(*at) < CRAFT_REFUSED_FOR);
+                    self.craft_refused.push((t, now));
                 }
                 self.craft_next = Some(now + CRAFT_REFUSED_WAIT);
                 self.notes.push(format!(
@@ -5274,6 +5285,12 @@ impl Brain {
                     kind: k,
                     at: c.at,
                     tier: c.tier.unwrap_or(0),
+                })
+                .filter(|f| {
+                    !self
+                        .craft_refused
+                        .iter()
+                        .any(|(x, at)| x == f && now.duration_since(*at) < CRAFT_REFUSED_FOR)
                 })
                 .collect();
             trip.found
