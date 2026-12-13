@@ -2215,6 +2215,10 @@ const CRAFT_NAV_TRIES: u32 = 3;
 /// When a look that gave up on a tab or kind found nothing craftable, look again this soon
 /// (not [`NOTHING_TO_CRAFT_WAIT`]: the recipes may be there).
 const CRAFT_SKIPPED_WAIT: Duration = Duration::from_secs(2 * 60);
+/// After the game said no to a craft (that recipe is left out of what the next trip goes by):
+/// crafts can take well under a minute, so the slots aren't left idle for long (live: a 10
+/// minute wait cost most of the crafting in a run).
+const CRAFT_REFUSED_WAIT: Duration = Duration::from_secs(2 * 60);
 
 /// A recipe the crafting menu showed craftable (everything for it on hand): its category tab
 /// and kind, where its card was, and its tier (the higher, the more it is worth).
@@ -5194,11 +5198,11 @@ impl Brain {
                 if let Some(t) = trip.tapped {
                     trip.found.retain(|f| *f != t);
                 }
-                self.craft_next = Some(now + NOTHING_TO_CRAFT_WAIT);
+                self.craft_next = Some(now + CRAFT_REFUSED_WAIT);
                 self.notes.push(format!(
                     "The game said no to a craft; leaving the crafting menu and trying again in \
                      {} min",
-                    NOTHING_TO_CRAFT_WAIT.as_secs() / 60
+                    CRAFT_REFUSED_WAIT.as_secs() / 60
                 ));
             }
             self.keep_recipes(&trip, now);
