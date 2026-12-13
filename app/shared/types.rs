@@ -70,6 +70,9 @@ impl AutoScope {
 /// How often Auto may correct the settings (minutes per test), as offered in the GUI.
 pub const AUTO_EVERY_MINS: &[u32] = &[30, 60, 120, 240, 480, 1440];
 
+/// How often the bot may look for furniture to upgrade (hours), as offered in the GUI.
+pub const UPGRADE_EVERY_HOURS: &[u32] = &[1, 2, 3, 6, 12, 24];
+
 /// Everything the user can change in the GUI. Saved as TOML in the OS config dir.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -84,6 +87,12 @@ pub struct Settings {
     /// Keep at least this many of an item for customers: a request is filled, and an offer
     /// put up, only with as many left after.
     pub market_keep: u32,
+    /// A buyer's request paying at least [`REQUEST_LAST_PCT`] of the item's value may take the
+    /// last of it, below `market_keep` (a customer rarely pays that much).
+    pub request_sell_last: bool,
+    /// Put an offer up only when the whole listing brings at least this much gold after tax
+    /// (a cheap stack would hold a trade slot for 12 hours). 0 = any.
+    pub market_min_listing: u64,
     /// Market offers are priced at this % of the item's base value (100 = the game's own
     /// suggestion), never under 100 nor over [`MARKUP_MAX_PCT`]. Auto may tune it.
     pub market_markup_pct: u16,
@@ -144,6 +153,10 @@ pub struct Settings {
     pub build_list: Vec<BuildTask>,
     /// [`BuildMode::Auto`]: how much each kind of build is worth (0 = never).
     pub build_weights: BuildWeights,
+    /// Look for furniture to upgrade at most this often, in hours (every mode). One of
+    /// [`UPGRADE_EVERY_HOURS`]. A look taps the shop floor to find a piece, and each tap can
+    /// select furniture or move the camera, time the counter isn't served: so only now and then.
+    pub upgrade_every_hours: u32,
 }
 
 /// How the bot decides what to build. Whatever the mode, it pays in gold only (never gems)
@@ -309,6 +322,12 @@ impl Settings {
         base.saturating_mul(pct) / 100
     }
 
+    /// Is a market offer bringing `after_tax` gold in all (every item sold, tax taken) worth
+    /// a trade slot? At least [`Self::market_min_listing`].
+    pub fn listing_pays(&self, after_tax: u64) -> bool {
+        after_tax >= self.market_min_listing
+    }
+
     /// Would the bot fill a market request that pays `gain` gold for an item worth `value`,
     /// with `stock` of it on hand? `Err` says why not. (One item per request.)
     pub fn request_worth(&self, gain: u64, value: u64, stock: u64) -> Result<(), String> {
@@ -321,7 +340,10 @@ impl Settings {
                 self.request_min_pct
             ));
         }
-        if stock <= u64::from(self.market_keep) {
+        // A request paying several times the value may take what is kept for customers too.
+        let generous = self.request_sell_last
+            && gain >= value.saturating_mul(REQUEST_LAST_PCT.into()).div_ceil(100);
+        if stock == 0 || (stock <= u64::from(self.market_keep) && !generous) {
             return Err(format!(
                 "only {stock} in stock (keeping {})",
                 self.market_keep
@@ -362,6 +384,11 @@ impl Settings {
         }
     }
 
+    /// How long between looks for furniture to upgrade ([`Self::upgrade_every_hours`]).
+    pub fn upgrade_every(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(u64::from(self.upgrade_every_hours.max(1)) * 60 * 60)
+    }
+
     /// [`Self::build_may`] for upgrading some kind of furniture.
     pub fn build_may_upgrade(&self) -> bool {
         Furniture::ALL
@@ -378,6 +405,8 @@ impl Default for Settings {
             market_level: 10,
             request_min_pct: 150,
             market_keep: 1,
+            request_sell_last: true,
+            market_min_listing: 5_000,
             // The game suggests the base value; other players' offers sit well above it (the
             // price step showed a "Trade Min. Value" of over 3x). 1.3x still sells.
             market_markup_pct: 130,
@@ -409,6 +438,7 @@ impl Default for Settings {
                 BuildTask::Upgrade(Furniture::Storage),
             ],
             build_weights: BuildWeights::default(),
+            upgrade_every_hours: 6,
             tuning: Tuning::Manual,
             auto_every_mins: 60,
             auto_scope: AutoScope::FULL,
@@ -420,6 +450,10 @@ impl Default for Settings {
 /// highest is kept well under the 10x a misread could make of a price.
 pub const MARKUP_MIN_PCT: u16 = 100;
 pub const MARKUP_MAX_PCT: u16 = 300;
+
+/// A buyer's request paying at least this % of the item's value may take its last one (see
+/// [`Settings::request_sell_last`]).
+pub const REQUEST_LAST_PCT: u32 = 300;
 
 /// Stop-hotkey choices offered in the GUI, in `global_hotkey::HotKey` syntax; the first is the
 /// default. None is an everyday shortcut, since it is taken system-wide while the bot plays.

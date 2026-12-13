@@ -29,7 +29,7 @@ mod settings {
         assert!(s.request_worth(5_000, 0, 23).is_err());
         // One is kept by default; none in stock is never filled.
         assert!(
-            s.request_worth(5_000, 500, 1)
+            s.request_worth(1_499, 500, 1)
                 .unwrap_err()
                 .contains("stock")
         );
@@ -38,8 +38,57 @@ mod settings {
             market_keep: 23,
             ..Settings::default()
         };
-        assert!(keep.request_worth(5_000, 500, 23).is_err());
-        assert_eq!(keep.request_worth(5_000, 500, 24), Ok(()));
+        assert!(keep.request_worth(1_000, 500, 23).is_err());
+        assert_eq!(keep.request_worth(1_000, 500, 24), Ok(()));
+    }
+
+    #[test]
+    fn a_generous_request_may_take_the_last_one() {
+        // On by default: 3x the value (1,500 for a 500 item) takes the last one, below what's
+        // kept; still never one the shop doesn't have.
+        let s = Settings::default();
+        assert!(s.request_sell_last);
+        assert_eq!(s.request_worth(1_500, 500, 1), Ok(()));
+        assert_eq!(s.request_worth(5_000, 500, 1), Ok(()));
+        assert!(s.request_worth(1_499, 500, 1).is_err());
+        assert!(s.request_worth(5_000, 500, 0).is_err());
+        let keep = Settings {
+            market_keep: 23,
+            ..Settings::default()
+        };
+        assert_eq!(keep.request_worth(1_500, 500, 3), Ok(()));
+        // Off: the stock kept is kept, whatever the request pays.
+        let off = Settings {
+            request_sell_last: false,
+            ..Settings::default()
+        };
+        assert!(
+            off.request_worth(5_000, 500, 1)
+                .unwrap_err()
+                .contains("stock")
+        );
+        assert_eq!(off.request_worth(5_000, 500, 2), Ok(()));
+    }
+
+    #[test]
+    fn market_offers_must_bring_the_minimum_listing_value() {
+        // 5,000 gold after tax for the whole offer by default; 0 lists anything.
+        let s = Settings::default();
+        assert_eq!(s.market_min_listing, 5_000);
+        assert!(s.listing_pays(5_000) && !s.listing_pays(4_999));
+        // Live: 6 at 560 gold after tax held a trade slot for 12 hours.
+        assert!(!s.listing_pays(6 * 560));
+        let any = Settings {
+            market_min_listing: 0,
+            ..Settings::default()
+        };
+        assert!(any.listing_pays(0));
+        // Older settings files get the defaults.
+        let old: Settings = toml::from_str("market_keep = 2").unwrap();
+        assert_eq!(
+            (old.market_min_listing, old.request_sell_last),
+            (5_000, true)
+        );
     }
 
     #[test]
@@ -50,6 +99,11 @@ mod settings {
         assert_eq!(s.market_level, 3);
         assert_eq!(s.tick_ms, d.tick_ms);
         assert_eq!(s.pixel_tolerance, d.pixel_tolerance);
+        assert_eq!(s.upgrade_every_hours, 6);
+        assert_eq!(
+            s.upgrade_every(),
+            std::time::Duration::from_secs(6 * 60 * 60)
+        );
     }
 
     #[test]
@@ -1234,6 +1288,16 @@ mod bot {
     //! - steam_error_960x540: the loading screen's "Error - Failed identification. Make sure
     //!   your Steam application is open." with Retry and a red X (Steam signed in elsewhere).
     //!
+    //! Live in v0.4.0 at the large HUD (level-31 shop, gold about 30.4M, December 2026):
+    //! - camera_off_counter_big_hud_960x540: the shop with the camera left on a finished
+    //!   expansion (its green "COMPLETE" tag, smaller than a furniture upgrade's), the counter
+    //!   and every customer out of view; 45 minutes of sales were lost like this.
+    //! - camera_on_counter_big_hud_960x540: the shop as Design, Done leaves it: the counter in
+    //!   view, a customer waiting and one talking.
+    //! - upgrade_trunk_big_hud_960x540: a Trunk's upgrade dialog ("Storage", gold Upgrade
+    //!   12,500 after a coin whose glint reads as ",,", gem "Instant upgrade" 50 never
+    //!   pressed). Its arrow pages through identical trunks without the screen changing.
+    //!
     //! Kept in pieces (see `PIECES`), captured at 1600x900 in Background mode:
     //! - sell_hero_960x540: a hero's sell dialog (Refuse, Sell, Wait) for a Warrior Helmet the
     //!   game won't sell.
@@ -1280,6 +1344,10 @@ mod bot {
     //! - page_unlocked_big_hud_960x540: the Collection Book's "PAGE UNLOCKED" (a Studded Armor
     //!   page) with "Open Collection Book" (never pressed) and the green OK, in two pieces: the
     //!   title and the buttons. Unrecognized in v0.4.0.
+    //!
+    //! Live in v0.4.1 at the large HUD (captured at 1600x900, stored at 960x540):
+    //! - upgrade_in_progress_big_hud_960x540: the shop with a furniture upgrade still going: its
+    //!   green arrow and a "2h 59m" timer in the tag over the piece, no "COMPLETE".
 
     use coinkeeper::bot::vision::{
         self, Bubble, BubbleKind, Button, Canvas, Dir, Image, Library, OfferForm, OfferStep,
@@ -1338,6 +1406,10 @@ mod bot {
         ("pet_view_big_hud_960x540", 30493, 960, 540),
         ("hero_level_up_big_hud_960x540", 31033, 960, 540),
         ("steam_error_960x540", 31573, 960, 540),
+        ("camera_off_counter_big_hud_960x540", 41965, 960, 540),
+        ("camera_on_counter_big_hud_960x540", 42505, 960, 540),
+        ("upgrade_trunk_big_hud_960x540", 43045, 960, 540),
+        ("upgrade_in_progress_big_hud_960x540", 43585, 960, 540),
         ("tutorial_1280x720", 9403, 1280, 720),
     ];
 
@@ -3149,6 +3221,9 @@ mod bot {
 
     /// The new offer's summary (a usual-HUD capture; offer_summary_big_hud_960x540 is the real
     /// large-HUD one) as it would read for `qty` at `each` gold after tax, 12 hours, gold coin.
+    /// Its own price (18,000) doesn't read: kept at 960x540, its digits are about 7 pixels tall,
+    /// faint and touching (a binarized second read got no further), where a live 1600x900 frame
+    /// has them as large as offer_summary_big_hud_960x540's "3,780", which reads.
     fn summary(qty: u64, each: u64) -> Reading {
         let mut r = read("offer_confirm_960x540.png");
         r.offer = Some(OfferForm {
@@ -3647,6 +3722,65 @@ mod bot {
         });
         let (at, why) = clicked(b.decide(&summary, s(13_000)));
         assert_eq!(Some(at), close, "{why}");
+        // The minimum listing value raised meanwhile: 6 x 3,780 = 22,680 after tax is too little.
+        let mut b = set_up(Settings::default(), 21);
+        b.set_settings(Settings {
+            market_min_listing: 22_681,
+            ..Settings::default()
+        });
+        let (at, why) = clicked(b.decide(&summary, s(13_000)));
+        assert_eq!(Some(at), close, "{why}");
+        assert!(b.take_notes().iter().any(|n| n.contains("22681 minimum")));
+    }
+
+    #[test]
+    fn lists_only_offers_worth_the_minimum_listing_value() {
+        let t0 = Instant::now();
+        let s = |ms: u64| t0 + Duration::from_millis(ms);
+        // Studded Armor (21, base 3,150) is the stack worth most; at 130% it sells for 4,095,
+        // 3,685 after tax.
+        let picker = big("offer_picker_big_hud_960x540");
+        let to_picker = |min: u64| {
+            let mut b = real_brain(Settings {
+                market_min_listing: min,
+                ..Settings::default()
+            });
+            clicked(b.decide(&listings(), s(0)));
+            clicked(b.decide(&big("create_listing_big_hud_960x540"), s(2_000)));
+            b
+        };
+        // Not even all 20 spare (73,700 gold) would bring the minimum: the picker is closed.
+        let mut b = to_picker(100_000);
+        let (at, why) = clicked(b.decide(&picker, s(4_000)));
+        assert_eq!(Some(at), picker.button(Button::Close), "{why}");
+        assert!(b.take_notes().iter().any(|n| n.contains("100000 gold")));
+        // The game takes 6 in one offer (22,110 gold): under 30,000 it is closed there, before
+        // its price is set.
+        let quantity = big("offer_quantity_max_big_hud_960x540");
+        let mut b = to_picker(30_000);
+        for (r, ms) in [
+            (&picker, 4_000),
+            (&big("offer_quantity_big_hud_960x540"), 6_000),
+        ] {
+            clicked(b.decide(r, s(ms)));
+        }
+        let (at, why) = clicked(b.decide(&quantity, s(7_000)));
+        assert_eq!(Some(at), quantity.button(Button::Close), "{why}");
+        assert!(
+            b.take_notes()
+                .iter()
+                .any(|n| n.contains("22110 gold after tax"))
+        );
+        // At 22,000 it goes on to the price.
+        let mut b = to_picker(22_000);
+        for (r, ms) in [
+            (&picker, 4_000),
+            (&big("offer_quantity_big_hud_960x540"), 6_000),
+        ] {
+            clicked(b.decide(r, s(ms)));
+        }
+        let (at, why) = clicked(b.decide(&quantity, s(7_000)));
+        assert_eq!(Some(at), quantity.button(Button::Next), "{why}");
     }
 
     #[test]
@@ -4596,6 +4730,25 @@ missing_requirements_960x540 1.6 |
             ),
             ("quest_complete_big_hud_960x540 1.6", "CollectLoot@227,303"),
             ("page_unlocked_big_hud_960x540 1.6", "Continue@363,307"),
+            // v0.4.1: the camera off the counter (on a finished expansion, its smaller
+            // "COMPLETE" now seen) and on it, and a trunk's upgrade dialog.
+            (
+                "camera_off_counter_big_hud_960x540 1.6",
+                "City@29,305 Craft@542,306 Design@250,312 FurnitureComplete@318,133 Goals@141,310",
+            ),
+            (
+                "camera_on_counter_big_hud_960x540 1.6",
+                "City@29,305 Craft@542,306 Design@250,312 Goals@141,310",
+            ),
+            (
+                "upgrade_trunk_big_hud_960x540 1.6",
+                "Close@571,58 UpgradeGold@371,282 UpgradeNext@243,171",
+            ),
+            // A furniture upgrade still going: its tag (arrow, timer) is no "COMPLETE".
+            (
+                "upgrade_in_progress_big_hud_960x540 1.6",
+                "City@29,305 Craft@542,306 Design@250,312 Goals@141,310",
+            ),
         ];
         let mut want: std::collections::BTreeMap<String, String> = V030_BUTTONS
             .lines()
@@ -4845,9 +4998,96 @@ missing_requirements_960x540 1.6 |
                     !r.market && !r.requests_tab && r.request.is_none(),
                     "{name} at {hud}"
                 );
-                assert!(r.request_cards.is_empty() && r.trade_gold.is_none());
+                assert!(r.request_cards.is_empty() && r.trade_gold.is_none() && !r.trade_unread);
             }
         }
+    }
+
+    #[test]
+    fn reads_long_trade_amounts_at_any_window_size() {
+        // The amount is printed flush right on the card, so a longer one starts further left:
+        // its "x" (which the amount must follow) used to fall outside the row read.
+        for (amount, want) in [
+            ("x18k", 18_000),
+            ("x8", 8),
+            ("x81", 81),
+            ("x1.8k", 1_800),
+            ("x188k", 188_000),
+            ("x18.8k", 18_800),
+            ("x1.88k", 1_880),
+            ("x18.18k", 18_180),
+        ] {
+            for (w, h) in [
+                (960, 540),
+                (1280, 720),
+                (1366, 768),
+                (1600, 900),
+                (1920, 1080),
+            ] {
+                let img = trade_card_showing(amount).resize(w, h);
+                let r = Library::get().read(&Canvas::with_hud(img, vision::HUD_SIZES[1]));
+                assert!(
+                    r.button(Button::CollectMarket).is_some(),
+                    "{amount} at {w}x{h}"
+                );
+                assert_eq!(
+                    (r.trade_gold, r.trade_unread),
+                    (Some(want), false),
+                    "{amount} at {w}x{h}"
+                );
+            }
+        }
+    }
+
+    /// market_collect_big_hud_960x540 with its "x18k" card showing `amount` instead, built
+    /// from that card's own characters ("x", "1", "8", "k", and a "." drawn in), right-aligned
+    /// where the game prints it (its other card, "x378", is blacked out).
+    fn trade_card_showing(amount: &str) -> Image {
+        let mut img = fixture("market_collect_big_hud_960x540");
+        for y in 198..320 {
+            for x in 380..492 {
+                img.px[y * 960 + x] = [0; 3];
+            }
+        }
+        // Each character's columns in the card (text and outline), rows 372..400.
+        let (rows, right) = (372..400usize, 355usize);
+        let cols = |ch: char| match ch {
+            'x' => 320..330,
+            '1' => 330..336,
+            '8' => 336..345,
+            'k' => 345..355,
+            '.' => 335..336,
+            _ => panic!("no {ch:?} on the card"),
+        };
+        let mut band: Vec<Vec<[u8; 3]>> = Vec::new();
+        for ch in amount.chars() {
+            let n = if ch == '.' { 4 } else { 1 };
+            for _ in 0..n {
+                for x in cols(ch) {
+                    band.push(rows.clone().map(|y| img.px[y * 960 + x]).collect());
+                }
+            }
+            if ch == '.' {
+                let len = band.len();
+                // A 2x2 white dot on the line (rows 393 and 394).
+                for col in &mut band[len - 3..len - 1] {
+                    col[21..23].fill([255; 3]);
+                }
+            }
+        }
+        let x0 = right - band.len();
+        // What it showed left of there: the coin's dark rim, as in the column before the "x".
+        for x in 312..x0 {
+            for y in rows.clone() {
+                img.px[y * 960 + x] = img.px[y * 960 + 318];
+            }
+        }
+        for (i, col) in band.iter().enumerate() {
+            for (j, y) in rows.clone().enumerate() {
+                img.px[y * 960 + x0 + i] = col[j];
+            }
+        }
+        img
     }
 
     #[test]
@@ -4867,7 +5107,23 @@ missing_requirements_960x540 1.6 |
         let r = Library::get().read(&Canvas::with_hud(img, vision::HUD_SIZES[1]));
         let at = r.button(Button::CollectMarket).expect("COLLECT!");
         assert!(near(px_of(&r, at), (727, 500), 30), "{:?}", px_of(&r, at));
-        assert_eq!(r.trade_gold, Some(378));
+        assert_eq!((r.trade_gold, r.trade_unread), (Some(378), false));
+        // A finished request of the shop's own (cyan "Requests" arrow) pays an item, not gold:
+        // nothing to read, nothing missed.
+        let r = read("market_trade_done_960x540");
+        assert!(r.button(Button::CollectMarket).is_some());
+        assert_eq!((r.trade_gold, r.trade_unread), (None, false));
+        // An offer's card whose amount doesn't read (its "x" gone): missed, and said so (the
+        // bot keeps a picture of it when it collects it).
+        let mut img = fixture("market_collect_big_hud_960x540");
+        for y in 372..400 {
+            for x in 312..330 {
+                img.px[y * 960 + x] = img.px[y * 960 + 318];
+            }
+        }
+        let r = Library::get().read(&Canvas::with_hud(img, vision::HUD_SIZES[1]));
+        assert!(r.button(Button::CollectMarket).is_some());
+        assert_eq!((r.trade_gold, r.trade_unread), (None, true));
         use vision::parse_trade;
         assert_eq!(parse_trade("x378"), Some(378));
         assert_eq!(parse_trade("??378"), Some(378));
@@ -5113,9 +5369,10 @@ missing_requirements_960x540 1.6 |
             (Some(at), intent),
             (deal.button(Button::Close), Intent::Close)
         );
-        // Keeping 23 of each item: the 23rd isn't sold.
+        // Keeping 23 of each item: the 23rd isn't sold...
         let mut b = real_brain(Settings {
             market_keep: 23,
+            request_sell_last: false,
             ..Settings::default()
         });
         let tab = at_big("market_requests_big_hud_960x540");
@@ -5126,6 +5383,18 @@ missing_requirements_960x540 1.6 |
             (deal.button(Button::Close), Intent::Close)
         );
         assert!(why.contains("23 in stock"), "{why}");
+        // ...unless the request pays at least 3x its value (5,000 for a 500 item) and the
+        // last ones may go to such a buyer (the default).
+        let mut b = real_brain(Settings {
+            market_keep: 23,
+            ..Settings::default()
+        });
+        press(&mut b, &tab, t(0));
+        let (at, intent, _) = press(&mut b, &deal, t(2));
+        assert_eq!(
+            (Some(at), intent),
+            (deal.button(Button::FillRequest), Intent::FillRequest)
+        );
         // Nor with the market off.
         let mut b = real_brain(Settings {
             use_market: false,
@@ -5366,9 +5635,193 @@ missing_requirements_960x540 1.6 |
         assert_eq!(at, (429, 108));
         assert_eq!(b.take_done(), None);
         assert_eq!(b.take_spent(), None);
-        // No more looking for a good while.
+        // No more looking for a good while (after 20 minutes without a customer it only brings
+        // the counter back into view).
         let a = b.decide(&build_shop(30_000_000), t + Duration::from_secs(20 * 60));
-        assert!(!matches!(a, Action::Click { .. }), "{a:?}");
+        assert!(
+            !matches!(&a, Action::Click { why, .. } if why.contains("furniture")),
+            "{a:?}"
+        );
+    }
+
+    #[test]
+    fn looks_for_furniture_only_as_often_as_set() {
+        let t0 = Instant::now();
+        let h = |n: u64| t0 + Duration::from_secs(n * 60 * 60);
+        let design = Reading {
+            size: (600, 338),
+            buttons: vec![(Button::DesignDone, (301, 304))],
+            ..Reading::default()
+        };
+        let furniture =
+            |a: &Action| matches!(a, Action::Click { why, .. } if why.contains("furniture"));
+        // Does the bot go looking at `t`? (After hours without a customer it first brings the
+        // counter back into view: Design, then Done.)
+        let looks = |b: &mut Brain, t: Instant| {
+            let a = b.decide(&build_shop(30_000_000), t);
+            if matches!(&a, Action::Click { why, .. } if why.contains("counter")) {
+                b.decide(&design, t + Duration::from_secs(2));
+                return furniture(&b.decide(&build_shop(30_000_000), t + Duration::from_secs(4)));
+            }
+            furniture(&a)
+        };
+        // Every 6 hours by default: one look at the start, then not for 6 hours.
+        let mut b = build_brain(upgrades_only());
+        assert_eq!(Settings::default().upgrade_every_hours, 6);
+        let t = to_upgrade_dialog(&mut b, t0);
+        act(&mut b, &upgrade_dialog(Furniture::Rack, 500, 30_000_000), t);
+        assert!(!looks(&mut b, h(1)));
+        assert!(!looks(&mut b, h(5)));
+        assert!(looks(&mut b, h(6) + Duration::from_secs(10)));
+        // Every hour, if set so.
+        let mut b = build_brain(Settings {
+            upgrade_every_hours: 1,
+            ..upgrades_only()
+        });
+        let t = to_upgrade_dialog(&mut b, t0);
+        act(&mut b, &upgrade_dialog(Furniture::Rack, 500, 30_000_000), t);
+        assert!(looks(&mut b, h(1) + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn a_look_ends_when_the_arrow_shows_the_same_piece_again() {
+        // Trunks it won't buy (over 10% of the gold): the arrow once, then the same trunk again
+        // (identical trunks; the screen doesn't even change): the dialog is closed, the look
+        // over. Before, it paged on 30 times, each a "No reaction" in the log.
+        let t0 = Instant::now();
+        let mut b = build_brain(upgrades_only());
+        let t = to_upgrade_dialog(&mut b, t0);
+        trust_gold(&mut b, 100_000);
+        let trunk = upgrade_dialog(Furniture::Storage, 12_500, 100_000);
+        let (at, why) = clicked(b.decide(&trunk, t));
+        assert_eq!(at, (243, 171), "{why}");
+        b.clicked(at, t);
+        let (at, why) = clicked(b.decide(&trunk, t + Duration::from_secs(3)));
+        assert_eq!(at, (571, 58), "closed: {why}");
+        // Round the kind and back to the first: also over.
+        let mut b = build_brain(upgrades_only());
+        let t = to_upgrade_dialog(&mut b, t0);
+        trust_gold(&mut b, 100_000);
+        let other = upgrade_dialog(Furniture::Storage, 40_000, 100_000);
+        let mut t = t;
+        for r in [&trunk, &other] {
+            let (at, why) = clicked(b.decide(r, t));
+            assert_eq!(at, (243, 171), "{why}");
+            b.clicked(at, t);
+            b.reacted(at);
+            t += Duration::from_secs(3);
+        }
+        let (at, why) = clicked(b.decide(&trunk, t));
+        assert_eq!(at, (571, 58), "closed: {why}");
+    }
+
+    #[test]
+    fn reads_a_trunks_price_after_its_coin() {
+        let r = at_big("upgrade_trunk_big_hud_960x540");
+        assert_eq!(r.upgrade, Some((Furniture::Storage, Some(12_500))));
+        assert!(r.button(Button::UpgradeGold).is_some());
+        // So with 30M gold it's bought (10% allowed), not paged past.
+        let t0 = Instant::now();
+        let mut b = build_brain(upgrades_only());
+        let t = to_upgrade_dialog(&mut b, t0);
+        trust_gold(&mut b, r.gold.expect("gold"));
+        let (at, intent) = act(&mut b, &r, t);
+        assert_eq!(at, r.button(Button::UpgradeGold).unwrap());
+        assert_eq!(intent, Intent::Upgrade);
+    }
+
+    #[test]
+    fn taps_a_finished_expansions_complete_and_brings_the_counter_back() {
+        // The camera left on a finished expansion: its "COMPLETE" (drawn smaller than a
+        // furniture upgrade's) is seen and tapped, and no customer shows.
+        let off = at_big("camera_off_counter_big_hud_960x540");
+        assert!(off.shop && off.bubbles.is_empty(), "{:?}", off.seen);
+        let complete = off.button(Button::FurnitureComplete).expect("COMPLETE");
+        assert!(
+            near(px_of(&off, complete), (850, 355), 60),
+            "{:?}",
+            px_of(&off, complete)
+        );
+        // The counter in view: customers, and nothing taken for a "COMPLETE".
+        let on = at_big("camera_on_counter_big_hud_960x540");
+        assert!(on.shop, "{:?}", on.seen);
+        assert!(on.bubbles.iter().any(|b| b.kind != BubbleKind::Talk));
+        assert!(on.button(Button::FurnitureComplete).is_none());
+
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let design = Reading {
+            size: (600, 338),
+            buttons: vec![
+                (Button::EditShop, (566, 313)),
+                (Button::DesignDone, (301, 304)),
+            ],
+            ..Reading::default()
+        };
+        let no_build = Settings {
+            build_mode: coinkeeper::types::BuildMode::Off,
+            use_market: false,
+            ..Settings::default()
+        };
+        let mut b = build_brain(no_build.clone());
+        let (at, why) = clicked(b.decide(&off, t0));
+        assert_eq!(at, complete, "{why}");
+        b.clicked(at, t0);
+        // Tapping it may move the camera: Design, then Done, puts it back on the counter.
+        // (Its COMPLETE gone, and no craft or Goals errand to get in the way.)
+        let quiet = Reading {
+            buttons: off
+                .buttons
+                .iter()
+                .copied()
+                .filter(|(k, _)| matches!(k, Button::City | Button::Design | Button::Craft))
+                .collect(),
+            craft_slot_free: false,
+            ..off.clone()
+        };
+        let (at, why) = clicked(b.decide(&quiet, s(3)));
+        assert_eq!(Some(at), quiet.button(Button::Design), "{why}");
+        assert!(why.contains("counter"), "{why}");
+        b.clicked(at, s(3));
+        let (at, why) = clicked(b.decide(&design, s(5)));
+        assert_eq!(at, (301, 304), "{why}");
+        b.clicked(at, s(5));
+        // Back in the shop with customers: served, no more re-centring.
+        let (_, why) = clicked(b.decide(&on, s(8)));
+        assert!(why.contains("customer"), "{why}");
+
+        // No "COMPLETE" to tap, the counter just out of sight: once no customer has shown for
+        // three minutes, the same round trip; not before, and not again straight after.
+        let mut b = build_brain(no_build);
+        let wait = |b: &mut Brain, t| {
+            let a = b.decide(&quiet, t);
+            assert!(
+                !matches!(&a, Action::Click { why, .. } if why.contains("counter")),
+                "{a:?}"
+            );
+        };
+        // (The shop read every few seconds, as the bot does: a long gap is time spent away.)
+        for n in (0..=175).step_by(5) {
+            wait(&mut b, s(n));
+        }
+        let (at, why) = clicked(b.decide(&quiet, s(181)));
+        assert_eq!(Some(at), quiet.button(Button::Design), "{why}");
+        b.clicked(at, s(181));
+        b.decide(&design, s(183));
+        wait(&mut b, s(200));
+        // Customers in view keep it from happening at all.
+        let mut b = build_brain(Settings {
+            build_mode: coinkeeper::types::BuildMode::Off,
+            use_market: false,
+            ..Settings::default()
+        });
+        for n in [0, 100, 200, 300, 400] {
+            let a = b.decide(&on, s(n));
+            assert!(
+                !matches!(&a, Action::Click { why, .. } if why.contains("counter")),
+                "{a:?}"
+            );
+        }
     }
 
     #[test]
@@ -5532,6 +5985,400 @@ missing_requirements_960x540 1.6 |
             worst < Duration::from_millis(50),
             "slowest frame took {worst:?}"
         );
+    }
+
+    // ---- review fixes (v0.4.1) ------------------------------------------------------------
+
+    #[test]
+    fn a_price_that_lost_its_first_digits_reads_as_none() {
+        use vision::coin_shine;
+        let r = |x, y, w, h| Rect::new(x, y, w, h);
+        // The trunk's "12,500" as read (960x540): the coin's shine (4x3, up high and 19 px
+        // clear of the "1"), then 1, 2, ",", 5, 0, 0.
+        let digits = [
+            r(580, 452, 4, 16),
+            r(587, 452, 8, 16),
+            r(598, 465, 2, 6),
+            r(603, 452, 9, 16),
+            r(614, 452, 9, 16),
+            r(625, 452, 10, 16),
+        ];
+        let shine = r(557, 450, 4, 3);
+        let with = |lead: &[Rect], rest: &[Rect]| [lead, rest].concat();
+        assert_eq!(coin_shine(&with(&[shine], &digits)), 1);
+        // Shine read as two marks: both left out.
+        assert_eq!(coin_shine(&with(&[r(550, 449, 2, 4), shine], &digits)), 2);
+        // "1,250,000" with its "1" cut off: the "," before "250" sits on the baseline right
+        // by its digit, so it stays (and the price is then nothing, not 250,000).
+        assert_eq!(coin_shine(&digits[2..]), 0);
+        assert_eq!(coin_shine(&with(&[shine], &digits[2..])), 1);
+        assert_eq!(vision::parse_price(",500"), None);
+        assert_eq!(vision::parse_price(",250,000"), None);
+
+        // The real trunk dialog with "12" of its "12,500" painted out: no price (it read as
+        // 500 when every leading mark was dropped), so nothing is bought on it.
+        let mut img = fixture("upgrade_trunk_big_hud_960x540");
+        let bg = img.px[460 * 960 + 570];
+        for y in 446..474 {
+            for x in 578..597 {
+                img.px[y * 960 + x] = bg;
+            }
+        }
+        let read = Library::get().read(&Canvas::with_hud(img, vision::HUD_SIZES[1]));
+        assert_eq!(read.upgrade, Some((Furniture::Storage, None)));
+    }
+
+    /// The shop with one bubble that isn't a customer (the shop's pet's) at (400, 150).
+    fn shop_with_pet() -> Reading {
+        Reading {
+            bubbles: vec![Bubble {
+                center: (400, 150),
+                tail: (400, 170),
+                kind: BubbleKind::Item,
+                yellow: false,
+                scale: 1.0,
+                score: 0.9,
+            }],
+            ..build_shop(30_000_000)
+        }
+    }
+
+    fn no_build() -> Settings {
+        Settings {
+            build_mode: coinkeeper::types::BuildMode::Off,
+            use_market: false,
+            ..Settings::default()
+        }
+    }
+
+    fn recenters(a: &Action) -> bool {
+        matches!(a, Action::Click { why, .. } if why.contains("counter"))
+    }
+
+    #[test]
+    fn a_pets_bubble_doesnt_keep_the_counter_in_view() {
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let mut b = build_brain(no_build());
+        // Its bubble is tapped like a customer's; the pet's screen opens and is left.
+        let (at, why) = clicked(b.decide(&shop_with_pet(), t0));
+        assert_eq!(at, (400, 150), "{why}");
+        b.clicked(at, t0);
+        let pet = Reading {
+            size: (600, 338),
+            pet: true,
+            buttons: vec![(Button::Back, (50, 300))],
+            ..Reading::default()
+        };
+        let (at, why) = clicked(b.decide(&pet, s(2)));
+        assert_eq!(at, (50, 300), "{why}");
+        b.clicked(at, s(2));
+        // From then on the shop shows only the pet's bubble: not served, and no customer for
+        // three minutes brings the counter back into view.
+        for n in (5..=175).step_by(5) {
+            let a = b.decide(&shop_with_pet(), s(n));
+            assert!(
+                !matches!(&a, Action::Click { at, .. } if *at == (400, 150)) && !recenters(&a),
+                "{n}: {a:?}"
+            );
+        }
+        let a = b.decide(&shop_with_pet(), s(181));
+        assert!(recenters(&a), "{a:?}");
+    }
+
+    #[test]
+    fn time_away_from_the_shop_doesnt_count_as_the_counter_lost() {
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let quiet = build_shop(30_000_000);
+        let mut b = build_brain(no_build());
+        // Two minutes of an empty shop, then five minutes away (the city, the market)...
+        for n in (0..=120).step_by(5) {
+            assert!(!recenters(&b.decide(&quiet, s(n))));
+        }
+        // ...and back: no re-centring straight away, only once the shop itself has shown no
+        // customer for three minutes in all.
+        for n in (430..=485).step_by(5) {
+            let a = b.decide(&quiet, s(n));
+            assert!(!recenters(&a), "{n}: {a:?}");
+        }
+        assert!(recenters(&b.decide(&quiet, s(491))));
+        // A customer seen meanwhile restarts the count.
+        let mut b = build_brain(no_build());
+        let with_customer = Reading {
+            bubbles: vec![Bubble {
+                center: (200, 150),
+                tail: (200, 170),
+                kind: BubbleKind::Item,
+                yellow: false,
+                scale: 1.0,
+                score: 0.9,
+            }],
+            ..quiet.clone()
+        };
+        for n in (0..=120).step_by(5) {
+            b.decide(&quiet, s(n));
+        }
+        clicked(b.decide(&with_customer, s(125)));
+        for n in (130..=300).step_by(5) {
+            let a = b.decide(&quiet, s(n));
+            assert!(!recenters(&a), "{n}: {a:?}");
+        }
+    }
+
+    /// Drives `b` through `shop`, read every 5 s from `from` to `to` seconds after `t0`, through
+    /// each re-centring (Design, then Done): when each one started.
+    fn recentre_times(b: &mut Brain, shop: &Reading, t0: Instant, from: u64, to: u64) -> Vec<u64> {
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let design = Reading {
+            size: (600, 338),
+            buttons: vec![
+                (Button::EditShop, (566, 313)),
+                (Button::DesignDone, (301, 304)),
+            ],
+            ..Reading::default()
+        };
+        let mut times = Vec::new();
+        for n in (from..=to).step_by(5) {
+            let a = b.decide(shop, s(n));
+            if recenters(&a) {
+                times.push(n);
+                let (at, _) = clicked(a);
+                b.clicked(at, s(n));
+                let (at, why) = clicked(b.decide(&design, s(n + 2)));
+                assert_eq!(at, (301, 304), "{why}");
+                b.clicked(at, s(n + 2));
+            }
+        }
+        times
+    }
+
+    #[test]
+    fn a_quiet_shop_is_recentred_less_and_less_often() {
+        // Live in v0.4.1 the shop was just quiet, and Design, Done ran every 3 minutes. Each
+        // re-centring no customer follows doubles the wait for the next: 3, 6, then 12
+        // minutes at most.
+        let t0 = Instant::now();
+        let quiet = build_shop(30_000_000);
+        let mut b = build_brain(no_build());
+        assert_eq!(
+            recentre_times(&mut b, &quiet, t0, 0, 2_700),
+            [180, 540, 1_260, 1_980, 2_700]
+        );
+        // A customer shows: back to 3 minutes.
+        let with_customer = Reading {
+            bubbles: vec![Bubble {
+                center: (200, 150),
+                tail: (200, 170),
+                kind: BubbleKind::Item,
+                yellow: false,
+                scale: 1.0,
+                score: 0.9,
+            }],
+            ..quiet.clone()
+        };
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let (at, why) = clicked(b.decide(&with_customer, s(2_800)));
+        assert!(why.contains("customer"), "{why}");
+        b.clicked(at, s(2_800));
+        assert_eq!(
+            recentre_times(&mut b, &quiet, t0, 2_805, 3_700),
+            [2_980, 3_340]
+        );
+        // A restarted game starts afresh too.
+        recentre_times(&mut b, &quiet, t0, 3_705, 4_000);
+        b.restarted(s(4_000));
+        assert_eq!(recentre_times(&mut b, &quiet, t0, 4_005, 4_200), [4_185]);
+    }
+
+    #[test]
+    fn a_look_goes_on_past_an_arrow_not_yet_pressed_or_not_yet_turned() {
+        let t0 = Instant::now();
+        let ms = |t: Instant, n: u64| t + Duration::from_millis(n);
+        let arrow = (243, 171);
+        let close = (571, 58);
+        // Trunks it won't buy (over 10% of the gold), all different.
+        let trunk = upgrade_dialog(Furniture::Storage, 12_500, 100_000);
+        let other = upgrade_dialog(Furniture::Storage, 40_000, 100_000);
+        let start = || {
+            let mut b = build_brain(upgrades_only());
+            let t = to_upgrade_dialog(&mut b, t0);
+            trust_gold(&mut b, 100_000);
+            (b, t)
+        };
+        // The arrow decided on but not pressed (the mouse was busy): decided on again, not
+        // taken for the arrow having come back round.
+        let (mut b, t) = start();
+        let (at, _) = clicked(b.decide(&trunk, t));
+        assert_eq!(at, arrow);
+        b.click_failed();
+        let (at, why) = clicked(b.decide(&trunk, ms(t, 1_000)));
+        assert_eq!(at, arrow, "{why}");
+        // Held back (the spot changed under it): waited for, then pressed.
+        let (mut b, t) = start();
+        let (at, _) = clicked(b.decide(&trunk, t));
+        b.held(at, t);
+        let a = b.decide(&trunk, ms(t, 1_000));
+        assert!(matches!(a, Action::Wait(_)), "{a:?}");
+        let (at, why) = clicked(b.decide(&trunk, ms(t, 7_000)));
+        assert_eq!(at, arrow, "{why}");
+        // Pressed, the dialog not turned yet: a moment's wait, then on with the next piece.
+        let (mut b, t) = start();
+        let (at, _) = clicked(b.decide(&trunk, t));
+        b.clicked(at, t);
+        let a = b.decide(&trunk, ms(t, 500));
+        assert!(matches!(a, Action::Wait(_)), "{a:?}");
+        b.reacted(at);
+        let (at, why) = clicked(b.decide(&other, ms(t, 1_200)));
+        assert_eq!(at, arrow, "{why}");
+        b.clicked(at, ms(t, 1_200));
+        b.reacted(at);
+        // The first one again: round the kind, the look over.
+        let (at, why) = clicked(b.decide(&trunk, ms(t, 4_000)));
+        assert_eq!(at, close, "{why}");
+    }
+
+    #[test]
+    fn passes_over_a_stack_one_offer_cant_make_worth_listing() {
+        let t0 = Instant::now();
+        let s = |ms: u64| t0 + Duration::from_millis(ms);
+        // The picker as read, with one more card: 30 of an item worth 2,000 (29 spare, 58,000
+        // gold), under the Studded Armor's 20 spare at 3,150 (63,000), so the armor is picked.
+        let mut picker = big("offer_picker_big_hud_960x540");
+        let armor = *picker
+            .offer_cards
+            .iter()
+            .find(|c| c.value == Some(3_150))
+            .expect("the Studded Armor");
+        let helms = vision::OfferCard {
+            at: (100, 150),
+            count: Some(30),
+            value: Some(2_000),
+        };
+        picker.offer_cards.push(helms);
+        let create = big("create_listing_big_hud_960x540");
+        let quantity = big("offer_quantity_max_big_hud_960x540");
+        let mut b = real_brain(Settings {
+            market_min_listing: 30_000,
+            ..Settings::default()
+        });
+        clicked(b.decide(&listings(), s(0)));
+        clicked(b.decide(&create, s(2_000)));
+        let (at, why) = clicked(b.decide(&picker, s(4_000)));
+        assert_eq!(at, armor.at, "{why}");
+        clicked(b.decide(&big("offer_quantity_big_hud_960x540"), s(6_000)));
+        // The game takes 6 of it in one offer (22,110 gold after tax): closed.
+        let (at, why) = clicked(b.decide(&quantity, s(7_000)));
+        assert_eq!(Some(at), quantity.button(Button::Close), "{why}");
+        // The next visit: the helms (29 at 2,340 after tax: 67,860), not the armor again.
+        let later = 7_000 + 16 * 60 * 1_000;
+        let (at, why) = clicked(b.decide(&listings(), s(later)));
+        assert_eq!(Some(at), listings().button(Button::MarketSlot), "{why}");
+        clicked(b.decide(&create, s(later + 2_000)));
+        let (at, why) = clicked(b.decide(&picker, s(later + 4_000)));
+        assert_eq!(at, helms.at, "{why}");
+    }
+
+    #[test]
+    fn an_offer_paid_in_gems_is_no_gold_missed() {
+        // The "x18k" card with its gold coin turned to a gem: no gold, and none missed.
+        let mut img = fixture("market_collect_big_hud_960x540");
+        for y in 328..372 {
+            for x in 262..378 {
+                let p = &mut img.px[y * 960 + x];
+                let [r, g, b] = p.map(i32::from);
+                if r > 190 && g > 80 && r - b > 120 {
+                    *p = [60, 160, 230];
+                }
+            }
+        }
+        let r = Library::get().read(&Canvas::with_hud(img, vision::HUD_SIZES[1]));
+        assert!(r.button(Button::CollectMarket).is_some());
+        assert_eq!((r.trade_gold, r.trade_unread), (None, false));
+        // Pictures of trades whose gold didn't read: one now and then, not one per card.
+        use coinkeeper::bot::{TRADE_PICTURE_EVERY, Throttle};
+        let t0 = Instant::now();
+        let mut pictures = Throttle::new(TRADE_PICTURE_EVERY);
+        assert!(pictures.ready(t0));
+        assert!(!pictures.ready(t0 + Duration::from_secs(60)));
+        assert!(!pictures.ready(t0 + TRADE_PICTURE_EVERY - Duration::from_secs(1)));
+        assert!(pictures.ready(t0 + TRADE_PICTURE_EVERY));
+        assert!(!pictures.ready(t0 + TRADE_PICTURE_EVERY + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn only_a_finished_tag_is_taken_for_complete() {
+        // The finished expansion's tag (green bar 473,206 71x14 at 960x540) is one...
+        let tag = fixture("camera_off_counter_big_hud_960x540");
+        assert_eq!(vision::complete_bars(&tag).len(), 1);
+        let green = |p: [u8; 3]| {
+            let [r, g, b] = p.map(i32::from);
+            g > 170 && g > r + 80 && g > b + 80
+        };
+        let white = |p: [u8; 3]| {
+            let (lo, hi) = (*p.iter().min().unwrap(), *p.iter().max().unwrap());
+            lo >= 165 && hi - lo <= 90
+        };
+        // ...but not one still filling: the last 20 px of the bar its dark, empty track.
+        let mut filling = tag.clone();
+        for y in 200..224 {
+            for x in 524..546 {
+                if green(filling.px[y * 960 + x]) {
+                    filling.px[y * 960 + x] = [55, 45, 40];
+                }
+            }
+        }
+        assert!(vision::complete_bars(&filling).is_empty());
+        // Nor one with no "COMPLETE" over it, a timer across its middle instead.
+        let mut timer = tag.clone();
+        for y in 190..222 {
+            for x in 470..548 {
+                if white(timer.px[y * 960 + x]) && !(x >= 540 && y >= 205) {
+                    timer.px[y * 960 + x] = if y >= 207 {
+                        [60, 225, 90]
+                    } else {
+                        [120, 90, 60]
+                    };
+                }
+            }
+        }
+        for y in 210..218 {
+            for x in 492..522 {
+                timer.px[y * 960 + x] = [250; 3];
+            }
+        }
+        assert!(vision::complete_bars(&timer).is_empty());
+    }
+
+    #[test]
+    fn an_upgrade_still_going_is_no_complete_tag_to_tap() {
+        // Live: a piece's upgrade with "2h 59m" to go (its tag: green arrow, timer) over the
+        // shop at 1600x900, the HUD large. Read at either HUD size, nothing is taken for a
+        // "COMPLETE".
+        let img = fixture("upgrade_in_progress_big_hud_960x540");
+        assert!(vision::complete_bars(&img).is_empty());
+        for hud in vision::HUD_SIZES {
+            let r = Library::get().read(&Canvas::with_hud(img.clone(), hud));
+            assert!(r.shop || hud < 1.5, "{hud}: {:?}", r.seen);
+            assert!(
+                r.button(Button::FurnitureComplete).is_none(),
+                "{hud}: {:?}",
+                r.buttons
+            );
+            // Nor is the tag (about 615..695, 205..230 at 1600x900) tapped as anything else.
+            let t0 = Instant::now();
+            let mut b = build_brain(no_build());
+            for n in 0..5 {
+                if let Action::Click { at, why, .. } = b.decide(&r, t0 + Duration::from_secs(n)) {
+                    let p = px_of(&r, at);
+                    assert!(
+                        !((590..=720).contains(&p.0) && (180..=250).contains(&p.1)),
+                        "{hud}: {why} at {p:?}"
+                    );
+                    b.clicked(at, t0 + Duration::from_secs(n));
+                }
+            }
+        }
     }
 }
 

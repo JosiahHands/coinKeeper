@@ -119,6 +119,32 @@ const MEMORY_NOTE_EVERY: Duration = Duration::from_secs(60 * 60);
 /// Pictures of unrecognized screens kept, and at most one saved per this long.
 const RECORD_SCREENS: usize = 30;
 const RECORD_SCREEN_EVERY: Duration = Duration::from_secs(60);
+/// At most one picture of a finished trade whose gold didn't read per this long.
+pub const TRADE_PICTURE_EVERY: Duration = Duration::from_secs(30 * 60);
+
+/// Something done at most once every so often (a picture kept).
+#[derive(Clone, Copy, Debug)]
+pub struct Throttle {
+    every: Duration,
+    last: Option<Instant>,
+}
+
+impl Throttle {
+    pub fn new(every: Duration) -> Self {
+        Self { every, last: None }
+    }
+
+    /// Whether it may be done at `now`; if so it counts as done then.
+    pub fn ready(&mut self, now: Instant) -> bool {
+        let ready = self
+            .last
+            .is_none_or(|t| now.duration_since(t) >= self.every);
+        if ready {
+            self.last = Some(now);
+        }
+        ready
+    }
+}
 
 /// Seconds since 1970 as "YYYY-MM-DD HH:MM:SS" (UTC).
 fn utc_stamp(secs: u64) -> String {
@@ -319,8 +345,9 @@ impl Ctl {
         }
     }
 
-    /// Keep a picture of `frame` (a screen the bot didn't recognize, or the game looking
-    /// stuck) in `screens/`, the newest [`RECORD_SCREENS`] only; logged by name.
+    /// Keep a picture of `frame` (a screen the bot didn't recognize, the game looking stuck,
+    /// a finished trade whose gold didn't read) in `screens/`, the newest [`RECORD_SCREENS`]
+    /// only; logged by name.
     fn record_screen(&self, frame: &Frame, why: &str) {
         let Some(dir) = &self.shared.record else {
             return;
@@ -689,6 +716,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
     // The shop has been seen at that size (only the shop at another size switches then).
     let mut hud_sure = false;
     let mut last_record: Option<Instant> = None;
+    let mut trade_pictures = Throttle::new(TRADE_PICTURE_EVERY);
     let mut circles = Circles::new();
     let mut restarts = Restarts::default();
     // The last energy read, and when (see `ENERGY_FRESH`).
@@ -993,6 +1021,16 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                     // A screen nothing is known on: keep a picture, to teach the bot it later.
                     last_record = Some(Instant::now());
                     ctl.record_screen(&frame, "unknown");
+                }
+                if intent == Intent::Collect
+                    && reading.trade_unread
+                    && trade_pictures.ready(Instant::now())
+                {
+                    // A finished offer whose gold didn't read (so "Gold from market" misses
+                    // it): keep a picture of its card, to teach the bot to read it (now and
+                    // then: one card that never reads would otherwise fill `screens/`).
+                    ctl.log("Couldn't read the gold on this finished trade; saving a picture");
+                    ctl.record_screen(&frame, "trade-gold");
                 }
                 ctl.set(BotStatus::Running(why.clone()));
                 // Click no faster than a person would, with a little randomness.
@@ -2108,6 +2146,27 @@ const RESTART_CRAFT: &[Step] = &[
 /// new quests started and the market visited (see [`Brain::in_city`]).
 const GO_TO_CITY: &[Step] = &[step(Button::City, Intent::Navigate)];
 
+/// Bring the counter back into view: design mode and straight out again ("Done" always leaves
+/// the camera on the counter). A tap on the shop floor (looking for furniture, onto a finished
+/// expansion's "COMPLETE") can leave the camera elsewhere, and customers then queue out of
+/// sight: once a live session lost 45 minutes of sales so.
+const RECENTER: &[Step] = &[
+    step(Button::Design, Intent::Navigate),
+    step(Button::DesignDone, Intent::Close),
+];
+
+/// The shop has shown no customer this long: the counter is taken to be out of view (they
+/// come every few seconds to it), and brought back ([`RECENTER`]). If still none shows, the
+/// shop is more likely just quiet: the wait for the next doubles each time, up to
+/// [`COUNTER_LOST_MAX`] (a live session re-centred every 3 minutes for 20 minutes of an empty
+/// shop), and is back to this once a customer shows.
+const COUNTER_LOST_AFTER: Duration = Duration::from_secs(3 * 60);
+/// The longest wait between two re-centrings while no customer shows (3, 6, then 12 minutes).
+const COUNTER_LOST_MAX: Duration = Duration::from_secs(12 * 60);
+/// A gap this long between two looks at the shop view was time spent elsewhere (see
+/// [`Brain::shop_view`]); the shop is otherwise read about every second.
+const SHOP_AWAY: Duration = Duration::from_secs(15);
+
 /// From the city: into the market, collecting every finished trade. The bot then puts an
 /// item up for sale if a trade slot is free ([`LIST_OFFER`]) and closes the market.
 const VISIT_MARKET: &[Step] = &[
@@ -2140,6 +2199,9 @@ const LIST_OFFER: &[Step] = &[
 /// Put up at most this many offers on one visit to the market (one per free slot; this only
 /// stops a loop).
 const LISTINGS_PER_VISIT: u32 = 12;
+/// How long the most the game takes of an item in one offer is remembered (see
+/// `Brain::offer_caps`): it can grow with the shop.
+const OFFER_CAP_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 /// Give up on a new offer that isn't confirmed this long after its slot was tapped.
 const LISTING_MAX: Duration = Duration::from_secs(3 * 60);
 /// After an arrow press, wait this long for the number to change before pressing again; one
@@ -2250,11 +2312,6 @@ const CHECK_GOALS: &[Step] = &[
 
 // ---- Building: furniture upgrades and shop expansions (see `Brain::build`) ----
 
-/// Look for furniture to upgrade this often, and this long after starting an upgrade (the
-/// game upgrades one piece at a time; one still going says so and is left to finish).
-const UPGRADE_EVERY: Duration = Duration::from_secs(10 * 60);
-/// After a look that found nothing to upgrade, or an upgrade still going.
-const UPGRADE_RETRY: Duration = Duration::from_secs(30 * 60);
 /// Look into expanding the shop this often (an expansion takes most of a day).
 const EXPAND_EVERY: Duration = Duration::from_secs(2 * 60 * 60);
 /// A look for something to build gives up after this long.
@@ -2262,7 +2319,10 @@ const BUILD_TRIP_MAX: Duration = Duration::from_secs(2 * 60);
 /// Taps on the shop floor to find a piece of furniture, and the wait after each for its bar.
 const PROBES_MAX: u32 = 6;
 const PROBE_WAIT: Duration = Duration::from_millis(1500);
-/// Pieces looked at in one upgrade dialog (its arrow goes round the pieces of one kind).
+/// After the upgrade dialog's arrow is pressed, the next piece shows within this long.
+const UPGRADE_PAGE_WAIT: Duration = Duration::from_millis(1500);
+/// Pieces looked at in one upgrade dialog (its arrow goes round the pieces of one kind). A
+/// look ends sooner once the arrow shows a piece it already showed (see [`Brain::build`]).
 const UPGRADE_LOOKS_MAX: u32 = 30;
 /// Where furniture usually stands in the shop view, as fractions of the window (the walls'
 /// shelves, tables and trunks, away from the HUD), tried after spots that worked before.
@@ -2296,6 +2356,19 @@ struct BuildTrip {
     probe: Option<((u32, u32), Instant)>,
     /// Pieces looked at in the upgrade dialog.
     looked: u32,
+    /// The dialog's arrow pressed for the next piece (see [`Paging`]).
+    paging: Option<Paging>,
+}
+
+/// The upgrade dialog's arrow, decided on while it showed the piece `from` (kind and price).
+/// That piece counts as looked at once the press is sent ([`Brain::clicked`]); the next
+/// piece is judged only once the dialog shows another, or after [`UPGRADE_PAGE_WAIT`]
+/// (identical pieces page by without the screen changing).
+#[derive(Clone, Copy, Debug)]
+struct Paging {
+    from: (Furniture, Option<u64>),
+    at: (u32, u32),
+    sent: Option<Instant>,
 }
 
 /// A build the brain decided to pay for: what, its price, and the gold it saw on hand. The
@@ -2457,6 +2530,23 @@ pub struct Brain {
     upgrade_next: Option<Instant>,
     expand_next: Option<Instant>,
     furniture_at: Vec<((u32, u32), Furniture)>,
+    /// The pieces the upgrade dialog showed on this look (kind and price), to stop once its
+    /// arrow comes back round to one of them.
+    upgrade_seen: Vec<(Furniture, Option<u64>)>,
+    /// When a customer was last seen (waiting in the shop, or at the counter's sell dialog),
+    /// or the counter last brought back into view ([`RECENTER`]); moved on by the time spent
+    /// away from the shop view since (see [`Brain::shop_view`]), so only time spent looking at
+    /// the shop counts.
+    customer_seen: Option<Instant>,
+    /// How long the shop may show no customer before the counter is brought back into view:
+    /// [`COUNTER_LOST_AFTER`], doubled (up to [`COUNTER_LOST_MAX`]) by every re-centring that
+    /// no customer has followed yet.
+    counter_lost_after: Duration,
+    /// When the shop view was last decided on.
+    shop_last: Option<Instant>,
+    /// A tap may just have moved the camera (onto a "COMPLETE"): bring the counter back the
+    /// next time the shop shows no customer.
+    recenter_soon: bool,
     spending: Option<Spend>,
     spent: Option<u64>,
     gold: GoldWatch,
@@ -2464,6 +2554,11 @@ pub struct Brain {
     /// that click is held back or not sent), offers still to put up this visit, and a look at
     /// the price of another trade slot (when it started; not before `slot_next` again).
     listing: Option<Listing>,
+    /// Items (by value) the game took fewer of in one offer than the shop could spare: the
+    /// most the quantity step allowed, and when that was learned. The picker counts no more
+    /// than that, so a stack that can't bring the minimum listing value in one offer isn't
+    /// picked again (and again) over one that can. Forgotten after [`OFFER_CAP_FOR`].
+    offer_caps: Vec<(u64, u64, Instant)>,
     listing_undo: Option<Option<Listing>>,
     listings_left: u32,
     slot_trip: Option<Instant>,
@@ -2544,10 +2639,16 @@ impl Brain {
             upgrade_next: None,
             expand_next: None,
             furniture_at: Vec::new(),
+            upgrade_seen: Vec::new(),
+            customer_seen: None,
+            counter_lost_after: COUNTER_LOST_AFTER,
+            shop_last: None,
+            recenter_soon: false,
             spending: None,
             spent: None,
             gold: GoldWatch::default(),
             listing: None,
+            offer_caps: Vec::new(),
             listing_undo: None,
             listings_left: LISTINGS_PER_VISIT,
             slot_trip: None,
@@ -2606,6 +2707,7 @@ impl Brain {
             self.listing = l;
         }
         self.unask_request();
+        self.unpage();
         self.tapped_bubble = None;
         self.decided = None;
         self.spending = None;
@@ -2621,6 +2723,7 @@ impl Brain {
         }
         // A request card held back is tried again (once its spot cooled).
         self.unask_request();
+        self.unpage();
         if let Some((t, before)) = self.armed.take() {
             // Not done after all: try again soon (once the spot cooled), not in minutes.
             *self.timer(t) = match t {
@@ -2650,6 +2753,16 @@ impl Brain {
     /// Record a click that was sent.
     pub fn clicked(&mut self, at: (u32, u32), now: Instant) {
         self.recent.push((at, now));
+        // The upgrade dialog's arrow: the piece it showed is now looked at.
+        if let Some(trip) = self.build.as_mut()
+            && let Some(p) = trip.paging.as_mut()
+            && p.at == at
+            && p.sent.is_none()
+        {
+            p.sent = Some(now);
+            trip.looked += 1;
+            self.upgrade_seen.push(p.from);
+        }
         // An arrow on the new offer's dialog: its wait for the number starts now.
         if let Some(p) = self.listing.as_mut().and_then(|l| l.press.as_mut())
             && p.at == at
@@ -2717,6 +2830,48 @@ impl Brain {
         }
     }
 
+    /// A customer showed: the camera is on the counter, and the shop isn't quiet.
+    fn counter_in_view(&mut self, now: Instant) {
+        self.customer_seen = Some(now);
+        self.recenter_soon = false;
+        self.counter_lost_after = COUNTER_LOST_AFTER;
+    }
+
+    /// The counter is being brought back into view ([`RECENTER`]) at `now`. If that was for
+    /// no customer showing (not for a tap that may have moved the camera), the next wait is
+    /// twice as long (up to [`COUNTER_LOST_MAX`]) until a customer shows.
+    fn recentering(&mut self, now: Instant) {
+        if !self.recenter_soon {
+            self.counter_lost_after = (self.counter_lost_after * 2).min(COUNTER_LOST_MAX);
+        }
+        self.customer_seen = Some(now);
+        self.recenter_soon = false;
+    }
+
+    /// The shop view is showing at `now`. A gap since it last showed of over [`SHOP_AWAY`]
+    /// was time spent elsewhere (the city, the market, a menu), when no customer could show:
+    /// it doesn't count towards the wait for a customer ([`COUNTER_LOST_AFTER`]). Back from a
+    /// long trip, the counter is taken to be out of view only if the shop then still shows no
+    /// customer for long enough.
+    fn shop_view(&mut self, now: Instant) {
+        if let (Some(last), Some(seen)) = (self.shop_last, self.customer_seen.as_mut()) {
+            let away = now.saturating_duration_since(last);
+            if away > SHOP_AWAY {
+                *seen += away;
+            }
+        }
+        self.shop_last = Some(now);
+    }
+
+    /// Whether bubble `b` may be a customer: not one that opened something else when tapped
+    /// lately (the shop's pet...).
+    fn maybe_customer(&self, b: &Bubble) -> bool {
+        !self
+            .not_customers
+            .iter()
+            .any(|&(p, _)| p.0.abs_diff(b.center.0) < 30 && p.1.abs_diff(b.center.1) < 30)
+    }
+
     /// The customer at the counter left (sold to, or turned away): forget what was learned
     /// about them.
     fn next_customer(&mut self) {
@@ -2738,11 +2893,17 @@ impl Brain {
         self.unknown_since = None;
         self.text_since = None;
         self.no_sell_since = None;
+        self.customer_seen = None;
+        self.counter_lost_after = COUNTER_LOST_AFTER;
     }
 
     /// The game was restarted: forget screen-specific memory.
     pub fn restarted(&mut self, _now: Instant) {
         self.errand = None;
+        // (A new game starts with the camera on the counter.)
+        self.customer_seen = None;
+        self.counter_lost_after = COUNTER_LOST_AFTER;
+        self.recenter_soon = false;
         self.unknown_since = None;
         self.text_since = None;
         self.no_sell_since = None;
@@ -2913,6 +3074,9 @@ impl Brain {
     /// What to do on the screen `r`, seen at `now`.
     pub fn decide(&mut self, r: &Reading, now: Instant) -> Action {
         self.judge(r, now);
+        if r.shop {
+            self.shop_view(now);
+        }
         self.blocked
             .retain(|&(_, t)| now.duration_since(t) < BLOCKED_FOR);
         let mut action = self.choose(r, now);
@@ -2952,6 +3116,15 @@ impl Brain {
             Action::Wait(_) => None,
         };
         action
+    }
+
+    /// The upgrade dialog's arrow decided on wasn't pressed: forget it.
+    fn unpage(&mut self) {
+        if let Some(trip) = self.build.as_mut()
+            && trip.paging.is_some_and(|p| p.sent.is_none())
+        {
+            trip.paging = None;
+        }
     }
 
     /// The request card the click decided on was for wasn't opened (that click wasn't sent).
@@ -3077,6 +3250,7 @@ impl Brain {
         if r.selling() {
             self.errand = None;
             self.tapped_bubble = None;
+            self.counter_in_view(now);
             return self.serve(r, now);
         }
         self.no_sell_since = None;
@@ -3106,7 +3280,7 @@ impl Brain {
             (Button::Continue, "Collecting a reward", Intent::Close),
             (
                 Button::FurnitureComplete,
-                "Collecting a finished furniture upgrade",
+                "Finishing a completed furniture upgrade or shop expansion",
                 Intent::Navigate,
             ),
             (
@@ -3118,6 +3292,8 @@ impl Brain {
             if let Some(at) = r.button(b)
                 && !self.cooling(at, now)
             {
+                // (Tapping it can take the camera to it, away from the counter.)
+                self.recenter_soon |= b == Button::FurnitureComplete;
                 return click(at, why, intent);
             }
         }
@@ -3158,23 +3334,24 @@ impl Brain {
                 .iter()
                 .filter(|b| b.kind != BubbleKind::Talk)
                 .collect();
+            self.not_customers
+                .retain(|&(_, t)| now.duration_since(t) < NOT_A_CUSTOMER_FOR);
+            // Only a customer shows the counter is in view, not a bubble known to be
+            // something else (the shop's pet), which can show with the counter out of view.
+            if waiting.iter().any(|b| self.maybe_customer(b)) {
+                self.counter_in_view(now);
+            } else {
+                self.customer_seen.get_or_insert(now);
+            }
             if !waiting.is_empty() && !(self.known)(Button::Sell) {
                 return Action::Wait(format!(
                     "{} customer(s) waiting; serving them needs sell-dialog templates",
                     waiting.len()
                 ));
             }
-            self.not_customers
-                .retain(|&(_, t)| now.duration_since(t) < NOT_A_CUSTOMER_FOR);
-            let customer = |b: &Bubble| {
-                !self
-                    .not_customers
-                    .iter()
-                    .any(|&(p, _)| p.0.abs_diff(b.center.0) < 30 && p.1.abs_diff(b.center.1) < 30)
-            };
             let mut customers: Vec<&Bubble> = waiting
                 .into_iter()
-                .filter(|b| !self.cooling(b.center, now) && customer(b))
+                .filter(|b| !self.cooling(b.center, now) && self.maybe_customer(b))
                 .collect();
             customers.sort_by_key(|b| std::cmp::Reverse(b.tail.0 + b.tail.1));
             if let Some(b) = customers.first() {
@@ -3183,8 +3360,29 @@ impl Brain {
                 return click(b.center, "Serving a customer", Intent::Customer);
             }
 
-            // 7. Nobody to serve: errands. Crafting only while the shop shows a free slot, so a
-            //    card tap never meets a full queue (which offers to buy a slot with gems).
+            // 7. Nobody to serve: errands. First, no customer for so long (or a tap that may
+            //    have moved the camera): bring the counter back into view.
+            let lost = self.recenter_soon
+                || self
+                    .customer_seen
+                    .is_some_and(|t| now.duration_since(t) >= self.counter_lost_after);
+            if lost
+                && self.build.is_none()
+                && r.button(Button::Design).is_some()
+                && self.can(RECENTER)
+            {
+                self.recentering(now);
+                self.start(
+                    "Bringing the counter back into view (Design, then Done)",
+                    RECENTER,
+                    now,
+                );
+                if let Some(a) = self.errand_step(r, now) {
+                    return a;
+                }
+            }
+            //    Crafting only while the shop shows a free slot, so a card tap never meets a
+            //    full queue (which offers to buy a slot with gems).
             let craft_due = r.craft_slot_free && self.craft_next.is_none_or(|t| now >= t);
             if craft_due && self.can(RESTART_CRAFT) {
                 self.arm(Timer::Craft, Some(now + CRAFT_RETRY));
@@ -3461,8 +3659,12 @@ impl Brain {
     /// The screens of a new offer the bot started (see [`LIST_OFFER`]), by what they read:
     /// - Create Listing: Create Offer (never a request).
     /// - The item picker: the card whose spare stack is worth most (value x how many, less
-    ///   [`Settings::market_keep`] kept for customers; see [`vision::OfferCard::worth`]).
-    /// - Quantity: "⏭" for the most the game allows, then "◀" until the stock kept is left.
+    ///   [`Settings::market_keep`] kept for customers, and no more than the game took of that
+    ///   item in one offer before: see `Brain::offer_caps`), of those that could bring
+    ///   [`Settings::market_min_listing`] after tax at all.
+    /// - Quantity: "⏭" for the most the game allows, then "◀" until the stock kept is left;
+    ///   that many at the markup must still bring the minimum listing value (checked again on
+    ///   the price set and on the summary).
     /// - Price: the price box must show the gold coin; "▶" until the price is the markup on the
     ///   base value ([`Settings::offer_price`]), never under the base value nor over
     ///   [`MARKUP_MAX_PCT`] of it. The base value must be the one the card showed.
@@ -3490,6 +3692,16 @@ impl Brain {
             return None;
         }
         let keep = self.settings.market_keep as u64;
+        // What a sale at `price` brings after tax; an offer of `q` that brings too little in
+        // all holds a trade slot for 12 hours for nothing much (see `Settings::listing_pays`).
+        let after_tax = |price: u64| price * (100 - OFFER_TAX_PCT) / 100;
+        let min = self.settings.market_min_listing;
+        let too_cheap = |q: u64, price: u64| {
+            format!(
+                "{q} at {price} gold would bring {} gold after tax, under the {min} minimum",
+                q.saturating_mul(after_tax(price))
+            )
+        };
         let wait = |why: &str| Some(Action::Wait(why.into()));
         // The offer as it stands, put back if the click decided on isn't sent.
         let undo = Some(Some(l));
@@ -3533,15 +3745,45 @@ impl Brain {
             );
         }
         if !r.offer_cards.is_empty() {
-            let best = r
+            self.offer_caps
+                .retain(|&(_, _, t)| now.duration_since(t) < OFFER_CAP_FOR);
+            // How many of the item on card `c` one offer can hold: every spare one, but no
+            // more than the game took of it before.
+            let most = |c: &vision::OfferCard| {
+                let spare = c.count?.checked_sub(keep).filter(|&n| n > 0)?;
+                let cap = self
+                    .offer_caps
+                    .iter()
+                    .find(|&&(v, _, _)| Some(v) == c.value)
+                    .map_or(u64::MAX, |&(_, n, _)| n);
+                Some(spare.min(cap))
+            };
+            let spare: Vec<_> = r
                 .offer_cards
                 .iter()
-                .filter_map(|c| Some((c.worth(keep)?, c)))
+                .filter_map(|c| Some((c.value?.saturating_mul(most(c)?), c)))
+                .collect();
+            // Worth a trade slot at the most it could bring: as many as one offer holds, at
+            // the markup, after tax.
+            let pays = |c: &vision::OfferCard| {
+                let (Some(n), Some(value)) = (most(c), c.value) else {
+                    return false;
+                };
+                let each = after_tax(self.settings.offer_price(value));
+                self.settings.listing_pays(each.saturating_mul(n))
+            };
+            let best = spare
+                .iter()
+                .filter(|(_, c)| pays(c))
                 .max_by_key(|(w, _)| *w);
-            let Some((worth, card)) = best else {
+            let Some(&(worth, card)) = best else {
                 return self.stop_listing(
                     now,
-                    "the shop has nothing to spare beyond what it keeps for customers",
+                    &if spare.is_empty() {
+                        "the shop has nothing to spare beyond what it keeps for customers".into()
+                    } else {
+                        format!("no spare stack would bring {min} gold after tax")
+                    },
                 );
             };
             let (Some(count), Some(value)) = (card.count, card.value) else {
@@ -3607,6 +3849,19 @@ impl Brain {
                     }
                     return press(self, l, Button::OfferLess, q, "Keeping some for customers");
                 }
+                if let Some((_, value)) = l.pick {
+                    let price = self.settings.offer_price(value);
+                    if !self
+                        .settings
+                        .listing_pays(q.saturating_mul(after_tax(price)))
+                    {
+                        // The most one offer of it can hold (the game's limit, or what the
+                        // shop spares): the picker passes it over next time.
+                        self.offer_caps.retain(|&(v, _, _)| v != value);
+                        self.offer_caps.push((value, q, now));
+                        return self.stop_listing(now, &too_cheap(q, price));
+                    }
+                }
                 l.qty = Some(q);
                 l.have = Some(have);
                 l.press = None;
@@ -3652,6 +3907,10 @@ impl Brain {
                 if p < base {
                     return self.stop_listing(now, "its price is under the item's base value");
                 }
+                let q = l.qty.unwrap_or(0);
+                if !self.settings.listing_pays(q.saturating_mul(after_tax(p))) {
+                    return self.stop_listing(now, &too_cheap(q, p));
+                }
                 l.price = Some(p);
                 l.press = None;
                 click(
@@ -3687,7 +3946,7 @@ impl Brain {
                     };
                     return press(self, l, b, h, "Offering it for 12 hours");
                 }
-                let after_tax = price * (100 - OFFER_TAX_PCT) / 100;
+                let after_tax = after_tax(price);
                 if form.info[1].is_some_and(|got| !about(got, after_tax)) {
                     return self
                         .stop_listing(now, "what comes in after tax doesn't match its price");
@@ -3716,9 +3975,12 @@ impl Brain {
                     self.listing = Some(l);
                     return wait("Reading the offer's summary");
                 };
-                let after_tax = price * (100 - OFFER_TAX_PCT) / 100;
+                let after_tax = after_tax(price);
                 if shown != q || !about(each, after_tax) || !form.gold || h != OFFER_HOURS {
                     return self.stop_listing(now, "its summary isn't what was set");
+                }
+                if !self.settings.listing_pays(q.saturating_mul(each)) {
+                    return self.stop_listing(now, &too_cheap(q, price));
                 }
                 // The stock kept for customers as it is now (the setting may have changed).
                 if q > have.saturating_sub(keep) {
@@ -3877,11 +4139,15 @@ impl Brain {
     /// spending limits): upgrade furniture and expand the shop.
     ///
     /// - Upgrades: the game upgrades one piece at a time, from the piece's own menu. Every
-    ///   [`UPGRADE_EVERY`] the bot taps the shop floor where furniture stands (spots that
-    ///   worked before first, then [`PROBE_SPOTS`]) until a piece's bar shows, opens its
-    ///   Upgrade, and reads the kind and gold price there. It upgrades a piece it wants, or
-    ///   steps on with the dialog's arrow (round the pieces of that kind); a kind it doesn't
-    ///   want at all is closed at once, and its spot skipped from then on.
+    ///   [`Settings::upgrade_every`] (hours: each tap can move the camera off the counter) the
+    ///   bot taps the shop floor where furniture stands (spots that worked before first, then
+    ///   [`PROBE_SPOTS`]) until a piece's bar shows, opens its Upgrade, and reads the kind and
+    ///   gold price there. It upgrades a piece it wants, or steps on with the dialog's arrow
+    ///   (round the pieces of that kind); a kind it doesn't want at all is closed at once, and
+    ///   its spot skipped from then on. The look ends once the arrow shows a piece already
+    ///   looked at: round the kind and back, or a piece just like one before it (same kind and
+    ///   price, so decided on the same way; identical trunks page by without the screen even
+    ///   changing).
     /// - Expansions: every [`EXPAND_EVERY`], Design, Edit Shop and a "+" plot ([`EXPAND_SHOP`]);
     ///   the "Expand Shop" dialog's gold Expand if the price is right.
     ///
@@ -3896,10 +4162,11 @@ impl Brain {
         {
             self.build = None;
         }
+        let every = self.settings.upgrade_every();
         // An upgrade still going: closed (step 8), tried again later.
         if r.upgrade_busy {
             self.build = None;
-            self.upgrade_next = Some(now + UPGRADE_RETRY);
+            self.upgrade_next = Some(now + every);
             return None;
         }
 
@@ -3907,6 +4174,26 @@ impl Brain {
         if let Some((kind, price)) = r.upgrade {
             let mut trip = self.build.filter(|t| !t.expand)?;
             let task = BuildTask::Upgrade(kind);
+            let piece = (kind, price);
+            // The arrow pressed a moment ago: the next piece may not show yet. (One decided on
+            // but never pressed is as if it hadn't been.)
+            if let Some(p) = trip.paging.take()
+                && let Some(sent) = p.sent
+                && p.from == piece
+                && now.duration_since(sent) < UPGRADE_PAGE_WAIT
+            {
+                trip.paging = Some(p);
+                self.build = Some(trip);
+                return Some(Action::Wait(
+                    "Looking at the next piece of furniture".into(),
+                ));
+            }
+            if trip.looked > 0 && self.upgrade_seen.contains(&piece) {
+                // The arrow came back to a piece already looked at: nothing new on this look.
+                self.build = None;
+                self.upgrade_next = Some(now + every);
+                return None;
+            }
             if let Some((spot, _)) = trip.probe.take() {
                 self.furniture_at.retain(|&(p, _)| !near(p, spot));
                 self.furniture_at.insert(0, (spot, kind));
@@ -3917,7 +4204,7 @@ impl Brain {
                 && !self.cooling(at, now)
             {
                 self.build = None;
-                self.arm(Timer::Upgrade, Some(now + UPGRADE_EVERY));
+                self.arm(Timer::Upgrade, Some(now + every));
                 self.spending = Some(Spend { task, price, gold });
                 return click(
                     at,
@@ -3936,7 +4223,12 @@ impl Brain {
                         "Looking at the next piece of furniture".into(),
                     ));
                 }
-                trip.looked += 1;
+                // (Looked at once the press is sent: see `Brain::clicked`.)
+                trip.paging = Some(Paging {
+                    from: piece,
+                    at,
+                    sent: None,
+                });
                 self.build = Some(trip);
                 return click(
                     at,
@@ -3945,7 +4237,7 @@ impl Brain {
                 );
             }
             self.build = None;
-            self.upgrade_next = Some(now + UPGRADE_RETRY);
+            self.upgrade_next = Some(now + every);
             return None;
         }
 
@@ -4014,18 +4306,21 @@ impl Brain {
                     probes: 0,
                     probe: None,
                     looked: 0,
+                    paging: None,
                 });
                 self.start("Looking into expanding the shop", EXPAND_SHOP, now);
                 return self.errand_step(r, now);
             }
             if upgrade_due && self.settings.build_may_upgrade() {
-                self.upgrade_next = Some(now + UPGRADE_RETRY);
+                self.upgrade_next = Some(now + every);
+                self.upgrade_seen.clear();
                 self.build = Some(BuildTrip {
                     expand: false,
                     since: now,
                     probes: 0,
                     probe: None,
                     looked: 0,
+                    paging: None,
                 });
             }
         }
@@ -5382,6 +5677,10 @@ pub mod vision {
         /// The gold on the finished trade that [`Button::CollectMarket`] collects ("x378",
         /// "x18k"), when it pays gold and reads clearly.
         pub trade_gold: Option<u64>,
+        /// That finished trade is an offer's paid in gold (its picture a gold coin; not a request
+        /// of the shop's own, which pays items, nor an offer paid in gems), yet its gold didn't
+        /// read: kept as a picture when it is collected (now and then), to learn from.
+        pub trade_unread: bool,
         /// Everything recognized, labelled, for the GUI's live view.
         pub seen: Vec<(String, Rect)>,
     }
@@ -6536,10 +6835,15 @@ pub mod vision {
                 r.buttons.push((Button::Complete, bar.center()));
                 r.seen.push(("Complete".into(), bar));
             }
-            // Building: a finished furniture upgrade's "COMPLETE" (in the shop), the upgrade
-            // and expansion dialogs' prices (the number under the gold button's label).
+            // Building: a finished furniture upgrade's or shop expansion's "COMPLETE" (in the
+            // shop: by its letters, or else by the shape of its green bar and arrow, which an
+            // expansion's tag, drawn at its own size, shows too), the upgrade and expansion
+            // dialogs' prices (the number under the gold button's label).
             if r.button(Button::City).is_some()
-                && let Some(bar) = complete.into_inner().flatten()
+                && let Some(bar) = complete
+                    .into_inner()
+                    .flatten()
+                    .or_else(|| complete_bars(world.image()).first().copied())
             {
                 let (x, y) = to_hud((bar.x, bar.y));
                 let bar = Rect::new(x, y, (bar.w as f32 / k) as u32, (bar.h as f32 / k) as u32);
@@ -6556,7 +6860,7 @@ pub mod vision {
                     label.w * 5 / 3,
                     label.h + 8,
                 );
-                parse_price(&self.text(c, row.clamp(c.size().0, c.size().1)))
+                parse_price(&self.price_text(c, row.clamp(c.size().0, c.size().1)))
             };
             if let Some(kind) = kind
                 && r.button(Button::UpgradeGold).is_some()
@@ -6576,8 +6880,7 @@ pub mod vision {
                     label.w * 5 / 3,
                     label.h + 8,
                 );
-                let text = self.text(c, row.clamp(c.size().0, c.size().1));
-                r.slot_price = parse_price(text.trim_start_matches(['.', ',']));
+                r.slot_price = parse_price(&self.price_text(c, row.clamp(c.size().0, c.size().1)));
             }
             // The new offer's dialog: its step and numbers, and (on the steps) the arrows by
             // the number, all placed from its Next (or the summary's Confirm).
@@ -6635,7 +6938,9 @@ pub mod vision {
                 r.request =
                     Some(fill_label.map_or_else(RequestDeal::default, |l| self.request_deal(c, l)));
             }
-            r.trade_gold = collect_label.and_then(|l| self.trade_gold(c, l));
+            if let Some((gold, unread)) = collect_label.map(|l| self.trade_gold(c, l)) {
+                (r.trade_gold, r.trade_unread) = (gold, unread);
+            }
             r.upgrade_busy = busy.into_inner().unwrap_or(false);
             r.upgrade_finished = finished.into_inner().unwrap_or(false);
             r.shop = r.button(Button::City).is_some() && r.button(Button::Craft).is_some();
@@ -6862,6 +7167,20 @@ pub mod vision {
             self.glyphs.read(&c.orig, c.to_orig(r))
         }
 
+        /// A gold price after its coin, in work-space rect `r`: [`Library::text`] from the
+        /// first character that isn't the coin's shine ([`coin_shine`]). Only the shine is
+        /// left out, by where it sits: a "," or "." of the price itself is kept, so a price
+        /// that lost its first digits (",250,000" of "1,250,000", cut off) reads as no price.
+        fn price_text(&self, c: &Canvas, r: Rect) -> String {
+            let row = c.to_orig(r);
+            let parts = runs(&c.orig, row);
+            let Some(first) = parts.get(coin_shine(&parts)) else {
+                return String::new();
+            };
+            let price = Rect::new(first.x, row.y, row.x + row.w - first.x, row.h);
+            self.glyphs.read(&c.orig, price)
+        }
+
         /// Like [`Library::text`], with a space where a gap between characters is a word's
         /// ("12 Hours"), for [`parse_number`].
         fn words(&self, c: &Canvas, r: Rect) -> String {
@@ -6930,9 +7249,13 @@ pub mod vision {
             }
         }
 
-        /// The gold a finished trade's card pays ("x378" over "COLLECT!", `label` as matched),
-        /// if its picture is a gold coin (a finished request of the shop's own pays items).
-        fn trade_gold(&self, c: &Canvas, label: Rect) -> Option<u64> {
+        /// A finished trade's card ("x378" over "COLLECT!", `label` as matched): the gold it
+        /// pays, if its picture is a gold coin and the amount reads; and whether it is an
+        /// offer's card paid in gold whose amount didn't read. A finished request of the
+        /// shop's own (a cyan arrow by "Requests" where an offer's card has a green one by
+        /// "Offers") pays items, and an offer paid in gems shows no gold coin: neither is gold
+        /// missed.
+        fn trade_gold(&self, c: &Canvas, label: Rect) -> (Option<u64>, bool) {
             let k = label.w as f32 / 58.0;
             let at = |dx: f32, dy: f32, w: f32, h: f32| {
                 Rect::new(
@@ -6943,29 +7266,42 @@ pub mod vision {
                 )
                 .clamp(c.size().0, c.size().1)
             };
-            let coin = at(12.0, -44.0, 24.0, 14.0);
             let img = c.image();
-            let gold = (coin.y..coin.y + coin.h)
-                .flat_map(|y| (coin.x..coin.x + coin.w).map(move |x| (x, y)))
-                .filter(|&(x, y)| {
-                    let [r, g, b] = img.get(x, y).map(i32::from);
-                    r > 200 && g > 120 && b < 100 && r - b > 120
-                })
-                .count();
-            if gold * 3 < (coin.w * coin.h) as usize {
-                return None;
-            }
-            // The amount starts at the first character as tall as the rest, after the shorter
-            // "x" (which, drawn small, can come apart in two).
-            let row = c.to_orig(at(22.0, -26.0, 34.0, 17.0));
+            let count = |r: Rect, f: fn(i32, i32, i32) -> bool| {
+                (r.y..r.y + r.h)
+                    .flat_map(|y| (r.x..r.x + r.w).map(move |x| (x, y)))
+                    .filter(|&(x, y)| {
+                        let [r, g, b] = img.get(x, y).map(i32::from);
+                        f(r, g, b)
+                    })
+                    .count()
+            };
+            let request = count(at(8.0, -8.0, 14.0, 10.0), |r, _, b| b > 170 && r < 120) >= 4;
+            let coin = at(12.0, -44.0, 24.0, 14.0);
+            let gold = count(coin, |r, g, b| r > 200 && g > 120 && b < 100 && r - b > 120);
+            let paid_in_gold = gold * 3 >= (coin.w * coin.h) as usize;
+            let amount = paid_in_gold
+                .then(|| self.trade_amount(c, at(4.0, -26.0, 52.0, 17.0)))
+                .flatten();
+            (amount, paid_in_gold && amount.is_none() && !request)
+        }
+
+        /// The amount in a finished trade's row `row` (work space): "x378", "x18k", "x18.8k".
+        /// It is printed flush right, so the row reaches well left of where a short one
+        /// starts. The amount starts at the first character as tall as the rest, right after
+        /// the shorter "x" sitting on the same line (which, drawn small, can come apart in
+        /// two); without that "x" (cut off, or something else there) it is nothing.
+        fn trade_amount(&self, c: &Canvas, row: Rect) -> Option<u64> {
+            let row = c.to_orig(row);
             let parts = runs(&c.orig, row);
             let tallest = parts.iter().map(|p| p.h).max()?;
             let first = parts.iter().position(|p| p.h * 5 >= tallest * 4)?;
-            if first == 0 {
+            let (x, digit) = (parts.get(first.checked_sub(1)?)?, parts[first]);
+            let bottom = |p: &Rect| p.y + p.h;
+            if x.y <= digit.y || bottom(x).abs_diff(bottom(&digit)) * 4 > tallest {
                 return None;
             }
-            let x0 = parts[first].x;
-            let amount = Rect::new(x0, row.y, row.x + row.w - x0, row.h);
+            let amount = Rect::new(digit.x, row.y, row.x + row.w - digit.x, row.h);
             parse_trade(&format!("x{}", self.trade_glyphs.read(&c.orig, amount)))
         }
 
@@ -7300,26 +7636,69 @@ pub mod vision {
     /// The green "COMPLETE" bars over city buildings whose upgrade is done, top to bottom. Each
     /// is a long bright-green bar with the up arrow just left of it, sticking out above (the
     /// white "COMPLETE" over it lets different scenery show through, so a template matches
-    /// some bars badly; this shape doesn't vary). Only meaningful on the city view.
+    /// some bars badly; this shape doesn't vary). Only meaningful on the city view, and in the
+    /// shop, where a finished expansion's tag is the same shape drawn at the camera's zoom (its
+    /// arrow up to about twice the bar's height: 24x25 over a 71x14 bar at 960x540). Only a
+    /// bar that is a finished one's tag ([`complete_tag`]): an upgrade or expansion still
+    /// going may show a green bar and arrow too.
     pub fn complete_bars(img: &Image) -> Vec<Rect> {
         let area = Rect::new(0, 0, img.w, img.h.saturating_sub(70));
         let found = blobs(img, area, 30, is_bar_green);
         let mut bars: Vec<Rect> = found
             .iter()
-            .filter(|b| (45..=85).contains(&b.w) && (9..=19).contains(&b.h))
+            .filter(|b| {
+                // (Bigger than the city's own, only as long as a bar.)
+                (45..=140).contains(&b.w)
+                    && (9..=28).contains(&b.h)
+                    && (b.h <= 19 || b.w >= b.h * 3)
+            })
             .filter(|bar| {
+                let side = 11..=bar.h * 2 + 6;
                 found.iter().any(|a| {
-                    (11..=24).contains(&a.w)
-                        && (11..=24).contains(&a.h)
+                    side.contains(&a.w)
+                        && side.contains(&a.h)
                         && (a.x + a.w).abs_diff(bar.x) <= 6
                         && a.y < bar.y
-                        && bar.y - a.y <= 12
+                        && bar.y - a.y <= bar.h.max(12)
                 })
             })
+            .filter(|bar| complete_tag(img, **bar))
             .copied()
             .collect();
         bars.sort_by_key(|b| (b.y, b.x));
         bars
+    }
+
+    /// Whether the green bar `bar` (as [`complete_bars`] found it) is a "COMPLETE" tag, by
+    /// what only that tag has. No picture of an upgrade or expansion still going was to hand,
+    /// so this asks for every trait of the finished tag rather than ruling out a known other:
+    /// - "COMPLETE" itself: white letters straddling the bar's top edge, along much of it
+    ///   (over 3/10 of its width just above the bar and over 1/3 in its top half; 37% and
+    ///   41% at the least on the 10 real tags, at full size and as the bot reads them
+    ///   scaled), and none in its bottom third (where a timer or count centred on a bar would
+    ///   reach).
+    /// - A full bar: the green runs right up to the tag's cream frame (within 3 px of it on
+    ///   every real one; the cream blends to about (190, 170, 120) when scaled down). A bar
+    ///   still filling ends in its empty track instead.
+    pub fn complete_tag(img: &Image, bar: Rect) -> bool {
+        let letters = |y0: u32, y1: u32| {
+            (bar.x..(bar.x + bar.w).min(img.w))
+                .filter(|&x| (y0..y1.min(img.h)).any(|y| is_text(img.get(x, y))))
+                .count() as u32
+        };
+        let above = letters(bar.y.saturating_sub(bar.h / 3), bar.y);
+        let top = letters(bar.y, bar.y + bar.h / 2);
+        let bottom = letters(bar.y + bar.h * 2 / 3, bar.y + bar.h);
+        let cream = |[r, g, b]: [u8; 3]| {
+            let (r, g, b) = (r as i32, g as i32, b as i32);
+            r >= 185 && g >= 160 && (100..=210).contains(&b) && r >= g && r - b >= 40
+        };
+        let mid = bar.y + bar.h / 2;
+        let end = bar.x + bar.w;
+        let full = (mid.saturating_sub(1)..=mid + 1).any(|y| {
+            (end..end + 4.max(bar.h / 3)).any(|x| x < img.w && y < img.h && cream(img.get(x, y)))
+        });
+        above * 10 > bar.w * 3 && top * 3 > bar.w && bottom * 10 <= bar.w && full
     }
 
     /// A yellow count badge at the top right of a bottom-bar button matched at `button` (a
@@ -7456,6 +7835,28 @@ pub mod vision {
             }
         }
         out
+    }
+
+    /// How many of `parts` (a price's [`runs`], left to right) are the shine on the gold coin
+    /// before it, not characters of the price. The shine is a small mark (under half the
+    /// digits' height) left of the first digit that sits up high (its bottom above the
+    /// digits' middle) or well clear of it (over a word's gap: 19 px before "12,500" at
+    /// 960x540, where a digit's neighbours are 3 px away). A "," or "." of the price sits on
+    /// its baseline right by its digits, so it is never taken for shine: read, it makes a
+    /// price that lost its first digits (",250,000") nothing rather than 250,000.
+    pub fn coin_shine(parts: &[Rect]) -> usize {
+        let tallest = parts.iter().map(|p| p.h).max().unwrap_or(0);
+        let Some(digit) = parts.iter().find(|p| p.h * 2 >= tallest) else {
+            return 0;
+        };
+        parts
+            .iter()
+            .take_while(|m| {
+                let high = m.y + m.h <= digit.y + tallest / 2;
+                let clear = digit.x.saturating_sub(m.x + m.w) as f32 > tallest as f32 * WORD_GAP;
+                m.h * 2 < tallest && m.x < digit.x && (high || clear)
+            })
+            .count()
     }
 
     /// Split the text in `area` of `img` into one rect per character (left to right).
