@@ -2836,6 +2836,23 @@ mod bot {
             "{after:?}"
         );
 
+        // A click that wasn't sent (decided on, then held back) doesn't count towards a burst.
+        let mut b = brain_with(no_build(), ALL);
+        for n in 0..20u64 {
+            let now = s(n * 400);
+            let a = b.decide(&alone, now);
+            assert!(
+                matches!(
+                    a,
+                    Action::Click {
+                        intent: Intent::CollectCraft,
+                        ..
+                    }
+                ),
+                "unsent {n}: {a:?}"
+            );
+        }
+
         // Finished crafts that are collected (each slot then busy again) are never held back.
         let mut b = brain_with(no_build(), ALL);
         for n in 0..12u64 {
@@ -2847,6 +2864,52 @@ mod bot {
             );
             b.decide(&alone, now + Duration::from_secs(1));
         }
+    }
+
+    #[test]
+    fn a_furniture_upgrade_with_no_room_isnt_tapped_forever() {
+        // Live, v0.4.2: "COMPLETE" over an upgraded furniture, and every tap got "Not enough
+        // space to upgrade. Please move the furniture and try again." and design mode, which the
+        // bot left: again every 1.5 s.
+        let complete = (780, 220);
+        let shop = Reading {
+            size: (960, 540),
+            shop: true,
+            buttons: vec![
+                (Button::City, (29, 507)),
+                (Button::Craft, (902, 508)),
+                (Button::FurnitureComplete, complete),
+            ],
+            ..Reading::default()
+        };
+        let design = Reading {
+            size: (960, 540),
+            buttons: vec![(Button::DesignDone, (880, 500))],
+            ..Reading::default()
+        };
+        let mut b = brain_with(no_build(), ALL);
+        let t0 = Instant::now();
+        let mut taps = 0;
+        for n in 0..40u64 {
+            let now = t0 + Duration::from_secs(n * 4);
+            let r = if n % 2 == 0 { &shop } else { &design };
+            if let Action::Click { at, .. } = b.decide(r, now) {
+                b.clicked(at, now);
+                b.reacted(at);
+                taps += usize::from(at == complete);
+            }
+        }
+        assert_eq!(taps, 3, "taps on a COMPLETE the game won't take");
+        assert!(
+            b.take_notes().iter().any(|n| n.contains("move furniture")),
+            "nothing tells the player what to do"
+        );
+        // Tried again half an hour on (the player may have made room).
+        let later = b.decide(&shop, t0 + Duration::from_secs(31 * 60));
+        assert!(
+            matches!(later, Action::Click { at, .. } if at == complete),
+            "{later:?}"
+        );
     }
 
     /// What the shipped templates make of `name`: where it clicks and what for.
