@@ -1482,6 +1482,12 @@ mod bot {
         ("city_dimming_960x540", 55155, 960, 540),
         // A dungeon reaching a new level after a quest: its Continue has no worker's badge above.
         ("dungeon_level_up_960x540", 55695, 960, 540),
+        // Live, v0.4.4 in testing: the King's customer, whose crown-token bubble opens "THE KING'S
+        // VAULTS" (real-money packs, the $29.99 one right where the bubble was), that store, and a
+        // worker's level up as captured live at 1600x900 (its Continue matched no button picture).
+        ("shop_kings_vault_bubble_big_hud_960x540", 56235, 960, 540),
+        ("kings_vaults_big_hud_960x540", 56775, 960, 540),
+        ("worker_level_up_live_big_hud_1600x900", 57315, 1600, 900),
         ("finish_first_big_hud_960x540", 52855, 960, 540),
         ("tutorial_1280x720", 9403, 1280, 720),
     ];
@@ -3093,6 +3099,28 @@ mod bot {
             b.take_notes().iter().any(|n| n.contains("move furniture")),
             "nothing tells the player what to do"
         );
+        // Nor when it stays put three taps at a time (each spot left alone in turn keeps its
+        // taps in the count of them all).
+        let mut b = brain_with(no_build(), ALL);
+        let mut taps = 0;
+        for n in 0..60u64 {
+            let now = t0 + Duration::from_secs(n * 4);
+            let spot = (100 + (n as u32 / 6 % 10) * 70, 200);
+            let r = if n % 2 == 0 {
+                shop(spot)
+            } else {
+                design.clone()
+            };
+            if let Action::Click { at, .. } = b.decide(&r, now) {
+                b.clicked(at, now);
+                b.reacted(at);
+                taps += usize::from(at == spot && n % 2 == 0);
+            }
+        }
+        assert!(
+            taps <= 6,
+            "{taps} taps on COMPLETEs the game won't take, three per spot"
+        );
     }
 
     #[test]
@@ -3372,14 +3400,14 @@ mod bot {
                 img.px[(y * 960 + x) as usize] = [0, 0, 0];
             }
         }
-        assert_eq!(vision::story_box(&img), Some((480, 270)));
+        assert_eq!(story(&img), Some((480, 270)));
         // A screen fading to black is no scene.
         let black = Image {
             w: 960,
             h: 540,
             px: vec![[0, 0, 0]; 960 * 540],
         };
-        assert_eq!(vision::story_box(&black), None);
+        assert_eq!(story(&black), None);
     }
 
     #[test]
@@ -5506,7 +5534,9 @@ mod bot {
             .iter()
             .filter(|b| b.kind != BubbleKind::Talk)
             .collect();
-        assert_eq!(customers.len(), 3, "{:?}", r.bubbles);
+        // (Three bubbles, and the King's crown token, which is none: his vaults sell for real
+        // money.)
+        assert_eq!(customers.len(), 2, "{:?}", r.bubbles);
         // The front customer (screen pixels 850, 380 of 1600x900) is served first.
         let (at, why) = clicked(real_brain(Settings::default()).decide(&r, Instant::now()));
         assert!(why.contains("customer"), "{why}");
@@ -5724,6 +5754,15 @@ mod bot {
         Library::get().read(&Canvas::with_hud(fixture(name), vision::HUD_SIZES[1]))
     }
 
+    /// Where vision taps the scene `img` (taken at the large HUD), in `img`'s pixels.
+    fn story(img: &Image) -> Option<(u32, u32)> {
+        let c = Canvas::with_hud(img.clone(), vision::HUD_SIZES[1]);
+        let (w, h) = c.size();
+        Library::get()
+            .story_tap(&c)
+            .map(|(x, y)| (x * img.w / w, y * img.h / h))
+    }
+
     /// Work-space point `p` of `r` in 1600x900 window pixels.
     fn px_of(r: &Reading, p: (u32, u32)) -> (u32, u32) {
         (p.0 * 1600 / r.size.0, p.1 * 900 / r.size.1)
@@ -5736,7 +5775,7 @@ mod bot {
         // restarted for getting nothing done.
         // (Stored at 960x540 its Continue matches; live, at 1600x900, it didn't: then the
         // screen is read as a scene, and tapped at its green button.)
-        let at = vision::story_box(&fixture("worker_level_up_big_hud_960x540"))
+        let at = story(&fixture("worker_level_up_big_hud_960x540"))
             .expect("read as a scene to tap through");
         assert!(near(at, (662, 472), 20), "{at:?}");
         let r = at_big("worker_level_up_big_hud_960x540");
@@ -5757,44 +5796,97 @@ mod bot {
                 })
                 .collect(),
         };
-        assert_eq!(vision::story_box(&gift), Some((300, 169)));
+        assert_eq!(story(&gift), Some((300, 169)));
+    }
+
+    #[test]
+    fn never_taps_the_kings_crown_token_whose_vaults_sell_for_real_money() {
+        // Live, v0.4.4 in testing: three Steam purchase windows ($29.99) in a minute. The King's
+        // customer shows a crown token; tapping it opens "THE KING'S VAULTS", packs for real
+        // money, the $29.99 one drawn right where the bubble was. His bubble is no customer.
+        for (name, at) in [
+            ("shop_kings_vault_bubble_big_hud_960x540", (1132, 738)),
+            ("shop_big_hud_960x540", (895, 283)),
+        ] {
+            let r = at_big(name);
+            assert!(
+                !r.bubbles.iter().any(|b| near(px_of(&r, b.center), at, 40)),
+                "{name}: {:?}",
+                r.bubbles
+            );
+            let mut b = real_brain(Settings::default());
+            let t = Instant::now();
+            for n in 0..20 {
+                if let Action::Click { at: tap, why, .. } =
+                    b.decide(&r, t + Duration::from_secs(4 * n))
+                {
+                    assert!(!near(px_of(&r, tap), at, 60), "{name}: {why}");
+                    b.clicked(tap, t + Duration::from_secs(4 * n));
+                }
+            }
+        }
+        // Its vaults, if they open, are closed by their X and nothing else.
+        let r = at_big("kings_vaults_big_hud_960x540");
+        assert_eq!(r.buttons.len(), 1, "{:?}", r.buttons);
+        let (tap, why) = clicked(real_brain(Settings::default()).decide(&r, Instant::now()));
+        assert!(near(px_of(&r, tap), (1141, 248), 25), "{tap:?} {why}");
+    }
+
+    #[test]
+    fn continues_past_a_workers_level_up_as_captured_live() {
+        // Live, v0.4.4 in testing, at 1600x900: its Continue matched no button picture, and the
+        // screen was tapped past (at its top) until the game was restarted. Its green button
+        // reads "Continue" under the "LEVEL UP!": that is tapped.
+        let r = at_big("worker_level_up_live_big_hud_1600x900");
+        let (tap, why) = clicked(real_brain(Settings::default()).decide(&r, Instant::now()));
+        assert!(near(px_of(&r, tap), (1104, 786), 30), "{tap:?} {why}");
     }
 
     #[test]
     fn never_taps_a_green_button_on_a_scene_unless_it_is_a_level_ups_continue() {
         // While testing v0.4.4 a Steam purchase window ($29.99) opened over the game. Real-money
         // offers are big green buttons ("Subscribe Now! $9.99/1 month"), like a level up's
-        // Continue: a letterboxed screen's green button is tapped only with the level's purple
-        // badge right above it, and a screen with any other green button gets no tap at all.
+        // Continue: a letterboxed screen's green button is tapped only if it is the only one,
+        // reads "Continue" and sits under the big white "LEVEL UP!"; a screen with any other
+        // green button gets no tap at all.
         let level_up = fixture("worker_level_up_big_hud_960x540");
-        assert!(vision::story_box(&level_up).is_some());
-        // The same screen with the badge painted over: a green button that may be a price.
-        let mut priced = level_up.clone();
-        for p in priced.px.iter_mut() {
-            let [r, g, b] = p.map(i32::from);
-            if r > 160 && g < 110 && b > 120 {
-                *p = [40, 30, 30];
+        assert!(story(&level_up).is_some());
+        // The same screen with the button's word painted out: a green button that may be a
+        // price.
+        let mut blank = level_up.clone();
+        for y in 452..492 {
+            for x in 580..745 {
+                blank.px[y * 960 + x] = [40, 230, 90];
             }
         }
-        assert_eq!(vision::story_box(&priced), None);
-        // A dungeon's level up (after a quest): no badge, but one Continue in the middle under
-        // the big white "LEVEL UP!".
+        assert_eq!(story(&blank), None);
+        // A dungeon's level up (after a quest): one Continue in the middle under the big white
+        // "LEVEL UP!".
         let dungeon = fixture("dungeon_level_up_960x540");
-        let at = vision::story_box(&dungeon).expect("the dungeon's Continue");
+        let at = story(&dungeon).expect("the dungeon's Continue");
         assert!(near(at, (480, 477), 20), "{at:?}");
         // Without that title, the same button is left alone.
         let mut untitled = dungeon.clone();
         for y in 40..160 {
             for x in 250..710 {
-                untitled.px[(y * 960 + x) as usize] = [60, 60, 70];
+                untitled.px[y * 960 + x] = [60, 60, 70];
             }
         }
-        assert_eq!(vision::story_box(&untitled), None);
-        // The bot gets past it (live, v0.4.4 in testing: after a quest came back).
+        assert_eq!(story(&untitled), None);
+        // With the title, but the store's "Subscribe Now! $9.99/1 month" on its button instead.
+        let store = fixture("store_offers_big_hud_960x540");
+        let mut priced = dungeon.clone();
+        for y in 0..57 {
+            for x in 0..186 {
+                priced.px[(450 + y) * 960 + 387 + x] = store.px[(393 + y) * 960 + 78 + x];
+            }
+        }
+        assert_eq!(story(&priced), None);
+        // The bot gets past the real one (live, v0.4.4 in testing: after a quest came back).
         let r = at_big("dungeon_level_up_960x540");
         let (tap, why) = clicked(real_brain(Settings::default()).decide(&r, Instant::now()));
         assert!(near(px_of(&r, tap), (800, 795), 40), "{tap:?} {why}");
-        // A scene with a green button and no badge at all (an offer, letterboxed): nothing.
+        // A scene with a green button and nothing else (an offer, letterboxed): nothing.
         let offer = Image {
             w: 600,
             h: 338,
@@ -5811,15 +5903,20 @@ mod bot {
                 })
                 .collect(),
         };
-        assert_eq!(vision::story_box(&offer), None);
-        // Nor with purple artwork right above its button (no "LEVEL UP!" over it).
+        assert_eq!(story(&offer), None);
+        // Nor with purple artwork above its button, or a white header where the title goes.
         let mut art = offer.clone();
         for y in 200..220 {
             for x in 290..310 {
                 art.px[y * 600 + x] = [190, 60, 170];
             }
         }
-        assert_eq!(vision::story_box(&art), None);
+        for y in 40..80 {
+            for x in 220..380 {
+                art.px[y * 600 + x] = [255; 3];
+            }
+        }
+        assert_eq!(story(&art), None);
         // The store's offers (real money, big green buttons) are closed by their X, never
         // pressed.
         let r = at_big("store_offers_big_hud_960x540");
@@ -6221,6 +6318,14 @@ missing_requirements_960x540 1.6 |
             ("quest_battle_ice_cave_960x540 1.6", ""),
             ("city_dimming_960x540 1.6", ""),
             ("dungeon_level_up_960x540 1.6", "Continue@298,298"),
+            // The King's crown token (no customer: left out of the bubbles), his vaults, and a
+            // worker's level up live at 1600x900 (no button read: tapped as a scene).
+            (
+                "shop_kings_vault_bubble_big_hud_960x540 1.6",
+                "City@29,305 CollectCraft@480,309 Craft@542,306 Design@250,312 FurnitureComplete@303,119 Goals@141,310",
+            ),
+            ("kings_vaults_big_hud_960x540 1.6", "Close@428,93"),
+            ("worker_level_up_live_big_hud_1600x900 1.6", ""),
             (
                 "gift_offer_big_hud_960x540 1.6",
                 "Accept@431,246 Refuse@136,245",
@@ -8154,17 +8259,23 @@ missing_requirements_960x540 1.6 |
         };
         let steam = fixture("steam_purchase_960x540");
         assert!(vision::steam_window(&frame_of(&steam)));
-        // Smaller (a bigger game window), off the middle, over black or a dimmed shop, in grey:
-        // still seen.
+        // Smaller (a bigger game window), anywhere (in a corner too), over black or a dimmed
+        // shop, in grey: still seen.
         let shop = fixture("shop_big_hud_960x540");
         let (wx, wy, ww, wh) = (120u32, 67u32, 720u32, 405u32);
         for scale in [100u32, 75, 60, 50] {
-            for (dx, dy) in [(0i32, 0i32), (-60, -30), (50, 25)] {
+            for place in 0..5 {
                 for grey in [false, true] {
                     for dim in [false, true] {
                         let (sw, sh) = (ww * scale / 100, wh * scale / 100);
-                        let ox = ((960 - sw) / 2) as i32 + dx * scale as i32 / 100;
-                        let oy = ((540 - sh) / 2) as i32 + dy * scale as i32 / 100;
+                        // The middle, off it, and in each corner.
+                        let (ox, oy) = match place {
+                            0 => ((960 - sw) / 2, (540 - sh) / 2),
+                            1 => ((960 - sw) / 3, (540 - sh) * 2 / 3),
+                            2 => (10, 10),
+                            3 => (950 - sw, 10),
+                            _ => (950 - sw, 530 - sh),
+                        };
                         let mut img = shop.clone();
                         for p in img.px.iter_mut() {
                             *p = if dim { p.map(|c| c / 5) } else { [0; 3] };
@@ -8176,13 +8287,13 @@ missing_requirements_960x540 1.6 |
                                     let v = ((p[0] as u32 + p[1] as u32 + p[2] as u32) / 3) as u8;
                                     p = [v, v, v.saturating_add(2)];
                                 }
-                                let (px, py) = ((ox + x as i32) as u32, (oy + y as i32) as u32);
+                                let (px, py) = (ox + x, oy + y);
                                 img.px[(py * 960 + px) as usize] = p;
                             }
                         }
                         assert!(
                             vision::steam_window(&frame_of(&img)),
-                            "{scale}% at {dx},{dy} grey {grey} dim {dim}"
+                            "{scale}% at {ox},{oy} grey {grey} dim {dim}"
                         );
                     }
                 }

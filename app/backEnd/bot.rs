@@ -876,6 +876,49 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
             ctl.note_memory();
         }
         let thumb = Thumb::new(&frame);
+        // A Steam purchase window (real money) over the game: never tap anything on it. Close
+        // the game at once, whatever the restart limits (Steam's window goes with it). If it
+        // keeps coming back, stop closing the game and wait for the player, still touching
+        // nothing.
+        if vision::steam_window(&frame) {
+            if !purchase_closes.allow(seen_at) {
+                if !purchase_closes.waiting {
+                    purchase_closes.waiting = true;
+                    ctl.log(
+                        "A Steam window is still over the game after closing it twice; touching \
+                         nothing until the player closes it",
+                    );
+                    ctl.record_screen(&frame, "purchase-again");
+                }
+                ctl.set(BotStatus::Running(
+                    "A Steam window is over the game: please close it (the bot touches nothing)"
+                        .into(),
+                ));
+                if ctl.stopped() {
+                    break;
+                }
+                // (Waiting on the player is no frozen game to restart once the window goes.)
+                stuck = Stuck::new(&settings);
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            }
+            ctl.log(
+                "A Steam purchase window opened over the game; closing the game without \
+                 touching it (nothing is bought)",
+            );
+            ctl.record_screen(&frame, "purchase");
+            ctl.set(BotStatus::Running(
+                "Closing a Steam purchase window (restarting the game)".into(),
+            ));
+            game.close().map_err(BotStatus::Error)?;
+            screen = connect(game, ctl)?;
+            stuck = Stuck::new(&settings);
+            circles = Circles::new();
+            brain.restarted(Instant::now());
+            (pending, last) = (None, None);
+            continue;
+        }
+        purchase_closes.waiting = false;
         let circling = circles.going(seen_at, &settings, brain.routine_clicks());
         let due = circling || stuck.frozen(&thumb, seen_at) || brain.wants_restart(seen_at);
         let restart = due
@@ -919,45 +962,6 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
         if ctl.stopped() {
             break;
         }
-
-        // A Steam purchase window (real money) over the game: never tap anything on it. Close
-        // the game at once, whatever the restart limits (Steam's window goes with it). If it
-        // keeps coming back, stop closing the game and wait for the player, still touching
-        // nothing.
-        if vision::steam_window(&frame) {
-            if !purchase_closes.allow(seen_at) {
-                if !purchase_closes.waiting {
-                    purchase_closes.waiting = true;
-                    ctl.log(
-                        "A Steam window is still over the game after closing it twice; touching \
-                         nothing until the player closes it",
-                    );
-                    ctl.record_screen(&frame, "purchase-again");
-                }
-                ctl.set(BotStatus::Running(
-                    "A Steam window is over the game: please close it (the bot touches nothing)"
-                        .into(),
-                ));
-                std::thread::sleep(Duration::from_secs(2));
-                continue;
-            }
-            ctl.log(
-                "A Steam purchase window opened over the game; closing the game without \
-                 touching it (nothing is bought)",
-            );
-            ctl.record_screen(&frame, "purchase");
-            ctl.set(BotStatus::Running(
-                "Closing a Steam purchase window (restarting the game)".into(),
-            ));
-            game.close().map_err(BotStatus::Error)?;
-            screen = connect(game, ctl)?;
-            stuck = Stuck::new(&settings);
-            circles = Circles::new();
-            brain.restarted(Instant::now());
-            (pending, last) = (None, None);
-            continue;
-        }
-        purchase_closes.waiting = false;
 
         // A click is in flight: look again (capture waits for the next frame) until the game
         // reacts to it, then read the new screen straight away.
@@ -2988,6 +2992,9 @@ pub struct Brain {
     /// when; see [`COMPLETE_TRIES`]), and when a shop view last showed one.
     complete_taps: Vec<((u32, u32), Instant)>,
     complete_held: Vec<((u32, u32), Instant)>,
+    /// Every recent "COMPLETE" tap, wherever (see [`COMPLETE_TRIES_ANYWHERE`]); a spot left
+    /// alone keeps its taps here.
+    complete_any: Vec<Instant>,
     complete_held_all: Option<Instant>,
     complete_seen: Option<Instant>,
     /// Where the "COMPLETE" tap just decided on goes (counted once sent).
@@ -3115,6 +3122,7 @@ impl Brain {
             ready_seen: Vec::new(),
             complete_taps: Vec::new(),
             complete_held: Vec::new(),
+            complete_any: Vec::new(),
             complete_held_all: None,
             complete_seen: None,
             complete_at: None,
@@ -3314,6 +3322,7 @@ impl Brain {
         }
         if self.complete_at.take() == Some(at) {
             self.complete_taps.push((at, now));
+            self.complete_any.push(now);
         }
         if let Some(round) = self.round.as_mut() {
             round.clicks += 1;
@@ -3724,10 +3733,12 @@ impl Brain {
             .iter()
             .filter(|&&(p, _)| near(p, at))
             .count();
-        let anywhere = self.complete_taps.len() >= COMPLETE_TRIES_ANYWHERE;
-        if anywhere {
+        self.complete_any
+            .retain(|&t| now.duration_since(t) < COMPLETE_TRIES_WITHIN);
+        if self.complete_any.len() >= COMPLETE_TRIES_ANYWHERE {
             self.complete_held_all = Some(now);
             self.complete_taps.clear();
+            self.complete_any.clear();
         } else if taps < COMPLETE_TRIES {
             return false;
         }
@@ -3748,6 +3759,7 @@ impl Brain {
     fn see_completes(&mut self, r: &Reading, now: Instant) {
         if r.upgrade_finished {
             self.complete_taps.clear();
+            self.complete_any.clear();
             self.finish_first = None;
         }
         if !r.shop {
@@ -6129,10 +6141,10 @@ pub mod vision {
 
     /// A Steam purchase window (real money) is over the game. Live, v0.4.4 in testing: one
     /// opened over the game ("Tasteful item bundle!", $29.99) and the bot tapped it 47 times as
-    /// a story dialog until a restart. Known by Steam's dark slate (or grey) filling the middle
-    /// of the frame, and its flat window bars: rows with a long run of one even colour, which no
-    /// game scene has (a quest's battle in an ice cave is dark slate-blue all over too). Both
-    /// hold whatever the window's size and place, as long as it covers the middle.
+    /// a story dialog until a restart. Known by the straight edges between its flat window bars,
+    /// which no game scene has (a quest's battle in an ice cave is dark slate-blue all over
+    /// too), and Steam's dark slate (or grey) filling the stretch they span: whatever the
+    /// window's size and place.
     pub fn steam_window(f: &Frame) -> bool {
         let (w, h) = (f.width, f.height);
         if w < 64 || h < 64 || f.rgba.len() < (w * h * 4) as usize {
@@ -6142,17 +6154,30 @@ pub mod vision {
             let i = ((y * w + x) * 4) as usize;
             [f.rgba[i] as i32, f.rgba[i + 1] as i32, f.rgba[i + 2] as i32]
         };
+        let edges = bar_edges(f);
+        if edges.len() < 3 {
+            return false;
+        }
+        // The stretch the edges span: the window (its bars, at least).
+        let (x0, x1) = (
+            edges.iter().map(|e| e.0).min().unwrap_or(0),
+            edges.iter().map(|e| e.1).max().unwrap_or(0),
+        );
+        let (y0, y1) = (
+            edges.iter().map(|e| e.2).min().unwrap_or(0),
+            edges.iter().map(|e| e.2).max().unwrap_or(0),
+        );
+        if (x1 - x0) * 5 < w || (y1 - y0) * 10 < h {
+            return false;
+        }
         let (cols, rows) = (24u32, 16u32);
         let hit = (0..rows)
             .flat_map(|yi| (0..cols).map(move |xi| (xi, yi)))
             .filter(|&(xi, yi)| {
-                steam_dark(at(
-                    w * (30 + xi * 40 / cols) / 100,
-                    h * (30 + yi * 40 / rows) / 100,
-                ))
+                steam_dark(at(x0 + (x1 - x0) * xi / cols, y0 + (y1 - y0) * yi / rows))
             })
             .count() as u32;
-        hit * 100 >= cols * rows * 60 && bar_edges(f) >= 3
+        hit * 100 >= cols * rows * 60
     }
 
     /// Steam's window colours: dark slate-blue or grey, not the black of a letterbox or of a
@@ -6164,8 +6189,8 @@ pub mod vision {
     /// Straight edges between Steam's flat window bars: a row with a run of one even Steam
     /// colour across at least 20% of the frame's width, right next to another such row of a
     /// different colour along most of it. A game scene's dark, even patches (a dimmed cave)
-    /// shade off softly instead.
-    fn bar_edges(f: &Frame) -> u32 {
+    /// shade off softly instead. Each edge: where it starts and ends across, and its row.
+    fn bar_edges(f: &Frame) -> Vec<(u32, u32, u32)> {
         let (w, h) = (f.width, f.height);
         let at = |x: u32, y: u32| {
             let i = ((y * w + x) * 4) as usize;
@@ -6197,8 +6222,10 @@ pub mod vision {
         // another, along most of the same stretch. A soft shading (each row a shade off the one
         // before) is no edge.
         let same = |a: [i32; 3], b: [i32; 3], d: i32| (0..3).all(|c| (a[c] - b[c]).abs() <= d);
-        let mut edges = 0;
+        let mut edges = Vec::new();
         let mut last_edge = None;
+        let top = h * 3 / 100;
+        let x_of = |k: u32| w * (2 + k * 96 / samples) / 100;
         for (i, rows) in runs.windows(5).enumerate() {
             let [Some(a), Some(a2), _, Some(b), Some(b2)] =
                 [rows[0], rows[1], rows[2], rows[3], rows[4]]
@@ -6212,7 +6239,8 @@ pub mod vision {
                 && overlap * 100 >= samples * 15
             {
                 if last_edge.is_none_or(|l| i > l + 3) {
-                    edges += 1;
+                    let (from, to) = (a.0.max(b.0), a.1.min(b.1));
+                    edges.push((x_of(from), x_of(to - 1), top + i as u32 + 2));
                 }
                 last_edge = Some(i);
             }
@@ -8259,6 +8287,31 @@ pub mod vision {
         /// Read everything the bot cares about from a canvas.
         /// The shop's bottom bar (City and Craft) is on `c`: a quick look (a few ms) for what
         /// [`Self::read`] calls the shop.
+        /// Where to tap a scene with no button read on it (see [`story_box`]). Its one green
+        /// button only if it reads "Continue": the Continue pictures, matched more loosely than
+        /// as buttons (live, at 1600x900, a worker's level up's didn't match at all), inside it.
+        pub fn story_tap(&self, c: &Canvas) -> Option<(u32, u32)> {
+            story_box(c.image(), &|b| self.continue_score(c, b) >= CONTINUE_LOOSE)
+        }
+
+        /// How well the green button `b` reads "Continue" (the best of the Continue pictures).
+        pub fn continue_score(&self, c: &Canvas, b: Rect) -> f32 {
+            let (w, h) = c.size();
+            let area = Rect::new(
+                b.x.saturating_sub(b.w / 4),
+                b.y.saturating_sub(b.h / 2),
+                b.w * 3 / 2,
+                b.h * 2,
+            )
+            .clamp(w, h);
+            self.buttons
+                .iter()
+                .filter(|(k, _)| *k == Button::Continue)
+                .filter_map(|(_, ui)| ui.find_in(c, area, 0.3))
+                .map(|m| m.score)
+                .fold(0.0, f32::max)
+        }
+
         pub fn shop_bar(&self, c: &Canvas) -> bool {
             [Button::City, Button::Craft].into_iter().all(|b| {
                 self.buttons
@@ -8697,7 +8750,7 @@ pub mod vision {
             }
             r.more = more.into_inner().flatten();
             if r.more.is_none() && r.buttons.is_empty() {
-                r.more = story_box(c.image());
+                r.more = self.story_tap(c);
             }
             // (On the pet's screen a building's upgrade timer, a green up arrow, hangs in the
             // scenery.)
@@ -8723,6 +8776,9 @@ pub mod vision {
                     b.tail = to_hud(b.tail);
                     b.scale /= k;
                 }
+                // The King's crown token opens his vaults: real-money packs only (live, v0.4.4 in
+                // testing, a Steam purchase for the $29.99 one, drawn right where the bubble was).
+                r.bubbles.retain(|b| !kings_token(c.image(), b));
                 for b in &r.bubbles {
                     let half = (44.0 * b.scale) as u32;
                     let label = match b.kind {
@@ -9654,6 +9710,39 @@ pub mod vision {
         cards
     }
 
+    /// The bubble `b` (on `img`, the work space) shows the King's crown token: a teal coin with
+    /// a gold crown, filling the middle of the bubble. Tapping it opens "THE KING'S VAULTS",
+    /// whose packs cost real money; there is nothing to sell there.
+    pub fn kings_token(img: &Image, b: &Bubble) -> bool {
+        let half = ((30.0 * b.scale) as u32).max(4);
+        let area = Rect::new(
+            b.center.0.saturating_sub(half),
+            (b.center.1 + (12.0 * b.scale) as u32).saturating_sub(half),
+            2 * half,
+            2 * half,
+        )
+        .clamp(img.w, img.h);
+        let cells = (area.w * area.h) as usize;
+        if cells == 0 {
+            return false;
+        }
+        let (mut teal, mut gold) = (0, 0);
+        for y in area.y..area.y + area.h {
+            for x in area.x..area.x + area.w {
+                let [r, g, b] = img.get(x, y).map(i32::from);
+                if r < 95 && g > 60 && g > r + 20 && b > r + 8 && (g - b).abs() < 50 {
+                    teal += 1;
+                } else if r > 190 && g > 120 && b < 90 {
+                    gold += 1;
+                }
+            }
+        }
+        teal * 100 >= cells * 9 && gold * 100 >= cells * 4
+    }
+    /// A green button reads "Continue" from this score of the Continue pictures on it (see
+    /// [`Library::story_tap`]).
+    pub const CONTINUE_LOOSE: f32 = 0.6;
+
     /// A story dialog: the game letterboxes the screen (black bars along the top and bottom)
     /// and shows its cream text box along the bottom. Its "more" marker blinks, so the dialog
     /// is recognized by this layout instead. Returns a spot in the box (a tap there shows the
@@ -9661,7 +9750,7 @@ pub mod vision {
     /// ("Click to open the gift!" over a guildmate's gift): its middle; or, with a big green
     /// button low down, that button (a worker's "LEVEL UP!" with its Continue: tapped in the
     /// middle 48 times one morning, until the game was restarted).
-    pub fn story_box(img: &Image) -> Option<(u32, u32)> {
+    pub fn story_box(img: &Image, says_continue: &dyn Fn(Rect) -> bool) -> Option<(u32, u32)> {
         let (w, h) = (img.w, img.h);
         if w < 64 || h < 64 {
             return None;
@@ -9695,16 +9784,12 @@ pub mod vision {
             return Some((w / 2, h / 2));
         }
         // A big green button is tapped only as a "LEVEL UP!" screen's Continue: the only green
-        // button there, under the big white "LEVEL UP!", and with the level's purple badge right
-        // above it (a worker's, a hero's) or in the middle (a dungeon's). Any other may carry a
+        // button there, reading "Continue" (`says_continue`, see [`Library::story_tap`]), under
+        // the big white "LEVEL UP!" (a worker's, a hero's, a dungeon's). Any other may carry a
         // price in real money (the store's offers are big green buttons: "Subscribe Now!
         // $9.99/1 month"): nothing on such a screen is tapped, not even its middle.
         match buttons[..] {
-            [b] if level_up_title(img, b)
-                && (level_badge_above(img, b) || b.center().0.abs_diff(w / 2) <= w / 20) =>
-            {
-                Some(b.center())
-            }
+            [b] if says_continue(b) && level_up_title(img, b) => Some(b.center()),
             _ => None,
         }
     }
@@ -9723,22 +9808,6 @@ pub mod vision {
             .filter(|&(x, y)| img.get(x, y).iter().all(|&c| c > 235))
             .count();
         white * 100 >= (area.w * area.h) as usize * 8
-    }
-
-    /// A worker's level badge (purple, with the new level) right above the button `b` of a
-    /// "LEVEL UP!" screen.
-    fn level_badge_above(img: &Image, b: Rect) -> bool {
-        let top = b.y.saturating_sub(img.h * 35 / 100);
-        let area = Rect::new(b.x, top, b.w, b.y.saturating_sub(img.h * 12 / 100) - top)
-            .clamp(img.w, img.h);
-        let purple = (area.y..area.y + area.h)
-            .flat_map(|y| (area.x..area.x + area.w).map(move |x| (x, y)))
-            .filter(|&(x, y)| {
-                let [r, g, b] = img.get(x, y).map(i32::from);
-                r > 160 && g < 110 && b > 120 && r > g + 70 && b > g + 40
-            })
-            .count();
-        purple * 100 >= (area.w * area.h) as usize * 3
     }
 
     /// A red "!" badge where Craft's count goes (see [`Reading::craft_notice`]): a blob of
