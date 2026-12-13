@@ -1365,6 +1365,9 @@ mod bot {
     //! - craft_medicine_big_hud_960x540: other, herbs (six kinds, the amulet's a thin outline):
     //!   Moon Powder (locked), Sweet Grass 2 (short), Mintyleaf Herb 1 (9 herbs), craftable. Left
     //!   on this tab the bot took the menu for something else and reopened it every 13 s.
+    //! - craft_locked_big_hud_960x540: armor, shoes: Flip-Flops 2 (a blueprint to research, 428/1
+    //!   scrolls, no red count on it), Trailblazers 1 and Leather Boots 1, craftable. Tapped, the
+    //!   locked one opened its Blueprint Research: the game said no every 2 min one morning.
 
     use coinkeeper::bot::vision::{
         self, Bubble, BubbleKind, Button, Canvas, Dir, Image, Library, OfferForm, OfferStep,
@@ -1554,6 +1557,9 @@ mod bot {
         ("craft_medicine_big_hud_960x540", 45675, 380, 70, 210, 90),
         ("craft_medicine_big_hud_960x540", 45765, 870, 40, 90, 100),
         ("craft_medicine_big_hud_960x540", 45865, 0, 260, 960, 280),
+        ("craft_locked_big_hud_960x540", 46825, 380, 70, 210, 90),
+        ("craft_locked_big_hud_960x540", 46445, 870, 40, 90, 100),
+        ("craft_locked_big_hud_960x540", 46545, 0, 260, 960, 280),
         ("craft_notice_big_hud_960x540", 46145, 760, 360, 200, 180),
         ("craft_notice_big_hud_960x540", 46325, 0, 420, 100, 120),
     ];
@@ -3385,6 +3391,30 @@ mod bot {
         b.held(card, t1 + Duration::from_secs(1));
         let (at, why) = clicked(b.decide(&swords, t1 + Duration::from_secs(2)));
         assert_eq!(at, vision::craft_tab_at(swords.size, 2), "{why}");
+    }
+
+    #[test]
+    fn leaves_a_locked_recipe_alone_though_nothing_on_it_is_red() {
+        let r = big("craft_locked_big_hud_960x540");
+        let cards: Vec<_> = r
+            .craft_cards
+            .iter()
+            .map(|c| (c.craftable, c.tier))
+            .collect();
+        assert_eq!(
+            cards,
+            [(false, Some(2)), (true, Some(1)), (true, Some(1))],
+            "{:?}",
+            r.craft_cards
+        );
+        // The ones with a locked card before keep their reading.
+        let swords = big("craft_swords_big_hud_960x540");
+        assert!(
+            swords
+                .craft_cards
+                .iter()
+                .any(|c| c.craftable && c.tier == Some(2))
+        );
     }
 
     #[test]
@@ -5501,6 +5531,10 @@ missing_requirements_960x540 1.6 |
             (
                 "craft_notice_big_hud_960x540 1.6",
                 "City@29,305 Craft@542,306",
+            ),
+            (
+                "craft_locked_big_hud_960x540 1.6",
+                "Close@574,61 CraftAgain@155,194",
             ),
         ];
         let mut want: std::collections::BTreeMap<String, String> = V030_BUTTONS

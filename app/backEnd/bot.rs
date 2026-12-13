@@ -8486,6 +8486,8 @@ pub mod vision {
     const CARD_PITCH: f32 = 103.1;
     const CARD_HALF_W: u32 = 46;
     const CARD_PORTRAIT_UP: u32 = 144;
+    /// How far round a portrait's centre its circle is sampled (see [`card_locked`]).
+    const CARD_RING: f32 = 24.0;
     const CARD_BG_UP: u32 = 133;
     const CARD_NEEDS_UP: (u32, u32) = (87, 70);
     const CARD_TOP_UP: u32 = 171;
@@ -8561,6 +8563,24 @@ pub mod vision {
 
     /// Card background: plain purple, or the yellow of a highlighted item. Locked cards are
     /// grey and never counted.
+    /// A card's portrait at `at` is on a locked recipe's blue circle: most of a ring round it,
+    /// inside the circle's edge and outside most item art, is blue.
+    fn card_locked(img: &Image, at: (u32, u32)) -> bool {
+        let blue = |[r, g, b]: [u8; 3]| {
+            let (r, g, b) = (r as i32, g as i32, b as i32);
+            b > 110 && b > r + 50 && b > g + 20
+        };
+        let ring = (0..24).map(|i| {
+            let a = i as f32 * std::f32::consts::TAU / 24.0;
+            let x = at.0 as f32 + CARD_RING * a.cos();
+            let y = at.1 as f32 + CARD_RING * a.sin();
+            (x.max(0.0) as u32, y.max(0.0) as u32)
+        });
+        ring.filter(|&(x, y)| x < img.w && y < img.h && blue(img.get(x, y)))
+            .count()
+            >= 12
+    }
+
     fn is_card_bg([r, g, b]: [u8; 3]) -> bool {
         let (r, g, b) = (r as i32, g as i32, b as i32);
         let purple = (70..115).contains(&r) && (35..62).contains(&g) && (55..85).contains(&b);
@@ -8759,6 +8779,10 @@ pub mod vision {
                 .flat_map(|y| (x0..cx + CARD_HALF_W - 3).map(move |x| (x, y)))
                 .filter(|&(x, y)| is_missing_red(img.get(x, y)))
                 .count();
+            // Locked (a blueprint to research with scrolls, or one a milestone unlocks): its
+            // portrait's circle is blue, not the tan of one that can be crafted. Live: no red
+            // count on it, so it was tapped, and the game opened its Blueprint Research.
+            let locked = card_locked(img, (cx, up(CARD_PORTRAIT_UP)));
             cards.push(Card {
                 at: (cx, up(CARD_PORTRAIT_UP)),
                 rect: Rect::new(
@@ -8767,7 +8791,7 @@ pub mod vision {
                     2 * CARD_HALF_W,
                     CARD_TOP_UP - CARD_BOTTOM_UP,
                 ),
-                craftable: red < 4,
+                craftable: red < 4 && !locked,
                 tier: None,
             });
         }
