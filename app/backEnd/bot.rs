@@ -8824,7 +8824,9 @@ pub mod vision {
     /// and shows its cream text box along the bottom. Its "more" marker blinks, so the dialog
     /// is recognized by this layout instead. Returns a spot in the box (a tap there shows the
     /// next line). Letterboxed without the box is a scene waiting for a tap on what it shows
-    /// ("Click to open the gift!" over a guildmate's gift): its middle.
+    /// ("Click to open the gift!" over a guildmate's gift): its middle; or, with a big green
+    /// button low down, that button (a worker's "LEVEL UP!" with its Continue: tapped in the
+    /// middle 48 times one morning, until the game was restarted).
     pub fn story_box(img: &Image) -> Option<(u32, u32)> {
         let (w, h) = (img.w, img.h);
         if w < 64 || h < 64 {
@@ -8847,7 +8849,14 @@ pub mod vision {
         Some(if across(y, &cream) >= 13 {
             (w / 2, y)
         } else {
-            (w / 2, h / 2)
+            let green = |[r, g, b]: [u8; 3]| {
+                let (r, g, b) = (r as i32, g as i32, b as i32);
+                g > 200 && g > r + 80 && g > b + 60
+            };
+            blobs(img, Rect::new(0, h / 2, w, h / 2), 200, green)
+                .into_iter()
+                .find(|b| b.w >= w / 8 && b.h >= h / 20 && b.w >= b.h * 2)
+                .map_or((w / 2, h / 2), |b| b.center())
         })
     }
 

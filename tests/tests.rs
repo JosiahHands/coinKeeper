@@ -1430,6 +1430,7 @@ mod bot {
         ("camera_on_counter_big_hud_960x540", 42505, 960, 540),
         ("upgrade_trunk_big_hud_960x540", 43045, 960, 540),
         ("upgrade_in_progress_big_hud_960x540", 43585, 960, 540),
+        ("worker_level_up_big_hud_960x540", 46915, 960, 540),
         ("tutorial_1280x720", 9403, 1280, 720),
     ];
 
@@ -5181,6 +5182,37 @@ mod bot {
     }
 
     #[test]
+    fn continues_past_a_workers_level_up_by_its_green_button() {
+        // Live: crafting all day levelled a worker up, letterboxed, its Continue not matching
+        // the button's picture. Tapped in the middle as a scene, 48 times, until the game was
+        // restarted for getting nothing done.
+        // (Stored at 960x540 its Continue matches; live, at 1600x900, it didn't: then the
+        // screen is read as a scene, and tapped at its green button.)
+        let at = vision::story_box(&fixture("worker_level_up_big_hud_960x540"))
+            .expect("read as a scene to tap through");
+        assert!(near(at, (662, 472), 20), "{at:?}");
+        let r = at_big("worker_level_up_big_hud_960x540");
+        let at = r.button(Button::Continue).or(r.more).unwrap();
+        assert!(near(px_of(&r, at), (1104, 786), 30), "{:?}", px_of(&r, at));
+        // A scene with nothing to press is still tapped in the middle.
+        let gift = Image {
+            w: 600,
+            h: 338,
+            px: (0..600 * 338)
+                .map(|i| {
+                    let y = i / 600;
+                    if (20..318).contains(&y) {
+                        [90, 60, 40]
+                    } else {
+                        [0; 3]
+                    }
+                })
+                .collect(),
+        };
+        assert_eq!(vision::story_box(&gift), Some((300, 169)));
+    }
+
+    #[test]
     fn leaves_the_pet_screen_by_its_back_button() {
         let r = at_big("pet_view_big_hud_960x540");
         assert!(r.pet, "{:?}", r.seen);
@@ -5547,6 +5579,7 @@ missing_requirements_960x540 1.6 |
                 "craft_locked_big_hud_960x540 1.6",
                 "Close@574,61 CraftAgain@155,194",
             ),
+            ("worker_level_up_big_hud_960x540 1.6", "Continue@413,296"),
         ];
         let mut want: std::collections::BTreeMap<String, String> = V030_BUTTONS
             .lines()
