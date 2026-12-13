@@ -319,8 +319,9 @@ impl Ctl {
         }
     }
 
-    /// Keep a picture of `frame` (a screen the bot didn't recognize, or the game looking
-    /// stuck) in `screens/`, the newest [`RECORD_SCREENS`] only; logged by name.
+    /// Keep a picture of `frame` (a screen the bot didn't recognize, the game looking stuck,
+    /// a finished trade whose gold didn't read) in `screens/`, the newest [`RECORD_SCREENS`]
+    /// only; logged by name.
     fn record_screen(&self, frame: &Frame, why: &str) {
         let Some(dir) = &self.shared.record else {
             return;
@@ -993,6 +994,12 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                     // A screen nothing is known on: keep a picture, to teach the bot it later.
                     last_record = Some(Instant::now());
                     ctl.record_screen(&frame, "unknown");
+                }
+                if intent == Intent::Collect && reading.trade_unread {
+                    // A finished offer whose gold didn't read (so "Gold from market" misses
+                    // it): keep a picture of its card, to teach the bot to read it.
+                    ctl.log("Couldn't read the gold on this finished trade; saving a picture");
+                    ctl.record_screen(&frame, "trade-gold");
                 }
                 ctl.set(BotStatus::Running(why.clone()));
                 // Click no faster than a person would, with a little randomness.
@@ -3461,8 +3468,11 @@ impl Brain {
     /// The screens of a new offer the bot started (see [`LIST_OFFER`]), by what they read:
     /// - Create Listing: Create Offer (never a request).
     /// - The item picker: the card whose spare stack is worth most (value x how many, less
-    ///   [`Settings::market_keep`] kept for customers; see [`vision::OfferCard::worth`]).
-    /// - Quantity: "⏭" for the most the game allows, then "◀" until the stock kept is left.
+    ///   [`Settings::market_keep`] kept for customers; see [`vision::OfferCard::worth`]), of
+    ///   those that could bring [`Settings::market_min_listing`] after tax at all.
+    /// - Quantity: "⏭" for the most the game allows, then "◀" until the stock kept is left;
+    ///   that many at the markup must still bring the minimum listing value (checked again on
+    ///   the price set and on the summary).
     /// - Price: the price box must show the gold coin; "▶" until the price is the markup on the
     ///   base value ([`Settings::offer_price`]), never under the base value nor over
     ///   [`MARKUP_MAX_PCT`] of it. The base value must be the one the card showed.
@@ -3490,6 +3500,16 @@ impl Brain {
             return None;
         }
         let keep = self.settings.market_keep as u64;
+        // What a sale at `price` brings after tax; an offer of `q` that brings too little in
+        // all holds a trade slot for 12 hours for nothing much (see `Settings::listing_pays`).
+        let after_tax = |price: u64| price * (100 - OFFER_TAX_PCT) / 100;
+        let min = self.settings.market_min_listing;
+        let too_cheap = |q: u64, price: u64| {
+            format!(
+                "{q} at {price} gold would bring {} gold after tax, under the {min} minimum",
+                q.saturating_mul(after_tax(price))
+            )
+        };
         let wait = |why: &str| Some(Action::Wait(why.into()));
         // The offer as it stands, put back if the click decided on isn't sent.
         let undo = Some(Some(l));
@@ -3533,15 +3553,33 @@ impl Brain {
             );
         }
         if !r.offer_cards.is_empty() {
-            let best = r
+            let spare: Vec<_> = r
                 .offer_cards
                 .iter()
                 .filter_map(|c| Some((c.worth(keep)?, c)))
+                .collect();
+            // Worth a trade slot at the most it could bring: every spare one listed, at the
+            // markup, after tax.
+            let pays = |c: &vision::OfferCard| {
+                let (Some(count), Some(value)) = (c.count, c.value) else {
+                    return false;
+                };
+                let each = after_tax(self.settings.offer_price(value));
+                self.settings
+                    .listing_pays(each.saturating_mul(count.saturating_sub(keep)))
+            };
+            let best = spare
+                .iter()
+                .filter(|(_, c)| pays(c))
                 .max_by_key(|(w, _)| *w);
-            let Some((worth, card)) = best else {
+            let Some(&(worth, card)) = best else {
                 return self.stop_listing(
                     now,
-                    "the shop has nothing to spare beyond what it keeps for customers",
+                    &if spare.is_empty() {
+                        "the shop has nothing to spare beyond what it keeps for customers".into()
+                    } else {
+                        format!("no spare stack would bring {min} gold after tax")
+                    },
                 );
             };
             let (Some(count), Some(value)) = (card.count, card.value) else {
@@ -3607,6 +3645,15 @@ impl Brain {
                     }
                     return press(self, l, Button::OfferLess, q, "Keeping some for customers");
                 }
+                if let Some((_, value)) = l.pick {
+                    let price = self.settings.offer_price(value);
+                    if !self
+                        .settings
+                        .listing_pays(q.saturating_mul(after_tax(price)))
+                    {
+                        return self.stop_listing(now, &too_cheap(q, price));
+                    }
+                }
                 l.qty = Some(q);
                 l.have = Some(have);
                 l.press = None;
@@ -3652,6 +3699,10 @@ impl Brain {
                 if p < base {
                     return self.stop_listing(now, "its price is under the item's base value");
                 }
+                let q = l.qty.unwrap_or(0);
+                if !self.settings.listing_pays(q.saturating_mul(after_tax(p))) {
+                    return self.stop_listing(now, &too_cheap(q, p));
+                }
                 l.price = Some(p);
                 l.press = None;
                 click(
@@ -3687,7 +3738,7 @@ impl Brain {
                     };
                     return press(self, l, b, h, "Offering it for 12 hours");
                 }
-                let after_tax = price * (100 - OFFER_TAX_PCT) / 100;
+                let after_tax = after_tax(price);
                 if form.info[1].is_some_and(|got| !about(got, after_tax)) {
                     return self
                         .stop_listing(now, "what comes in after tax doesn't match its price");
@@ -3716,9 +3767,12 @@ impl Brain {
                     self.listing = Some(l);
                     return wait("Reading the offer's summary");
                 };
-                let after_tax = price * (100 - OFFER_TAX_PCT) / 100;
+                let after_tax = after_tax(price);
                 if shown != q || !about(each, after_tax) || !form.gold || h != OFFER_HOURS {
                     return self.stop_listing(now, "its summary isn't what was set");
+                }
+                if !self.settings.listing_pays(q.saturating_mul(each)) {
+                    return self.stop_listing(now, &too_cheap(q, price));
                 }
                 // The stock kept for customers as it is now (the setting may have changed).
                 if q > have.saturating_sub(keep) {
@@ -5382,6 +5436,9 @@ pub mod vision {
         /// The gold on the finished trade that [`Button::CollectMarket`] collects ("x378",
         /// "x18k"), when it pays gold and reads clearly.
         pub trade_gold: Option<u64>,
+        /// That finished trade is an offer's (not a request of the shop's own, which pays items),
+        /// yet its gold didn't read: kept as a picture when it is collected, to learn from.
+        pub trade_unread: bool,
         /// Everything recognized, labelled, for the GUI's live view.
         pub seen: Vec<(String, Rect)>,
     }
@@ -6635,7 +6692,9 @@ pub mod vision {
                 r.request =
                     Some(fill_label.map_or_else(RequestDeal::default, |l| self.request_deal(c, l)));
             }
-            r.trade_gold = collect_label.and_then(|l| self.trade_gold(c, l));
+            if let Some((gold, unread)) = collect_label.map(|l| self.trade_gold(c, l)) {
+                (r.trade_gold, r.trade_unread) = (gold, unread);
+            }
             r.upgrade_busy = busy.into_inner().unwrap_or(false);
             r.upgrade_finished = finished.into_inner().unwrap_or(false);
             r.shop = r.button(Button::City).is_some() && r.button(Button::Craft).is_some();
@@ -6930,9 +6989,11 @@ pub mod vision {
             }
         }
 
-        /// The gold a finished trade's card pays ("x378" over "COLLECT!", `label` as matched),
-        /// if its picture is a gold coin (a finished request of the shop's own pays items).
-        fn trade_gold(&self, c: &Canvas, label: Rect) -> Option<u64> {
+        /// A finished trade's card ("x378" over "COLLECT!", `label` as matched): the gold it
+        /// pays, if its picture is a gold coin and the amount reads; and whether it is an
+        /// offer's card whose gold didn't read. A finished request of the shop's own (a cyan
+        /// arrow by "Requests" where an offer's card has a green one by "Offers") pays items.
+        fn trade_gold(&self, c: &Canvas, label: Rect) -> (Option<u64>, bool) {
             let k = label.w as f32 / 58.0;
             let at = |dx: f32, dy: f32, w: f32, h: f32| {
                 Rect::new(
@@ -6943,29 +7004,41 @@ pub mod vision {
                 )
                 .clamp(c.size().0, c.size().1)
             };
-            let coin = at(12.0, -44.0, 24.0, 14.0);
             let img = c.image();
-            let gold = (coin.y..coin.y + coin.h)
-                .flat_map(|y| (coin.x..coin.x + coin.w).map(move |x| (x, y)))
-                .filter(|&(x, y)| {
-                    let [r, g, b] = img.get(x, y).map(i32::from);
-                    r > 200 && g > 120 && b < 100 && r - b > 120
-                })
-                .count();
-            if gold * 3 < (coin.w * coin.h) as usize {
-                return None;
-            }
-            // The amount starts at the first character as tall as the rest, after the shorter
-            // "x" (which, drawn small, can come apart in two).
-            let row = c.to_orig(at(22.0, -26.0, 34.0, 17.0));
+            let count = |r: Rect, f: fn(i32, i32, i32) -> bool| {
+                (r.y..r.y + r.h)
+                    .flat_map(|y| (r.x..r.x + r.w).map(move |x| (x, y)))
+                    .filter(|&(x, y)| {
+                        let [r, g, b] = img.get(x, y).map(i32::from);
+                        f(r, g, b)
+                    })
+                    .count()
+            };
+            let request = count(at(8.0, -8.0, 14.0, 10.0), |r, _, b| b > 170 && r < 120) >= 4;
+            let coin = at(12.0, -44.0, 24.0, 14.0);
+            let gold = count(coin, |r, g, b| r > 200 && g > 120 && b < 100 && r - b > 120);
+            let amount = (gold * 3 >= (coin.w * coin.h) as usize)
+                .then(|| self.trade_amount(c, at(4.0, -26.0, 52.0, 17.0)))
+                .flatten();
+            (amount, amount.is_none() && !request)
+        }
+
+        /// The amount in a finished trade's row `row` (work space): "x378", "x18k", "x18.8k".
+        /// It is printed flush right, so the row reaches well left of where a short one
+        /// starts. The amount starts at the first character as tall as the rest, right after
+        /// the shorter "x" sitting on the same line (which, drawn small, can come apart in
+        /// two); without that "x" (cut off, or something else there) it is nothing.
+        fn trade_amount(&self, c: &Canvas, row: Rect) -> Option<u64> {
+            let row = c.to_orig(row);
             let parts = runs(&c.orig, row);
             let tallest = parts.iter().map(|p| p.h).max()?;
             let first = parts.iter().position(|p| p.h * 5 >= tallest * 4)?;
-            if first == 0 {
+            let (x, digit) = (parts.get(first.checked_sub(1)?)?, parts[first]);
+            let bottom = |p: &Rect| p.y + p.h;
+            if x.y <= digit.y || bottom(x).abs_diff(bottom(&digit)) * 4 > tallest {
                 return None;
             }
-            let x0 = parts[first].x;
-            let amount = Rect::new(x0, row.y, row.x + row.w - x0, row.h);
+            let amount = Rect::new(digit.x, row.y, row.x + row.w - digit.x, row.h);
             parse_trade(&format!("x{}", self.trade_glyphs.read(&c.orig, amount)))
         }
 
