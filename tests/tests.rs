@@ -1472,6 +1472,8 @@ mod bot {
         ("sell_gambeson_big_hud_960x540", 51235, 960, 540),
         ("refuse_warning_big_hud_960x540", 51775, 960, 540),
         ("after_sale_big_hud_960x540", 52315, 960, 540),
+        // Live, v0.4.4 in testing: a Steam purchase window (real money) over the game.
+        ("steam_purchase_960x540", 53535, 960, 540),
         ("finish_first_big_hud_960x540", 52855, 960, 540),
         ("tutorial_1280x720", 9403, 1280, 720),
     ];
@@ -6057,6 +6059,8 @@ missing_requirements_960x540 1.6 |
                 "after_sale_big_hud_960x540 1.6",
                 "City@29,305 CollectCraft@480,309 Craft@542,306 Design@250,312 FurnitureComplete@302,140 Goals@141,310",
             ),
+            // A Steam purchase window: nothing the bot would press (the loop closes the game).
+            ("steam_purchase_960x540 1.6", ""),
             (
                 "gift_offer_big_hud_960x540 1.6",
                 "Accept@431,246 Refuse@136,245",
@@ -7957,6 +7961,38 @@ missing_requirements_960x540 1.6 |
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(near(found[0], (1130, 712), 16), "{found:?}");
         assert!(found[0].1 < SLOTS_TOP_PX - 10, "{found:?}");
+    }
+
+    #[test]
+    fn a_steam_purchase_window_is_seen_and_no_game_screen_looks_like_one() {
+        // Live, v0.4.4 in testing: Steam's "Purchase" window for a $29.99 bundle opened over the
+        // game, and the bot tapped it 47 times as a story dialog. The loop now closes the game
+        // the moment it shows, before reading or deciding anything.
+        let frame_of = |img: &Image| Frame {
+            width: img.w,
+            height: img.h,
+            rgba: img
+                .px
+                .iter()
+                .flat_map(|&[r, g, b]| [r, g, b, 255])
+                .collect(),
+        };
+        assert!(vision::steam_window(&frame_of(&fixture(
+            "steam_purchase_960x540"
+        ))));
+        let mut names: Vec<&str> = SCREENS
+            .iter()
+            .map(|s| s.0)
+            .chain(PIECES.iter().map(|p| p.0))
+            .filter(|&n| n != "steam_purchase_960x540")
+            .collect();
+        names.dedup();
+        for name in names {
+            assert!(
+                !vision::steam_window(&frame_of(&fixture(name))),
+                "{name} taken for a Steam purchase window"
+            );
+        }
     }
 
     #[test]

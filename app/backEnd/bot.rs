@@ -919,6 +919,26 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
             break;
         }
 
+        // A Steam purchase window (real money) over the game: never tap anything on it. Close
+        // the game at once, whatever the restart limits (Steam's window goes with it).
+        if vision::steam_window(&frame) {
+            ctl.log(
+                "A Steam purchase window opened over the game; closing the game without \
+                 touching it (nothing is bought)",
+            );
+            ctl.record_screen(&frame, "purchase");
+            ctl.set(BotStatus::Running(
+                "Closing a Steam purchase window (restarting the game)".into(),
+            ));
+            game.close().map_err(BotStatus::Error)?;
+            screen = connect(game, ctl)?;
+            stuck = Stuck::new(&settings);
+            circles = Circles::new();
+            brain.restarted(Instant::now());
+            (pending, last) = (None, None);
+            continue;
+        }
+
         // A click is in flight: look again (capture waits for the next frame) until the game
         // reacts to it, then read the new screen straight away.
         if let Some(p) = &pending {
@@ -6038,6 +6058,31 @@ pub mod vision {
     /// Work space for a 16:9 window. Other aspect ratios keep the shorter side scaled to match.
     pub const WORK_W: u32 = 960;
     pub const WORK_H: u32 = 540;
+
+    /// A Steam purchase window (real money) is over the game: Steam's dark slate-blue fills the
+    /// middle of the frame, which the game's own screens (warm wood, purple dialogs, a dimmed
+    /// shop) never do. Live, v0.4.4 in testing: one opened over the game ("Tasteful item
+    /// bundle!", $29.99) and the bot tapped it 47 times as a story dialog until a restart.
+    pub fn steam_window(f: &Frame) -> bool {
+        let (w, h) = (f.width, f.height);
+        if w < 64 || h < 64 || f.rgba.len() < (w * h * 4) as usize {
+            return false;
+        }
+        let (cols, rows) = (30u32, 20u32);
+        let mut hit = 0;
+        for yi in 0..rows {
+            for xi in 0..cols {
+                let x = w * (14 + xi * 72 / cols) / 100;
+                let y = h * (17 + yi * 66 / rows) / 100;
+                let i = ((y * w + x) * 4) as usize;
+                let (r, g, b) = (f.rgba[i] as i32, f.rgba[i + 1] as i32, f.rgba[i + 2] as i32);
+                if r < 50 && g < 80 && b < 100 && b > r + 5 && (g - r).abs() < 35 {
+                    hit += 1;
+                }
+            }
+        }
+        hit * 100 >= cols * rows * 70
+    }
 
     /// Size of the work-space version of a `w` x `h` window.
     pub fn work_size(w: u32, h: u32) -> (u32, u32) {
