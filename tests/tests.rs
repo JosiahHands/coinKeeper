@@ -1344,6 +1344,10 @@ mod bot {
     //! - page_unlocked_big_hud_960x540: the Collection Book's "PAGE UNLOCKED" (a Studded Armor
     //!   page) with "Open Collection Book" (never pressed) and the green OK, in two pieces: the
     //!   title and the buttons. Unrecognized in v0.4.0.
+    //!
+    //! Live in v0.4.1 at the large HUD (captured at 1600x900, stored at 960x540):
+    //! - upgrade_in_progress_big_hud_960x540: the shop with a furniture upgrade still going: its
+    //!   green arrow and a "2h 59m" timer in the tag over the piece, no "COMPLETE".
 
     use coinkeeper::bot::vision::{
         self, Bubble, BubbleKind, Button, Canvas, Dir, Image, Library, OfferForm, OfferStep,
@@ -1405,6 +1409,7 @@ mod bot {
         ("camera_off_counter_big_hud_960x540", 41965, 960, 540),
         ("camera_on_counter_big_hud_960x540", 42505, 960, 540),
         ("upgrade_trunk_big_hud_960x540", 43045, 960, 540),
+        ("upgrade_in_progress_big_hud_960x540", 43585, 960, 540),
         ("tutorial_1280x720", 9403, 1280, 720),
     ];
 
@@ -4739,6 +4744,11 @@ missing_requirements_960x540 1.6 |
                 "upgrade_trunk_big_hud_960x540 1.6",
                 "Close@571,58 UpgradeGold@371,282 UpgradeNext@243,171",
             ),
+            // A furniture upgrade still going: its tag (arrow, timer) is no "COMPLETE".
+            (
+                "upgrade_in_progress_big_hud_960x540 1.6",
+                "City@29,305 Craft@542,306 Design@250,312 Goals@141,310",
+            ),
         ];
         let mut want: std::collections::BTreeMap<String, String> = V030_BUTTONS
             .lines()
@@ -6116,6 +6126,71 @@ missing_requirements_960x540 1.6 |
         }
     }
 
+    /// Drives `b` through `shop`, read every 5 s from `from` to `to` seconds after `t0`, through
+    /// each re-centring (Design, then Done): when each one started.
+    fn recentre_times(b: &mut Brain, shop: &Reading, t0: Instant, from: u64, to: u64) -> Vec<u64> {
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let design = Reading {
+            size: (600, 338),
+            buttons: vec![
+                (Button::EditShop, (566, 313)),
+                (Button::DesignDone, (301, 304)),
+            ],
+            ..Reading::default()
+        };
+        let mut times = Vec::new();
+        for n in (from..=to).step_by(5) {
+            let a = b.decide(shop, s(n));
+            if recenters(&a) {
+                times.push(n);
+                let (at, _) = clicked(a);
+                b.clicked(at, s(n));
+                let (at, why) = clicked(b.decide(&design, s(n + 2)));
+                assert_eq!(at, (301, 304), "{why}");
+                b.clicked(at, s(n + 2));
+            }
+        }
+        times
+    }
+
+    #[test]
+    fn a_quiet_shop_is_recentred_less_and_less_often() {
+        // Live in v0.4.1 the shop was just quiet, and Design, Done ran every 3 minutes. Each
+        // re-centring no customer follows doubles the wait for the next: 3, 6, then 12
+        // minutes at most.
+        let t0 = Instant::now();
+        let quiet = build_shop(30_000_000);
+        let mut b = build_brain(no_build());
+        assert_eq!(
+            recentre_times(&mut b, &quiet, t0, 0, 2_700),
+            [180, 540, 1_260, 1_980, 2_700]
+        );
+        // A customer shows: back to 3 minutes.
+        let with_customer = Reading {
+            bubbles: vec![Bubble {
+                center: (200, 150),
+                tail: (200, 170),
+                kind: BubbleKind::Item,
+                yellow: false,
+                scale: 1.0,
+                score: 0.9,
+            }],
+            ..quiet.clone()
+        };
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let (at, why) = clicked(b.decide(&with_customer, s(2_800)));
+        assert!(why.contains("customer"), "{why}");
+        b.clicked(at, s(2_800));
+        assert_eq!(
+            recentre_times(&mut b, &quiet, t0, 2_805, 3_700),
+            [2_980, 3_340]
+        );
+        // A restarted game starts afresh too.
+        recentre_times(&mut b, &quiet, t0, 3_705, 4_000);
+        b.restarted(s(4_000));
+        assert_eq!(recentre_times(&mut b, &quiet, t0, 4_005, 4_200), [4_185]);
+    }
+
     #[test]
     fn a_look_goes_on_past_an_arrow_not_yet_pressed_or_not_yet_turned() {
         let t0 = Instant::now();
@@ -6273,6 +6348,37 @@ missing_requirements_960x540 1.6 |
             }
         }
         assert!(vision::complete_bars(&timer).is_empty());
+    }
+
+    #[test]
+    fn an_upgrade_still_going_is_no_complete_tag_to_tap() {
+        // Live: a piece's upgrade with "2h 59m" to go (its tag: green arrow, timer) over the
+        // shop at 1600x900, the HUD large. Read at either HUD size, nothing is taken for a
+        // "COMPLETE".
+        let img = fixture("upgrade_in_progress_big_hud_960x540");
+        assert!(vision::complete_bars(&img).is_empty());
+        for hud in vision::HUD_SIZES {
+            let r = Library::get().read(&Canvas::with_hud(img.clone(), hud));
+            assert!(r.shop || hud < 1.5, "{hud}: {:?}", r.seen);
+            assert!(
+                r.button(Button::FurnitureComplete).is_none(),
+                "{hud}: {:?}",
+                r.buttons
+            );
+            // Nor is the tag (about 615..695, 205..230 at 1600x900) tapped as anything else.
+            let t0 = Instant::now();
+            let mut b = build_brain(no_build());
+            for n in 0..5 {
+                if let Action::Click { at, why, .. } = b.decide(&r, t0 + Duration::from_secs(n)) {
+                    let p = px_of(&r, at);
+                    assert!(
+                        !((590..=720).contains(&p.0) && (180..=250).contains(&p.1)),
+                        "{hud}: {why} at {p:?}"
+                    );
+                    b.clicked(at, t0 + Duration::from_secs(n));
+                }
+            }
+        }
     }
 }
 

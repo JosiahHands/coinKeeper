@@ -2156,8 +2156,13 @@ const RECENTER: &[Step] = &[
 ];
 
 /// The shop has shown no customer this long: the counter is taken to be out of view (they
-/// come every few seconds to it), and brought back ([`RECENTER`]). Again only after as long.
+/// come every few seconds to it), and brought back ([`RECENTER`]). If still none shows, the
+/// shop is more likely just quiet: the wait for the next doubles each time, up to
+/// [`COUNTER_LOST_MAX`] (a live session re-centred every 3 minutes for 20 minutes of an empty
+/// shop), and is back to this once a customer shows.
 const COUNTER_LOST_AFTER: Duration = Duration::from_secs(3 * 60);
+/// The longest wait between two re-centrings while no customer shows (3, 6, then 12 minutes).
+const COUNTER_LOST_MAX: Duration = Duration::from_secs(12 * 60);
 /// A gap this long between two looks at the shop view was time spent elsewhere (see
 /// [`Brain::shop_view`]); the shop is otherwise read about every second.
 const SHOP_AWAY: Duration = Duration::from_secs(15);
@@ -2533,6 +2538,10 @@ pub struct Brain {
     /// away from the shop view since (see [`Brain::shop_view`]), so only time spent looking at
     /// the shop counts.
     customer_seen: Option<Instant>,
+    /// How long the shop may show no customer before the counter is brought back into view:
+    /// [`COUNTER_LOST_AFTER`], doubled (up to [`COUNTER_LOST_MAX`]) by every re-centring that
+    /// no customer has followed yet.
+    counter_lost_after: Duration,
     /// When the shop view was last decided on.
     shop_last: Option<Instant>,
     /// A tap may just have moved the camera (onto a "COMPLETE"): bring the counter back the
@@ -2632,6 +2641,7 @@ impl Brain {
             furniture_at: Vec::new(),
             upgrade_seen: Vec::new(),
             customer_seen: None,
+            counter_lost_after: COUNTER_LOST_AFTER,
             shop_last: None,
             recenter_soon: false,
             spending: None,
@@ -2820,17 +2830,29 @@ impl Brain {
         }
     }
 
-    /// A customer showed (or the counter was just brought back into view): the camera is on
-    /// the counter.
+    /// A customer showed: the camera is on the counter, and the shop isn't quiet.
     fn counter_in_view(&mut self, now: Instant) {
+        self.customer_seen = Some(now);
+        self.recenter_soon = false;
+        self.counter_lost_after = COUNTER_LOST_AFTER;
+    }
+
+    /// The counter is being brought back into view ([`RECENTER`]) at `now`. If that was for
+    /// no customer showing (not for a tap that may have moved the camera), the next wait is
+    /// twice as long (up to [`COUNTER_LOST_MAX`]) until a customer shows.
+    fn recentering(&mut self, now: Instant) {
+        if !self.recenter_soon {
+            self.counter_lost_after = (self.counter_lost_after * 2).min(COUNTER_LOST_MAX);
+        }
         self.customer_seen = Some(now);
         self.recenter_soon = false;
     }
 
     /// The shop view is showing at `now`. A gap since it last showed of over [`SHOP_AWAY`]
     /// was time spent elsewhere (the city, the market, a menu), when no customer could show:
-    /// it doesn't count towards [`COUNTER_LOST_AFTER`]. Back from a long trip, the counter is
-    /// taken to be out of view only if the shop then still shows no customer for long enough.
+    /// it doesn't count towards the wait for a customer ([`COUNTER_LOST_AFTER`]). Back from a
+    /// long trip, the counter is taken to be out of view only if the shop then still shows no
+    /// customer for long enough.
     fn shop_view(&mut self, now: Instant) {
         if let (Some(last), Some(seen)) = (self.shop_last, self.customer_seen.as_mut()) {
             let away = now.saturating_duration_since(last);
@@ -2872,6 +2894,7 @@ impl Brain {
         self.text_since = None;
         self.no_sell_since = None;
         self.customer_seen = None;
+        self.counter_lost_after = COUNTER_LOST_AFTER;
     }
 
     /// The game was restarted: forget screen-specific memory.
@@ -2879,6 +2902,7 @@ impl Brain {
         self.errand = None;
         // (A new game starts with the camera on the counter.)
         self.customer_seen = None;
+        self.counter_lost_after = COUNTER_LOST_AFTER;
         self.recenter_soon = false;
         self.unknown_since = None;
         self.text_since = None;
@@ -3341,13 +3365,13 @@ impl Brain {
             let lost = self.recenter_soon
                 || self
                     .customer_seen
-                    .is_some_and(|t| now.duration_since(t) >= COUNTER_LOST_AFTER);
+                    .is_some_and(|t| now.duration_since(t) >= self.counter_lost_after);
             if lost
                 && self.build.is_none()
                 && r.button(Button::Design).is_some()
                 && self.can(RECENTER)
             {
-                self.counter_in_view(now);
+                self.recentering(now);
                 self.start(
                     "Bringing the counter back into view (Design, then Done)",
                     RECENTER,
