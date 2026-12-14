@@ -9962,7 +9962,8 @@ pub mod vision {
         }
     }
 
-    /// The big white "LEVEL UP!" across the top of a level up screen, over its button `b`.
+    /// The big white (or gold) "LEVEL UP!" across the top of a level up screen, over its
+    /// button `b`.
     fn level_up_title(img: &Image, b: Rect) -> bool {
         let area = Rect::new(
             b.x.saturating_sub(b.w / 4),
@@ -9971,11 +9972,18 @@ pub mod vision {
             img.h * 17 / 100,
         )
         .clamp(img.w, img.h);
-        let white = (area.y..area.y + area.h)
+        // (The shop's own "LEVEL UP!" is gold, its Continue off to the right: live, v0.4.5 in
+        // testing, the bot tapped past it for minutes.)
+        let title = |[r, g, b]: [u8; 3]| {
+            let white = r > 235 && g > 235 && b > 235;
+            let gold = r > 220 && g > 170 && b < 110 && r >= g;
+            white || gold
+        };
+        let lit = (area.y..area.y + area.h)
             .flat_map(|y| (area.x..area.x + area.w).map(move |x| (x, y)))
-            .filter(|&(x, y)| img.get(x, y).iter().all(|&c| c > 235))
+            .filter(|&(x, y)| title(img.get(x, y)))
             .count();
-        white * 100 >= (area.w * area.h) as usize * 8
+        lit * 100 >= (area.w * area.h) as usize * 8
     }
 
     /// A red "!" badge where Craft's count goes (see [`Reading::craft_notice`]): a blob of

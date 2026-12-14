@@ -1493,6 +1493,8 @@ mod bot {
         ("shop_boots_bubble_big_hud_960x540", 58335, 960, 540),
         // ...and the King's crown token over the counter, with four crafts Ready, that night.
         ("shop_kings_token_counter_big_hud_960x540", 58875, 960, 540),
+        // ...and the shop's own "LEVEL UP!" (gold, Continue off to the right) that night.
+        ("shop_level_up_big_hud_960x540", 59415, 960, 540),
         ("finish_first_big_hud_960x540", 52855, 960, 540),
         ("tutorial_1280x720", 9403, 1280, 720),
     ];
@@ -5999,6 +6001,11 @@ mod bot {
         let r = at_big("worker_level_up_live_big_hud_1600x900");
         let (tap, why) = clicked(real_brain(Settings::default()).decide(&r, Instant::now()));
         assert!(near(px_of(&r, tap), (1104, 786), 30), "{tap:?} {why}");
+        // The shop's own level up (v0.4.5 in testing, level 32): its "LEVEL UP!" is gold, not
+        // white, and it was tapped past for two minutes until the game was restarted.
+        let r = at_big("shop_level_up_big_hud_960x540");
+        let (tap, why) = clicked(real_brain(Settings::default()).decide(&r, Instant::now()));
+        assert!(near(px_of(&r, tap), (1096, 778), 30), "{tap:?} {why}");
     }
 
     #[test]
@@ -6521,6 +6528,8 @@ missing_requirements_960x540 1.6 |
                 "shop_boots_bubble_big_hud_960x540 1.6",
                 "City@29,305 Craft@542,306 Design@250,312 FurnitureComplete@182,40 Goals@141,310",
             ),
+            // v0.4.5: the shop's own "LEVEL UP!" (its Continue is read as the scene's tap).
+            ("shop_level_up_big_hud_960x540 1.6", ""),
             // v0.4.5: the King's crown token over the counter (no button), four crafts Ready.
             (
                 "shop_kings_token_counter_big_hud_960x540 1.6",
