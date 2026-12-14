@@ -3342,6 +3342,14 @@ impl Brain {
     /// Record a click that was sent.
     pub fn clicked(&mut self, at: (u32, u32), now: Instant) {
         self.recent.push((at, now));
+        // An errand's next step waits from when this one was sent, not decided on: a click
+        // waits out its delay first (up to two seconds), which left the camera half a second
+        // to settle on the counter after Go back.
+        if self.errand_undo.is_some()
+            && let Some(e) = self.errand.as_mut()
+        {
+            e.since = e.since.max(now);
+        }
         // Only taps actually sent count towards a burst (one held back or failed doesn't), and
         // only they are judged by the "Ready" labels after them.
         if self
@@ -3645,6 +3653,9 @@ impl Brain {
     /// The game was restarted: forget screen-specific memory.
     pub fn restarted(&mut self, _now: Instant) {
         self.errand = None;
+        // (A build trip from before would keep the counter from being brought back.)
+        self.build = None;
+        self.recenter_fails = 0;
         self.crafting = None;
         // (A new game starts with its own camera, which on a big HUD hid the counter under the
         // crafting bar: brought back once no customer is left to serve.)
@@ -4037,8 +4048,18 @@ impl Brain {
     /// being brought back into view (live, v0.4.5 in testing: Design pressed just as the city
     /// opened, no sale for two minutes after).
     fn end_errand(&mut self) {
-        if self.errand.take().is_some_and(|e| e.steps == EXPAND_SHOP) {
+        let Some(e) = self.errand.take() else {
+            return;
+        };
+        if e.steps == EXPAND_SHOP {
             self.build = self.build.filter(|t| !t.expand);
+        }
+        // A re-centring that gave up half way (timed out, or a press held back while the shop
+        // faded in) leaves the counter where it was: again at once (live, Edit Shop didn't
+        // open once, and no sale for 5 minutes).
+        if e.steps == RECENTER && self.recenter_fails < RECENTER_RETRIES {
+            self.recenter_fails += 1;
+            self.camera_reset = true;
         }
     }
 
@@ -4304,7 +4325,11 @@ impl Brain {
         //    when what they want is out of stock).
         if r.selling() {
             self.errand = None;
-            self.tapped_bubble = None;
+            // A customer after all: a spot given up on before starts afresh (the shopkeeper's
+            // own bubble never gets this far).
+            if let Some((at, _)) = self.tapped_bubble.take() {
+                self.dead_bubbles.retain(|&(p, _, _)| !same_bubble(p, at));
+            }
             self.counter_in_view(now);
             return self.serve(r, now);
         }
@@ -6195,12 +6220,6 @@ impl Brain {
                 return None;
             }
             if now.duration_since(e.since) >= ERRAND_STEP_TIMEOUT {
-                // A re-centring that gave up half way leaves the counter where it was: again
-                // at once (live, Edit Shop didn't open once, and no sale for 5 minutes).
-                if e.steps == RECENTER && self.recenter_fails < RECENTER_RETRIES {
-                    self.recenter_fails += 1;
-                    self.camera_reset = true;
-                }
                 self.end_errand();
                 return None;
             }
@@ -10042,8 +10061,8 @@ pub mod vision {
 
     /// Whether the first crafting slot left of Craft (at `craft`) shows: a craft under way or
     /// done. Every slot's round face is green (its ring, its background), whatever the item;
-    /// the shop floor where an empty bar leaves it is not (live: 37% green and more on a slot,
-    /// 5% at most without).
+    /// the shop floor where an empty bar leaves it is not (on the captures: 32% green and more
+    /// on a slot, 15% at most without, a lawn behind the bar with the camera off the counter).
     fn slot_shows(c: &Canvas, craft: (u32, u32)) -> bool {
         let Some(x) = craft.0.checked_sub(SLOT_FIRST_DX) else {
             return true;
@@ -10059,7 +10078,7 @@ pub mod vision {
                 g > r + 30 && g > b + 15
             })
             .count();
-        cells == 0 || green * 100 >= cells * 20
+        cells == 0 || green * 100 >= cells * 25
     }
 
     /// The red-orange of a dialog's "No" (and Cancel) button.
