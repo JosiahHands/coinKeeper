@@ -3310,7 +3310,7 @@ impl Brain {
                 _ => Some(now + CLICK_COOLDOWN),
             };
         }
-        self.errand = None;
+        self.end_errand();
         self.errand_undo = None;
         self.tapped_bubble = None;
         self.decided = None;
@@ -4000,6 +4000,16 @@ impl Brain {
     fn arm(&mut self, t: Timer, to: Option<Instant>) {
         let before = std::mem::replace(self.timer(t), to);
         self.armed = Some((t, before));
+    }
+
+    /// The errand under way gave up (or its click was held back). A look into expanding the
+    /// shop that never reached its plot ends with it: left waiting, it kept the counter from
+    /// being brought back into view (live, v0.4.5 in testing: Design pressed just as the city
+    /// opened, no sale for two minutes after).
+    fn end_errand(&mut self) {
+        if self.errand.take().is_some_and(|e| e.steps == EXPAND_SHOP) {
+            self.build = self.build.filter(|t| !t.expand);
+        }
     }
 
     fn can(&self, steps: &[Step]) -> bool {
@@ -6162,7 +6172,7 @@ impl Brain {
                     self.recenter_fails += 1;
                     self.camera_reset = true;
                 }
-                self.errand = None;
+                self.end_errand();
                 return None;
             }
             return Some(Action::Wait(format!("{}...", e.name)));

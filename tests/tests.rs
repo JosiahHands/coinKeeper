@@ -7695,6 +7695,44 @@ missing_requirements_960x540 1.6 |
     }
 
     #[test]
+    fn a_look_into_expanding_that_gives_up_doesnt_keep_the_counter_hidden() {
+        // Live, v0.4.5 in testing: Design pressed for an expansion just as the city opened; the
+        // errand gave up there, but the look stayed "under way" for two minutes, and back in
+        // the shop the counter wasn't brought back into view meanwhile: no sale.
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let city = Reading {
+            size: (600, 338),
+            buttons: vec![(Button::Shop, (29, 305)), (Button::Market, (141, 305))],
+            ..Reading::default()
+        };
+        let quiet = build_shop(30_000_000);
+        let mut b = build_brain(Settings {
+            build_upgrades: false,
+            use_market: false,
+            ..Settings::default()
+        });
+        trust_gold(&mut b, 30_000_000);
+        let (at, why) = clicked(b.decide(&quiet, s(0)));
+        assert!(why.contains("expanding"), "{why}");
+        b.clicked(at, s(0));
+        // In the city, Edit Shop never shows: the errand gives up, then back to the shop.
+        let mut n = 2;
+        loop {
+            assert!(n < 40, "never went back to the shop");
+            if let Action::Click { at, .. } = b.decide(&city, s(n)) {
+                b.clicked(at, s(n));
+                if at == (29, 305) {
+                    break;
+                }
+            }
+            n += 2;
+        }
+        let a = b.decide(&quiet, s(n + 3));
+        assert!(recenters(&a), "{a:?}");
+    }
+
+    #[test]
     fn a_held_back_trip_is_tried_again_soon() {
         let t0 = Instant::now();
         let mut b = real_brain(Settings::default());
