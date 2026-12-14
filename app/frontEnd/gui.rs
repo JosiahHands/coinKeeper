@@ -918,6 +918,13 @@ impl App {
             });
             ui.add_space(2.0);
             ui.add(egui::Label::new(RichText::new(&detail).color(theme::MUTED)).wrap());
+            // What only the player can fix in the game (the inventory full, a furniture upgrade
+            // with no room), for as long as the bot sees it.
+            if active {
+                for todo in &self.stats.needs_player {
+                    ui.add(egui::Label::new(RichText::new(todo).color(theme::WARN)).wrap());
+                }
+            }
             if let BotStatus::GameNotFound(_) = status
                 && ui.link("Set where Shop Titans is installed").clicked()
             {

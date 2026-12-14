@@ -1368,6 +1368,37 @@ mod bot {
     //! - craft_locked_big_hud_960x540: armor, shoes: Flip-Flops 2 (a blueprint to research, 428/1
     //!   scrolls, no red count on it), Trailblazers 1 and Leather Boots 1, craftable. Tapped, the
     //!   locked one opened its Blueprint Research: the game said no every 2 min one morning.
+    //!
+    //! Live in v0.4.3 at the large HUD (level-31 shop, inventory full, four crafts "Ready",
+    //! December 2026; captured at 1600x900, stored at 960x540). No sale in 40 minutes: after
+    //! Design, Done the counter sits low, the queue half under the crafting slots.
+    //! - shop_customers_under_bar_big_hud_960x540: three bubbles: a yellow one with a red gift
+    //!   (a customer's gift) at 840,665 of 1600x900, the front customer's armor bubble at 920,725
+    //!   with its lower half and tail under the Ready slots, and the shopkeeper's own bubble (a
+    //!   purple gift, behind the counter) at 975,605, which never reacts to a tap.
+    //! - shop_counter_low_big_hud_960x540: the same view: a yellow lightning bubble (a helper's
+    //!   free energy) at 840,665 and a story NPC's "!" at 922,712, half under the slots.
+    //! - shop_zoomed_in_big_hud_960x540: the camera nearer, a purple-gift bubble at 1130,725 all
+    //!   but its top under the third Ready slot.
+    //! - after_sale_big_hud_960x540: the same shop just after selling to the front customer.
+    //! - gift_offer_big_hud_960x540: what the yellow gift bubble opens: "Geo has a gift for
+    //!   you!" (Gift FREE!) with Refuse, Accept and Wait.
+    //! - gift_open_big_hud_960x540: after Accept, letterboxed: "Click to open the gift!".
+    //! - helper_offer_big_hud_960x540: the lightning bubble's "Aliv wants to help with
+    //!   cleaning!" (+420 energy, FREE!) with Refuse, Accept and Wait.
+    //! - story_big_hud_960x540: the "!" NPC's story line (Donovan), letterboxed, with its ▼.
+    //! - sell_gambeson_big_hud_960x540: the armor bubble's "Ninja Lv. 16 wants to buy"
+    //!   (Gambeson, 290) at energy 273/293, with Small talk, Discount, Surcharge, Sell.
+    //! - refuse_warning_big_hud_960x540: "Warning! ... Donovan will return later" (No, Yes) after
+    //!   turning a customer away, at this HUD.
+    //!
+    //! Live in v0.4.3 at the large HUD (level-31 shop, gold 31.21M, December 2026), the
+    //! inventory full and a Trunk's finished upgrade with no room to go in:
+    //! - finish_first_big_hud_960x540: "Furniture Upgrade - Trunk is ready to upgrade. Finish it
+    //!   before starting a new one." (No, Yes) over a Leather Bin's upgrade dialog, its gem
+    //!   "Instant upgrade" 40 behind (never pressed). Unrecognized, and tapped past.
+    //! - crafts_ready_big_hud_960x540: the shop's bottom bar with all four slots "Ready" (kept
+    //!   in one piece), each tap on them answered "Your inventory is full.".
 
     use coinkeeper::bot::vision::{
         self, Bubble, BubbleKind, Button, Canvas, Dir, Image, Library, OfferForm, OfferStep,
@@ -1431,6 +1462,33 @@ mod bot {
         ("upgrade_trunk_big_hud_960x540", 43045, 960, 540),
         ("upgrade_in_progress_big_hud_960x540", 43585, 960, 540),
         ("worker_level_up_big_hud_960x540", 46915, 960, 540),
+        ("shop_customers_under_bar_big_hud_960x540", 47455, 960, 540),
+        ("shop_counter_low_big_hud_960x540", 47995, 960, 540),
+        ("shop_zoomed_in_big_hud_960x540", 48535, 960, 540),
+        ("gift_offer_big_hud_960x540", 49075, 960, 540),
+        ("gift_open_big_hud_960x540", 49615, 960, 540),
+        ("helper_offer_big_hud_960x540", 50155, 960, 540),
+        ("story_big_hud_960x540", 50695, 960, 540),
+        ("sell_gambeson_big_hud_960x540", 51235, 960, 540),
+        ("refuse_warning_big_hud_960x540", 51775, 960, 540),
+        ("after_sale_big_hud_960x540", 52315, 960, 540),
+        // Live, v0.4.4 in testing: a Steam purchase window (real money) over the game.
+        ("steam_purchase_960x540", 53535, 960, 540),
+        // The in-game store: real-money offers on big green buttons ("Subscribe Now! $9.99").
+        ("store_offers_big_hud_960x540", 54075, 960, 540),
+        // Live, v0.4.4 in testing: a quest's battle in an ice cave, dark slate-blue all over
+        // (taken for a Steam window by its colour alone), and the city dimming before it.
+        ("quest_battle_ice_cave_960x540", 54615, 960, 540),
+        ("city_dimming_960x540", 55155, 960, 540),
+        // A dungeon reaching a new level after a quest: its Continue has no worker's badge above.
+        ("dungeon_level_up_960x540", 55695, 960, 540),
+        // Live, v0.4.4 in testing: the King's customer, whose crown-token bubble opens "THE KING'S
+        // VAULTS" (real-money packs, the $29.99 one right where the bubble was), that store, and a
+        // worker's level up as captured live at 1600x900 (its Continue matched no button picture).
+        ("shop_kings_vault_bubble_big_hud_960x540", 56235, 960, 540),
+        ("kings_vaults_big_hud_960x540", 56775, 960, 540),
+        ("worker_level_up_live_big_hud_1600x900", 57315, 1600, 900),
+        ("finish_first_big_hud_960x540", 52855, 960, 540),
         ("tutorial_1280x720", 9403, 1280, 720),
     ];
 
@@ -1563,6 +1621,8 @@ mod bot {
         ("craft_locked_big_hud_960x540", 46545, 0, 260, 960, 280),
         ("craft_notice_big_hud_960x540", 46145, 760, 360, 200, 180),
         ("craft_notice_big_hud_960x540", 46325, 0, 420, 100, 120),
+        // Live in v0.4.3: the shop's bottom bar with four finished crafts.
+        ("crafts_ready_big_hud_960x540", 53395, 0, 400, 960, 140),
     ];
 
     pub(super) fn fixture(name: &str) -> Image {
@@ -2743,10 +2803,15 @@ mod bot {
         let much_later = b.decide(&shop, t0 + Duration::from_secs(6 * 60));
         assert!(matches!(much_later, Action::Click { at, .. } if at == ready));
 
-        // A collect that works isn't blocked: the shop shows next, and it counts.
+        // A collect that works isn't blocked: the shop shows next, its Ready gone, and it counts.
         let mut b = brain_with(Settings::default(), ALL);
         act(&mut b, &shop, s(0));
-        b.decide(&shop, s(1));
+        let mut collected = shop.clone();
+        collected
+            .buttons
+            .retain(|(b, _)| *b != Button::CollectCraft);
+        b.decide(&collected, s(2));
+        b.decide(&collected, s(4));
         assert_eq!(b.take_done(), Some(Intent::CollectCraft));
     }
 
@@ -2754,7 +2819,8 @@ mod bot {
     fn a_full_inventory_doesnt_keep_the_bot_tapping_finished_crafts_over_customers() {
         // Live, v0.4.2: four finished crafts, the inventory full. Every tap on a "Ready" got
         // "Your inventory is full." (floating text, no popup) and the slot stayed Ready; the bot
-        // tapped them ~3 a second for 10 min while a customer waited at the counter.
+        // tapped them ~3 a second for 10 min while a customer waited at the counter, and logged
+        // each tap as "Collected a finished craft" (66 in 25 min in v0.4.3, none real).
         let readies = [(504, 500), (591, 500), (681, 500), (768, 500)];
         let customer = Bubble {
             center: (400, 250),
@@ -2772,98 +2838,173 @@ mod bot {
                 (Button::Craft, (902, 508)),
                 (Button::CollectCraft, ready),
             ],
+            crafts_ready: 4,
             bubbles: vec![customer],
             ..Reading::default()
         };
         let mut b = brain_with(no_build(), ALL);
         let t0 = Instant::now();
         let s = |ms: u64| t0 + Duration::from_millis(ms);
-        let mut taps = 0;
-        let mut served = None;
+        let (mut taps, mut served, mut counted) = (0, 0, 0);
         for n in 0..40u64 {
             let now = s(n * 400);
-            match b.decide(&shop(readies[n as usize % 4]), now) {
-                Action::Click { at, intent, .. } => {
-                    b.clicked(at, now);
-                    b.reacted(at);
-                    match intent {
-                        Intent::CollectCraft => taps += 1,
-                        Intent::Customer => {
-                            served = Some(n);
-                            break;
-                        }
-                        other => panic!("{other:?}"),
-                    }
+            let a = b.decide(&shop(readies[n as usize % 4]), now);
+            counted += usize::from(b.take_done() == Some(Intent::CollectCraft));
+            if let Action::Click { at, intent, .. } = a {
+                b.clicked(at, now);
+                b.reacted(at);
+                match intent {
+                    Intent::CollectCraft => taps += 1,
+                    Intent::Customer => served += 1,
+                    other => panic!("{other:?}"),
                 }
-                Action::Wait(_) => {}
             }
         }
         assert!(
-            served.is_some(),
+            served > 0,
             "never served the customer ({taps} taps on Ready)"
         );
-        assert!(taps <= 8, "{taps} taps on crafts the game won't take");
+        assert!(taps <= 3, "{taps} taps on crafts the game won't take");
+        assert_eq!(
+            counted, 0,
+            "collects the game said no to were counted and logged"
+        );
         assert!(
             b.take_notes().iter().any(|n| n.contains("inventory full")),
             "no word in the log of why"
         );
+        assert!(
+            b.needs_player(s(16_000))
+                .iter()
+                .any(|n| n.starts_with("Inventory full")),
+            "nothing tells the player"
+        );
+        let collects = |a: &Action| {
+            matches!(
+                a,
+                Action::Click {
+                    intent: Intent::CollectCraft,
+                    ..
+                }
+            )
+        };
         // Still left alone two minutes on (no customer now)...
         let alone = Reading {
             bubbles: vec![],
             ..shop(readies[0])
         };
         let later = b.decide(&alone, t0 + Duration::from_secs(2 * 60));
-        assert!(
-            !matches!(
-                later,
-                Action::Click {
-                    intent: Intent::CollectCraft,
-                    ..
-                }
-            ),
-            "{later:?}"
-        );
+        assert!(!collects(&later), "{later:?}");
         // ...tried again once the pause is over.
         let after = b.decide(&alone, t0 + Duration::from_secs(4 * 60));
-        assert!(
-            matches!(
-                after,
-                Action::Click {
-                    intent: Intent::CollectCraft,
-                    ..
-                }
-            ),
-            "{after:?}"
+        assert!(collects(&after), "{after:?}");
+
+        // A sale makes room: a finished craft is tapped again, and the first tap the game says
+        // no to pauses collecting again.
+        let mut b = brain_with(no_build(), ALL);
+        for n in 0..40u64 {
+            let now = s(n * 400);
+            if let Action::Click { at, .. } = b.decide(&alone, now) {
+                b.clicked(at, now);
+                b.reacted(at);
+            }
+        }
+        let t = s(20_000);
+        assert!(!collects(&b.decide(&alone, t)), "not paused");
+        let sell = sell_dialog(Some(10));
+        assert_eq!(act(&mut b, &sell, t).1, Intent::Sell);
+        let (at, intent) = act(&mut b, &alone, t + Duration::from_secs(1));
+        assert_eq!(
+            (at, intent),
+            (readies[0], Intent::CollectCraft),
+            "after a sale"
         );
+        b.decide(&alone, t + Duration::from_millis(2200));
+        let a = b.decide(&alone, t + Duration::from_millis(2800));
+        assert!(!collects(&a), "{a:?}");
+        let a = b.decide(&alone, t + Duration::from_secs(60));
+        assert!(!collects(&a), "paused again: {a:?}");
 
         // A click that wasn't sent (decided on, then held back) doesn't count towards a burst.
         let mut b = brain_with(no_build(), ALL);
         for n in 0..20u64 {
             let now = s(n * 400);
             let a = b.decide(&alone, now);
-            assert!(
-                matches!(
-                    a,
-                    Action::Click {
-                        intent: Intent::CollectCraft,
-                        ..
-                    }
-                ),
-                "unsent {n}: {a:?}"
-            );
+            assert!(collects(&a), "unsent {n}: {a:?}");
         }
+    }
 
-        // Finished crafts that are collected (each slot then busy again) are never held back.
+    #[test]
+    fn a_shop_full_of_finished_crafts_is_all_collected_and_counted() {
+        // Back after a while away: ten finished crafts. Each tap takes one (its "Ready" gone, the
+        // others moving up, the one found moving about): all collected one after the other and
+        // each counted, no pause. (In v0.4.3 any 8 taps within a minute paused collecting.)
+        let readies = [(504, 500), (591, 500), (681, 500), (768, 500)];
+        let shop = |n: u32| {
+            let mut buttons = vec![(Button::City, (29, 507)), (Button::Craft, (902, 508))];
+            if n > 0 {
+                buttons.push((Button::CollectCraft, readies[n as usize % 4]));
+            }
+            Reading {
+                size: (960, 540),
+                shop: true,
+                buttons,
+                crafts_ready: n,
+                ..Reading::default()
+            }
+        };
         let mut b = brain_with(no_build(), ALL);
-        for n in 0..12u64 {
-            let now = t0 + Duration::from_secs(n * 30);
+        let mut t = Instant::now();
+        let mut counted = 0;
+        for n in (1..=10u32).rev() {
             assert_eq!(
-                act(&mut b, &shop(readies[n as usize % 4]), now).1,
+                act(&mut b, &shop(n), t).1,
                 Intent::CollectCraft,
-                "collect {n}"
+                "collect {}",
+                11 - n
             );
-            b.decide(&alone, now + Duration::from_secs(1));
+            counted += usize::from(b.take_done() == Some(Intent::CollectCraft));
+            b.decide(&shop(n - 1), t + Duration::from_millis(1000));
+            t += Duration::from_millis(1600);
         }
+        b.decide(&shop(0), t);
+        counted += usize::from(b.take_done() == Some(Intent::CollectCraft));
+        assert_eq!(counted, 10, "collects counted (and logged)");
+        assert!(
+            !b.take_notes().iter().any(|n| n.contains("inventory")),
+            "paused collecting"
+        );
+        assert!(b.needs_player(t).is_empty());
+    }
+
+    #[test]
+    fn a_collect_sent_late_is_still_judged_by_the_view_it_was_chosen_on() {
+        // A slow read or click: the tap goes out over a second after the shop view it was
+        // chosen on. One fewer "Ready" after it is still a collect (it used to take the count
+        // before as 1, and four to three as the game saying no).
+        let shop = |n: u32| Reading {
+            size: (960, 540),
+            shop: true,
+            buttons: vec![
+                (Button::City, (29, 507)),
+                (Button::Craft, (902, 508)),
+                (Button::CollectCraft, (504, 500)),
+            ],
+            crafts_ready: n,
+            ..Reading::default()
+        };
+        let mut b = brain_with(no_build(), ALL);
+        let t = Instant::now();
+        let (at, intent) = match b.decide(&shop(4), t) {
+            Action::Click { at, intent, .. } => (at, intent),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(intent, Intent::CollectCraft);
+        b.clicked(at, t + Duration::from_millis(1800));
+        b.reacted(at);
+        b.decide(&shop(3), t + Duration::from_millis(3000));
+        b.decide(&shop(3), t + Duration::from_millis(3600));
+        assert_eq!(b.take_done(), Some(Intent::CollectCraft));
     }
 
     #[test]
@@ -2910,6 +3051,272 @@ mod bot {
             matches!(later, Action::Click { at, .. } if at == complete),
             "{later:?}"
         );
+    }
+
+    #[test]
+    fn a_complete_that_shows_somewhere_new_each_tap_isnt_tapped_forever() {
+        // A tap on "COMPLETE" can take the camera to it, so the one the game won't take may
+        // show a little elsewhere each time: no spot reaches its own three taps, but all the
+        // taps together still stop.
+        let shop = |at: (u32, u32)| Reading {
+            size: (960, 540),
+            shop: true,
+            buttons: vec![
+                (Button::City, (29, 507)),
+                (Button::Craft, (902, 508)),
+                (Button::FurnitureComplete, at),
+            ],
+            ..Reading::default()
+        };
+        let design = Reading {
+            size: (960, 540),
+            buttons: vec![(Button::DesignDone, (880, 500))],
+            ..Reading::default()
+        };
+        let mut b = brain_with(no_build(), ALL);
+        let t0 = Instant::now();
+        let mut taps = 0;
+        for n in 0..60u64 {
+            let now = t0 + Duration::from_secs(n * 4);
+            // Never twice within 25 px of an earlier spot.
+            let spot = (
+                100 + (n as u32 / 2 % 10) * 70,
+                150 + (n as u32 / 2 % 3) * 60,
+            );
+            let r = if n % 2 == 0 {
+                shop(spot)
+            } else {
+                design.clone()
+            };
+            if let Action::Click { at, .. } = b.decide(&r, now) {
+                b.clicked(at, now);
+                b.reacted(at);
+                taps += usize::from(at == spot && n % 2 == 0);
+            }
+        }
+        assert!(taps <= 6, "{taps} taps on a COMPLETE the game won't take");
+        assert!(
+            b.take_notes().iter().any(|n| n.contains("move furniture")),
+            "nothing tells the player what to do"
+        );
+        // Nor when it stays put three taps at a time (each spot left alone in turn keeps its
+        // taps in the count of them all).
+        let mut b = brain_with(no_build(), ALL);
+        let mut taps = 0;
+        for n in 0..60u64 {
+            let now = t0 + Duration::from_secs(n * 4);
+            let spot = (100 + (n as u32 / 6 % 10) * 70, 200);
+            let r = if n % 2 == 0 {
+                shop(spot)
+            } else {
+                design.clone()
+            };
+            if let Action::Click { at, .. } = b.decide(&r, now) {
+                b.clicked(at, now);
+                b.reacted(at);
+                taps += usize::from(at == spot && n % 2 == 0);
+            }
+        }
+        assert!(
+            taps <= 6,
+            "{taps} taps on COMPLETEs the game won't take, three per spot"
+        );
+    }
+
+    #[test]
+    fn two_finished_upgrades_close_together_are_both_finished() {
+        // Each "COMPLETE" counts its own taps: two pieces finishing about the same time (each
+        // tapped again while the camera moves) are no reason to leave either alone. (In v0.4.3
+        // any three taps on "COMPLETE" within 5 min held them all.)
+        let (one, other) = ((302, 140), (450, 200));
+        let shop = |at: (u32, u32)| Reading {
+            size: (960, 540),
+            shop: true,
+            buttons: vec![
+                (Button::City, (29, 507)),
+                (Button::Craft, (902, 508)),
+                (Button::FurnitureComplete, at),
+            ],
+            ..Reading::default()
+        };
+        let design = Reading {
+            size: (960, 540),
+            buttons: vec![(Button::DesignDone, (880, 500))],
+            ..Reading::default()
+        };
+        let mut b = brain_with(no_build(), ALL);
+        let t0 = Instant::now();
+        for (n, at) in [one, other, one, other].into_iter().enumerate() {
+            let t = t0 + Duration::from_secs(8 * n as u64);
+            assert_eq!(act(&mut b, &shop(at), t).0, at, "tap {n}");
+            act(&mut b, &design, t + Duration::from_secs(4));
+        }
+        assert!(!b.take_notes().iter().any(|n| n.contains("move furniture")));
+        assert!(b.needs_player(t0 + Duration::from_secs(40)).is_empty());
+    }
+
+    #[test]
+    fn no_furniture_upgrade_is_started_while_a_finished_one_has_no_room() {
+        // Live, v0.4.3: a Trunk's finished upgrade had no room to go in (its "COMPLETE" left
+        // alone), and every look for furniture to upgrade ended at "Trunk is ready to upgrade.
+        // Finish it before starting a new one.", over the gem "Instant upgrade".
+        let complete = (302, 140);
+        let mut shop = build_shop(30_000_000);
+        shop.buttons.push((Button::FurnitureComplete, complete));
+        let design = Reading {
+            size: (600, 338),
+            buttons: vec![(Button::DesignDone, (301, 304))],
+            ..Reading::default()
+        };
+        let mut b = build_brain(upgrades_only());
+        trust_gold(&mut b, 30_000_000);
+        let t0 = Instant::now();
+        let looks = |a: &Action| matches!(a, Action::Click { why, .. } if why.contains("furniture to upgrade"));
+        let (mut taps, mut looked) = (0, 0);
+        for n in 0..40u64 {
+            let now = t0 + Duration::from_secs(n * 4);
+            let r = if n % 2 == 0 { &shop } else { &design };
+            let a = b.decide(r, now);
+            looked += usize::from(looks(&a));
+            if let Action::Click { at, .. } = a {
+                b.clicked(at, now);
+                b.reacted(at);
+                taps += usize::from(at == complete);
+            }
+        }
+        assert_eq!(taps, 3, "taps on a COMPLETE the game won't take");
+        assert_eq!(looked, 0, "looked for furniture to upgrade meanwhile");
+        let t = t0 + Duration::from_secs(160);
+        assert!(
+            b.needs_player(t)
+                .iter()
+                .any(|n| n.contains("floor space") && n.contains("move furniture")),
+            "{:?}",
+            b.needs_player(t)
+        );
+        // The player made room and finished it: no "COMPLETE" for a while, and looks start
+        // again.
+        let plain = build_shop(30_000_000);
+        let looked_again =
+            (0..6u64).any(|n| looks(&b.decide(&plain, t + Duration::from_secs(n * 30))));
+        assert!(looked_again, "never looked for furniture again");
+        assert!(b.needs_player(t + Duration::from_secs(180)).is_empty());
+    }
+
+    #[test]
+    fn answers_no_when_a_finished_upgrade_must_be_completed_first() {
+        // Live, v0.4.3: "Furniture Upgrade - Trunk is ready to upgrade. Finish it before starting
+        // a new one." (No, Yes) over a Leather Bin's upgrade dialog, its gem "Instant upgrade"
+        // behind: not recognized, and tapped past.
+        let r = at_big("finish_first_big_hud_960x540");
+        let no = r.button(Button::FinishFirstNo).expect("its No");
+        assert!(near(px_of(&r, no), (630, 632), 30), "{:?}", px_of(&r, no));
+        assert_eq!(r.buttons.len(), 1, "{:?}", r.buttons);
+        let (at, intent) = match real_brain(Settings::default()).decide(&r, Instant::now()) {
+            Action::Click { at, intent, .. } => (at, intent),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!((at, intent), (no, Intent::Close));
+        // (Far from the gem button behind it, and from the Yes.)
+        assert!(!near(px_of(&r, at), (1330, 750), 250));
+        assert!(!near(px_of(&r, at), (968, 632), 200));
+        // Nowhere else, at either HUD size.
+        for &(name, ..) in SCREENS {
+            for hud in vision::HUD_SIZES {
+                let r = Library::get().read(&Canvas::with_hud(fixture(name), hud));
+                let here = name == "finish_first_big_hud_960x540" && hud > 1.0;
+                assert_eq!(
+                    r.button(Button::FinishFirstNo).is_some(),
+                    here,
+                    "{name} at {hud}"
+                );
+            }
+        }
+
+        // The Upgrade it answered isn't counted, nor its gold spent; and no look for furniture
+        // starts while the finished one waits (it only brings this popup back).
+        let t0 = Instant::now();
+        let mut b = build_brain(upgrades_only());
+        let t = to_upgrade_dialog(&mut b, t0);
+        let up = upgrade_dialog(Furniture::Bin, 25_000, 30_000_000);
+        assert_eq!(act(&mut b, &up, t).1, Intent::Upgrade);
+        let popup = Reading {
+            size: (600, 338),
+            upgrade_busy: true,
+            buttons: vec![(Button::FinishFirstNo, (236, 237))],
+            ..Reading::default()
+        };
+        assert_eq!(
+            act(&mut b, &popup, t + Duration::from_secs(1)),
+            ((236, 237), Intent::Close)
+        );
+        assert_eq!(b.take_done(), None);
+        assert_eq!(b.take_spent(), None);
+        assert!(
+            b.take_notes().iter().any(|n| n.contains("completed")),
+            "nothing in the log"
+        );
+    }
+
+    #[test]
+    fn counts_every_finished_craft() {
+        // Each tap on a finished craft is judged by how many "Ready" labels the shop shows after
+        // it, whichever one vision would tap.
+        for (name, hud, n) in [
+            ("crafts_ready_960x540", 1.0, 4),
+            ("craft_ready_1280x673", 1.0, 1),
+            ("craft_ready_pulse_1280x673", 1.0, 1),
+            ("craft_running_1280x673", 1.0, 0),
+            ("crafts_ready_big_hud_960x540", 1.6, 4),
+            ("shop_big_hud_960x540", 1.6, 0),
+            ("upgrade_complete_shop_big_hud_960x540", 1.6, 1),
+        ] {
+            let r = Library::get().read(&Canvas::with_hud(fixture(name), hud));
+            assert!(r.shop, "{name}");
+            assert_eq!(r.crafts_ready, n, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_tap_on_another_kind_of_recipe_counts_as_a_reaction() {
+        // Live, v0.4.2: 26 taps on the crafting menu's tabs and kinds in 20 min were "No
+        // reaction" (each waited out for 2.5 s, some tapped again). Picking another kind (heavy
+        // armor, then shoes) redraws the cards, not much of the whole picture, nor much around
+        // the small icon tapped.
+        use coinkeeper::game::screen::Frame;
+        let thumb = |name: &str| {
+            let img = fixture(name);
+            Thumb::new(&Frame {
+                width: img.w,
+                height: img.h,
+                rgba: img
+                    .px
+                    .iter()
+                    .flat_map(|p| [p[0], p[1], p[2], 255])
+                    .collect(),
+            })
+        };
+        let (heavy, shoes) = (
+            thumb("craft_heavy_armor_big_hud_960x540"),
+            thumb("craft_locked_big_hud_960x540"),
+        );
+        let r = at_big("craft_heavy_armor_big_hud_960x540");
+        let kind = r.craft_kinds[9];
+        let at = (
+            kind.0 as f32 / r.size.0 as f32,
+            kind.1 as f32 / r.size.1 as f32,
+        );
+        assert!(!shoes.reacted(&heavy, at), "(the check it used to miss)");
+        assert!(shoes.cards_changed(&heavy, at));
+        assert!(!heavy.cards_changed(&heavy, at));
+        // A tap on a category tab is seen either way.
+        let swords = thumb("craft_swords_big_hud_960x540");
+        let tab = vision::craft_tab_at(r.size, 2);
+        let at = (
+            tab.0 as f32 / r.size.0 as f32,
+            tab.1 as f32 / r.size.1 as f32,
+        );
+        assert!(heavy.reacted(&swords, at) && heavy.cards_changed(&swords, at));
     }
 
     /// What the shipped templates make of `name`: where it clicks and what for.
@@ -2993,14 +3400,14 @@ mod bot {
                 img.px[(y * 960 + x) as usize] = [0, 0, 0];
             }
         }
-        assert_eq!(vision::story_box(&img), Some((480, 270)));
+        assert_eq!(story(&img), Some((480, 270)));
         // A screen fading to black is no scene.
         let black = Image {
             w: 960,
             h: 540,
             px: vec![[0, 0, 0]; 960 * 540],
         };
-        assert_eq!(vision::story_box(&black), None);
+        assert_eq!(story(&black), None);
     }
 
     #[test]
@@ -4661,6 +5068,13 @@ mod bot {
                 ..Reading::default()
             };
             assert_eq!(act(b, &r, t).1, Intent::CollectCraft);
+            // Its "Ready" gone afterwards: collected.
+            let shown = Reading {
+                buttons: Vec::new(),
+                ..r
+            };
+            b.decide(&shown, t + Duration::from_secs(2));
+            assert_eq!(b.take_done(), Some(Intent::CollectCraft));
         };
         look(&mut b, m(0));
         assert!(
@@ -5120,7 +5534,9 @@ mod bot {
             .iter()
             .filter(|b| b.kind != BubbleKind::Talk)
             .collect();
-        assert_eq!(customers.len(), 3, "{:?}", r.bubbles);
+        // (Three bubbles, and the King's crown token, which is none: his vaults sell for real
+        // money.)
+        assert_eq!(customers.len(), 2, "{:?}", r.bubbles);
         // The front customer (screen pixels 850, 380 of 1600x900) is served first.
         let (at, why) = clicked(real_brain(Settings::default()).decide(&r, Instant::now()));
         assert!(why.contains("customer"), "{why}");
@@ -5338,6 +5754,15 @@ mod bot {
         Library::get().read(&Canvas::with_hud(fixture(name), vision::HUD_SIZES[1]))
     }
 
+    /// Where vision taps the scene `img` (taken at the large HUD), in `img`'s pixels.
+    fn story(img: &Image) -> Option<(u32, u32)> {
+        let c = Canvas::with_hud(img.clone(), vision::HUD_SIZES[1]);
+        let (w, h) = c.size();
+        Library::get()
+            .story_tap(&c)
+            .map(|(x, y)| (x * img.w / w, y * img.h / h))
+    }
+
     /// Work-space point `p` of `r` in 1600x900 window pixels.
     fn px_of(r: &Reading, p: (u32, u32)) -> (u32, u32) {
         (p.0 * 1600 / r.size.0, p.1 * 900 / r.size.1)
@@ -5350,7 +5775,7 @@ mod bot {
         // restarted for getting nothing done.
         // (Stored at 960x540 its Continue matches; live, at 1600x900, it didn't: then the
         // screen is read as a scene, and tapped at its green button.)
-        let at = vision::story_box(&fixture("worker_level_up_big_hud_960x540"))
+        let at = story(&fixture("worker_level_up_big_hud_960x540"))
             .expect("read as a scene to tap through");
         assert!(near(at, (662, 472), 20), "{at:?}");
         let r = at_big("worker_level_up_big_hud_960x540");
@@ -5371,7 +5796,168 @@ mod bot {
                 })
                 .collect(),
         };
-        assert_eq!(vision::story_box(&gift), Some((300, 169)));
+        assert_eq!(story(&gift), Some((300, 169)));
+    }
+
+    #[test]
+    fn never_taps_the_kings_crown_token_whose_vaults_sell_for_real_money() {
+        // Live, v0.4.4 in testing: three Steam purchase windows ($29.99) in a minute. The King's
+        // customer shows a crown token; tapping it opens "THE KING'S VAULTS", packs for real
+        // money, the $29.99 one drawn right where the bubble was. His bubble is no customer.
+        for (name, at) in [
+            ("shop_kings_vault_bubble_big_hud_960x540", (1132, 738)),
+            ("shop_big_hud_960x540", (895, 283)),
+        ] {
+            let r = at_big(name);
+            assert!(
+                !r.bubbles.iter().any(|b| near(px_of(&r, b.center), at, 40)),
+                "{name}: {:?}",
+                r.bubbles
+            );
+            let mut b = real_brain(Settings::default());
+            let t = Instant::now();
+            for n in 0..20 {
+                if let Action::Click { at: tap, why, .. } =
+                    b.decide(&r, t + Duration::from_secs(4 * n))
+                {
+                    assert!(!near(px_of(&r, tap), at, 60), "{name}: {why}");
+                    b.clicked(tap, t + Duration::from_secs(4 * n));
+                }
+            }
+        }
+        // Half hidden by the crafting bar (found by its paper), the crown may not show: its teal
+        // is enough there.
+        let mut covered = fixture("shop_kings_vault_bubble_big_hud_960x540");
+        for y in 444..540 {
+            for x in 600..760 {
+                covered.px[y * 960 + x] = [40, 30, 50];
+            }
+        }
+        let r = Library::get().read(&Canvas::with_hud(covered, vision::HUD_SIZES[1]));
+        assert!(
+            !r.bubbles
+                .iter()
+                .any(|b| near(px_of(&r, b.center), (1132, 738), 60)),
+            "{:?}",
+            r.bubbles
+        );
+        // Nor does anything else lead there: a tutorial arrow pointing at it is not followed.
+        let mut r = at_big("shop_kings_vault_bubble_big_hud_960x540");
+        let token = r.no_tap.first().copied().expect("the token's spot");
+        let (cx, cy) = token.center();
+        r.arrow = Some(vision::Arrow {
+            tip: (cx, cy - 45),
+            dir: Dir::Down,
+            score: 1.0,
+        });
+        let mut b = real_brain(Settings::default());
+        let t = Instant::now();
+        for n in 0..10 {
+            if let Action::Click { at: tap, why, .. } = b.decide(&r, t + Duration::from_secs(4 * n))
+            {
+                assert!(!token.pad(4).contains(tap.0, tap.1), "{why}");
+                b.clicked(tap, t + Duration::from_secs(4 * n));
+            }
+        }
+        // Its vaults, if they open, are closed by their X and nothing else.
+        let r = at_big("kings_vaults_big_hud_960x540");
+        assert_eq!(r.buttons.len(), 1, "{:?}", r.buttons);
+        let (tap, why) = clicked(real_brain(Settings::default()).decide(&r, Instant::now()));
+        assert!(near(px_of(&r, tap), (1141, 248), 25), "{tap:?} {why}");
+    }
+
+    #[test]
+    fn continues_past_a_workers_level_up_as_captured_live() {
+        // Live, v0.4.4 in testing, at 1600x900: its Continue matched no button picture, and the
+        // screen was tapped past (at its top) until the game was restarted. Its green button
+        // reads "Continue" under the "LEVEL UP!": that is tapped.
+        let r = at_big("worker_level_up_live_big_hud_1600x900");
+        let (tap, why) = clicked(real_brain(Settings::default()).decide(&r, Instant::now()));
+        assert!(near(px_of(&r, tap), (1104, 786), 30), "{tap:?} {why}");
+    }
+
+    #[test]
+    fn never_taps_a_green_button_on_a_scene_unless_it_is_a_level_ups_continue() {
+        // While testing v0.4.4 a Steam purchase window ($29.99) opened over the game. Real-money
+        // offers are big green buttons ("Subscribe Now! $9.99/1 month"), like a level up's
+        // Continue: a letterboxed screen's green button is tapped only if it is the only one,
+        // reads "Continue" and sits under the big white "LEVEL UP!"; a screen with any other
+        // green button gets no tap at all.
+        let level_up = fixture("worker_level_up_big_hud_960x540");
+        assert!(story(&level_up).is_some());
+        // The same screen with the button's word painted out: a green button that may be a
+        // price.
+        let mut blank = level_up.clone();
+        for y in 452..492 {
+            for x in 580..745 {
+                blank.px[y * 960 + x] = [40, 230, 90];
+            }
+        }
+        assert_eq!(story(&blank), None);
+        // A dungeon's level up (after a quest): one Continue in the middle under the big white
+        // "LEVEL UP!".
+        let dungeon = fixture("dungeon_level_up_960x540");
+        let at = story(&dungeon).expect("the dungeon's Continue");
+        assert!(near(at, (480, 477), 20), "{at:?}");
+        // Without that title, the same button is left alone.
+        let mut untitled = dungeon.clone();
+        for y in 40..160 {
+            for x in 250..710 {
+                untitled.px[y * 960 + x] = [60, 60, 70];
+            }
+        }
+        assert_eq!(story(&untitled), None);
+        // With the title, but the store's "Subscribe Now! $9.99/1 month" on its button instead.
+        let store = fixture("store_offers_big_hud_960x540");
+        let mut priced = dungeon.clone();
+        for y in 0..57 {
+            for x in 0..186 {
+                priced.px[(450 + y) * 960 + 387 + x] = store.px[(393 + y) * 960 + 78 + x];
+            }
+        }
+        assert_eq!(story(&priced), None);
+        // The bot gets past the real one (live, v0.4.4 in testing: after a quest came back).
+        let r = at_big("dungeon_level_up_960x540");
+        let (tap, why) = clicked(real_brain(Settings::default()).decide(&r, Instant::now()));
+        assert!(near(px_of(&r, tap), (800, 795), 40), "{tap:?} {why}");
+        // A scene with a green button and nothing else (an offer, letterboxed): nothing.
+        let offer = Image {
+            w: 600,
+            h: 338,
+            px: (0..600 * 338)
+                .map(|i| {
+                    let (x, y) = (i % 600, i / 600);
+                    if !(20..318).contains(&y) {
+                        [0; 3]
+                    } else if (230..370).contains(&x) && (240..275).contains(&y) {
+                        [40, 230, 90]
+                    } else {
+                        [90, 60, 40]
+                    }
+                })
+                .collect(),
+        };
+        assert_eq!(story(&offer), None);
+        // Nor with purple artwork above its button, or a white header where the title goes.
+        let mut art = offer.clone();
+        for y in 200..220 {
+            for x in 290..310 {
+                art.px[y * 600 + x] = [190, 60, 170];
+            }
+        }
+        for y in 40..80 {
+            for x in 220..380 {
+                art.px[y * 600 + x] = [255; 3];
+            }
+        }
+        assert_eq!(story(&art), None);
+        // The store's offers (real money, big green buttons) are closed by their X, never
+        // pressed.
+        let r = at_big("store_offers_big_hud_960x540");
+        assert_eq!(r.more, None, "{r:?}");
+        for (b, at) in &r.buttons {
+            assert_eq!(*b, Button::Close, "{b:?} at {at:?}");
+        }
     }
 
     #[test]
@@ -5742,6 +6328,64 @@ missing_requirements_960x540 1.6 |
                 "Close@574,61 CraftAgain@155,194",
             ),
             ("worker_level_up_big_hud_960x540 1.6", "Continue@413,296"),
+            // v0.4.4: customers queued under the crafting slots, and what their bubbles open.
+            (
+                "shop_customers_under_bar_big_hud_960x540 1.6",
+                "City@29,305 CollectCraft@480,309 Craft@542,306 Design@250,312 FurnitureComplete@302,140 Goals@141,310",
+            ),
+            (
+                "shop_counter_low_big_hud_960x540 1.6",
+                "City@29,305 CollectCraft@480,309 Craft@542,306 Design@250,312 FurnitureComplete@302,140 Goals@141,310",
+            ),
+            (
+                "shop_zoomed_in_big_hud_960x540 1.6",
+                "City@29,305 Craft@542,306 Design@250,312 FurnitureComplete@303,119 Goals@141,310",
+            ),
+            (
+                "after_sale_big_hud_960x540 1.6",
+                "City@29,305 CollectCraft@480,309 Craft@542,306 Design@250,312 FurnitureComplete@302,140 Goals@141,310",
+            ),
+            // A Steam purchase window: nothing the bot would press (the loop closes the game).
+            ("steam_purchase_960x540 1.6", ""),
+            ("store_offers_big_hud_960x540 1.6", "Close@579,22"),
+            // A quest's battle and the city dimming before it: nothing to press.
+            ("quest_battle_ice_cave_960x540 1.6", ""),
+            ("city_dimming_960x540 1.6", ""),
+            ("dungeon_level_up_960x540 1.6", "Continue@298,298"),
+            // The King's crown token (no customer: left out of the bubbles), his vaults, and a
+            // worker's level up live at 1600x900 (no button read: tapped as a scene).
+            (
+                "shop_kings_vault_bubble_big_hud_960x540 1.6",
+                "City@29,305 CollectCraft@480,309 Craft@542,306 Design@250,312 FurnitureComplete@303,119 Goals@141,310",
+            ),
+            ("kings_vaults_big_hud_960x540 1.6", "Close@428,93"),
+            ("worker_level_up_live_big_hud_1600x900 1.6", ""),
+            (
+                "gift_offer_big_hud_960x540 1.6",
+                "Accept@431,246 Refuse@136,245",
+            ),
+            (
+                "helper_offer_big_hud_960x540 1.6",
+                "Accept@431,246 Refuse@136,245",
+            ),
+            // (A tap anywhere opens the gift; a story line waits for a tap: `more`, no button.)
+            ("gift_open_big_hud_960x540 1.6", ""),
+            ("story_big_hud_960x540 1.6", ""),
+            (
+                "sell_gambeson_big_hud_960x540 1.6",
+                "Discount@426,136 Refuse@136,245 Sell@420,245 Surcharge@454,189",
+            ),
+            (
+                "refuse_warning_big_hud_960x540 1.6",
+                "ConfirmRefuse@364,237",
+            ),
+            // v0.4.4: "Finish it before starting a new one." (only its No), and four finished
+            // crafts.
+            ("finish_first_big_hud_960x540 1.6", "FinishFirstNo@236,237"),
+            (
+                "crafts_ready_big_hud_960x540 1.6",
+                "City@29,305 CollectCraft@480,308 Craft@542,306 Design@250,312 Goals@141,310",
+            ),
         ];
         let mut want: std::collections::BTreeMap<String, String> = V030_BUTTONS
             .lines()
@@ -5833,6 +6477,21 @@ missing_requirements_960x540 1.6 |
                 assert!(r.button(Button::Retry).is_none(), "{name} at {hud}");
             }
         }
+    }
+
+    #[test]
+    fn a_steam_window_that_keeps_coming_back_doesnt_restart_the_game_forever() {
+        use coinkeeper::bot::{PURCHASE_CLOSES_WITHIN, PurchaseCloses};
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let mut p = PurchaseCloses::default();
+        assert!(p.allow(s(0)));
+        assert!(p.allow(s(30)));
+        // A third time within the window: wait for the player instead of closing again.
+        assert!(!p.allow(s(60)));
+        assert!(!p.allow(s(300)));
+        // Long after the first close, one more is allowed.
+        assert!(p.allow(t0 + PURCHASE_CLOSES_WITHIN + Duration::from_secs(1)));
     }
 
     #[test]
@@ -7545,6 +8204,333 @@ missing_requirements_960x540 1.6 |
                 }
             }
         }
+    }
+
+    // ---- v0.4.4: the queue half under the crafting slots (Large HUD captures) ----
+
+    /// The customers' bubbles (not "!") of `r`, in 1600x900 window pixels.
+    fn customers_px(r: &Reading) -> Vec<(u32, u32)> {
+        r.bubbles
+            .iter()
+            .filter(|b| b.kind != BubbleKind::Talk)
+            .map(|b| px_of(r, b.center))
+            .collect()
+    }
+
+    fn near_px(r: &Reading, at: (u32, u32), want: (u32, u32), tol: u32) -> bool {
+        near(px_of(r, at), want, tol)
+    }
+
+    /// Where the game's bottom bar and crafting slots start, in 1600x900 window pixels:
+    /// nothing tapped as a customer may be below it.
+    const SLOTS_TOP_PX: u32 = 740;
+
+    #[test]
+    fn finds_the_customers_queued_under_the_crafting_slots() {
+        // Live, v0.4.3: no sale in 40 minutes. Only the shopkeeper's own bubble (975,605) was
+        // seen: the yellow gift bubble's tail hung below where tails were looked for, and the
+        // front customer's bubble had its tail and lower half under the Ready slots.
+        let r = at_big("shop_customers_under_bar_big_hud_960x540");
+        assert!(r.shop);
+        let found = customers_px(&r);
+        assert_eq!(found.len(), 3, "{found:?} in {:#?}", r.bubbles);
+        let yellow = r
+            .bubbles
+            .iter()
+            .find(|b| near_px(&r, b.center, (840, 665), 20))
+            .unwrap_or_else(|| panic!("no yellow gift bubble in {found:?}"));
+        assert!(yellow.yellow, "{yellow:?}");
+        // The front customer: tapped on what shows of the bubble (720 of 1600x900 tapped live
+        // sold to them), never on the Ready slot below it.
+        let front = r
+            .bubbles
+            .iter()
+            .find(|b| near_px(&r, b.center, (920, 716), 14))
+            .unwrap_or_else(|| panic!("no front customer in {found:?}"));
+        assert!(!front.yellow && px_of(&r, front.center).1 < SLOTS_TOP_PX - 10);
+        // The last look before the click finds it there again (the tap isn't held back).
+        let img = fixture("shop_customers_under_bar_big_hud_960x540");
+        let frame = Frame {
+            width: img.w,
+            height: img.h,
+            rgba: img
+                .px
+                .iter()
+                .flat_map(|p| [p[0], p[1], p[2], 255])
+                .collect(),
+        };
+        let check = coinkeeper::bot::Recheck::new(&frame, &r, vision::HUD_SIZES[1], front.center);
+        assert_eq!(check.check(&frame), Ok(()));
+        assert!(found.iter().any(|&p| near(p, (975, 605), 14)), "{found:?}");
+        // The same queue with a helper's yellow lightning bubble in it (the "!" beside it is a
+        // story NPC, never served).
+        let r = at_big("shop_counter_low_big_hud_960x540");
+        let found = customers_px(&r);
+        assert!(found.iter().any(|&p| near(p, (840, 665), 20)), "{found:?}");
+        assert!(found.iter().any(|&p| near(p, (975, 605), 14)), "{found:?}");
+        assert!(!found.iter().any(|&p| near(p, (922, 712), 30)), "{found:?}");
+        // Zoomed in: a bubble all but its top under the third slot.
+        let r = at_big("shop_zoomed_in_big_hud_960x540");
+        let found = customers_px(&r);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(near(found[0], (1130, 712), 16), "{found:?}");
+        assert!(found[0].1 < SLOTS_TOP_PX - 10, "{found:?}");
+    }
+
+    #[test]
+    fn a_steam_purchase_window_is_seen_and_no_game_screen_looks_like_one() {
+        // Live, v0.4.4 in testing: Steam's "Purchase" window for a $29.99 bundle opened over the
+        // game, and the bot tapped it 47 times as a story dialog. The loop now closes the game
+        // the moment it shows, before reading or deciding anything.
+        let frame_of = |img: &Image| Frame {
+            width: img.w,
+            height: img.h,
+            rgba: img
+                .px
+                .iter()
+                .flat_map(|&[r, g, b]| [r, g, b, 255])
+                .collect(),
+        };
+        let steam = fixture("steam_purchase_960x540");
+        assert!(vision::steam_window(&frame_of(&steam)));
+        // Smaller (a bigger game window), anywhere (in a corner too), over black or a dimmed
+        // shop, in grey: still seen.
+        let shop = fixture("shop_big_hud_960x540");
+        let (wx, wy, ww, wh) = (120u32, 67u32, 720u32, 405u32);
+        for scale in [100u32, 75, 60, 50] {
+            for place in 0..5 {
+                for grey in [false, true] {
+                    for dim in [false, true] {
+                        let (sw, sh) = (ww * scale / 100, wh * scale / 100);
+                        // The middle, off it, and in each corner.
+                        let (ox, oy) = match place {
+                            0 => ((960 - sw) / 2, (540 - sh) / 2),
+                            1 => ((960 - sw) / 3, (540 - sh) * 2 / 3),
+                            2 => (10, 10),
+                            3 => (950 - sw, 10),
+                            _ => (950 - sw, 530 - sh),
+                        };
+                        let mut img = shop.clone();
+                        for p in img.px.iter_mut() {
+                            *p = if dim { p.map(|c| c / 5) } else { [0; 3] };
+                        }
+                        for y in 0..sh {
+                            for x in 0..sw {
+                                let mut p = steam.get(wx + x * 100 / scale, wy + y * 100 / scale);
+                                if grey {
+                                    let v = ((p[0] as u32 + p[1] as u32 + p[2] as u32) / 3) as u8;
+                                    p = [v, v, v.saturating_add(2)];
+                                }
+                                let (px, py) = (ox + x, oy + y);
+                                img.px[(py * 960 + px) as usize] = p;
+                            }
+                        }
+                        assert!(
+                            vision::steam_window(&frame_of(&img)),
+                            "{scale}% at {ox},{oy} grey {grey} dim {dim}"
+                        );
+                    }
+                }
+            }
+        }
+        let mut names: Vec<&str> = SCREENS
+            .iter()
+            .map(|s| s.0)
+            .chain(PIECES.iter().map(|p| p.0))
+            .filter(|&n| n != "steam_purchase_960x540")
+            .collect();
+        names.dedup();
+        for name in names {
+            assert!(
+                !vision::steam_window(&frame_of(&fixture(name))),
+                "{name} taken for a Steam purchase window"
+            );
+        }
+    }
+
+    #[test]
+    fn bubbles_covered_by_the_bar_are_seen_only_in_the_shop_and_only_where_they_are() {
+        // Bubbles found by their paper rather than their tails (no tail score): only the ones
+        // the bar or the slots hide, and none on any other screenshot, at either HUD size.
+        let mut names: Vec<&str> = SCREENS
+            .iter()
+            .map(|s| s.0)
+            .chain(PIECES.iter().map(|p| p.0))
+            .collect();
+        names.dedup();
+        let mut got = Vec::new();
+        for name in names {
+            for hud in vision::HUD_SIZES {
+                let r = Library::get().read(&Canvas::with_hud(fixture(name), hud));
+                for b in r.bubbles.iter().filter(|b| b.score == 0.0) {
+                    assert!(r.shop, "{name} at {hud}: {b:?}");
+                    let (x, y) = px_of(&r, b.center);
+                    got.push(format!("{name} {hud}: {},{}", x / 10 * 10, y / 10 * 10));
+                }
+            }
+        }
+        assert_eq!(
+            got,
+            [
+                // (The yellow gift low in the 1280x673 shop, its tail on the bar.)
+                "craft_ready_1280x673 1: 1200,760",
+                "craft_ready_pulse_1280x673 1: 1200,760",
+                "craft_running_1280x673 1: 1200,760",
+                "shop_customers_under_bar_big_hud_960x540 1.6: 920,710",
+                "shop_zoomed_in_big_hud_960x540 1.6: 1130,710",
+            ]
+        );
+    }
+
+    /// The bot loop on a screen that never changes: every click goes unanswered (as the live
+    /// shop's bubble did, and the crafts the full inventory won't take). The clicks made over
+    /// `secs` seconds, in 1600x900 window pixels.
+    fn unanswered_clicks(b: &mut Brain, r: &Reading, secs: u64) -> Vec<((u32, u32), String)> {
+        let t0 = Instant::now();
+        let mut clicks = Vec::new();
+        let mut t = Duration::ZERO;
+        while t < Duration::from_secs(secs) {
+            let now = t0 + t;
+            match b.decide(r, now) {
+                Action::Click { at, why, .. } => {
+                    b.clicked(at, now);
+                    t += Duration::from_millis(2600);
+                    b.no_reaction(at, t0 + t);
+                    clicks.push((px_of(r, at), why));
+                }
+                _ => t += Duration::from_secs(1),
+            }
+        }
+        clicks
+    }
+
+    #[test]
+    fn sells_to_the_queue_under_the_ready_slots_instead_of_tapping_the_shopkeeper() {
+        // The 0-sales state: inventory full (the finished crafts can't be collected), the
+        // queue half under the slots. The front customer is served first, and the shopkeeper's
+        // bubble, which never reacts, is soon left alone.
+        let r = at_big("shop_customers_under_bar_big_hud_960x540");
+        let mut b = real_brain(Settings::default());
+        let clicks = unanswered_clicks(&mut b, &r, 5 * 60);
+        let served: Vec<_> = clicks
+            .iter()
+            .filter(|(_, why)| why.contains("customer"))
+            .map(|(p, _)| *p)
+            .collect();
+        let front = served
+            .iter()
+            .position(|&p| near(p, (920, 716), 14))
+            .unwrap_or_else(|| panic!("the front customer never served: {clicks:?}"));
+        // Nearest the counter first: no other customer before them.
+        assert_eq!(front, 0, "{served:?}");
+        assert!(
+            served.iter().any(|&p| near(p, (840, 665), 20)),
+            "the yellow gift never tapped: {served:?}"
+        );
+        // None of it below the top of the slots (the Ready label would collect a craft).
+        assert!(served.iter().all(|p| p.1 < SLOTS_TOP_PX), "{served:?}");
+        let shopkeeper = served.iter().filter(|&&p| near(p, (975, 605), 14)).count();
+        assert!(
+            (1..=3).contains(&shopkeeper),
+            "the shopkeeper's bubble tapped {shopkeeper} times in 5 min: {served:?}"
+        );
+    }
+
+    #[test]
+    fn leaves_a_bubble_alone_after_taps_it_doesnt_react_to() {
+        // Only the shopkeeper's bubble on screen (the live shop's every 6 s for 25 min).
+        let mut r = at_big("shop_customers_under_bar_big_hud_960x540");
+        let size = r.size;
+        let shopkeeper =
+            |p: (u32, u32)| near((p.0 * 1600 / size.0, p.1 * 900 / size.1), (975, 605), 14);
+        r.bubbles.retain(|b| shopkeeper(b.center));
+        r.buttons
+            .retain(|(k, _)| !matches!(k, Button::CollectCraft | Button::FurnitureComplete));
+        assert_eq!(r.bubbles.len(), 1);
+        let at = r.bubbles[0].center;
+        let t0 = Instant::now();
+        let mut b = real_brain(Settings::default());
+        for n in 0..3 {
+            let now = t0 + Duration::from_secs(10 * n);
+            let (tap, why) = clicked(b.decide(&r, now));
+            assert_eq!(tap, at, "tap {n}: {why}");
+            b.clicked(tap, now);
+            b.no_reaction(tap, now + Duration::from_secs(3));
+        }
+        // Then it's left alone for minutes...
+        for s in [40, 120, 280] {
+            if let Action::Click { at: tap, why, .. } = b.decide(&r, t0 + Duration::from_secs(s)) {
+                assert!(!near(tap, at, 6), "{s} s: {why}");
+                b.clicked(tap, t0 + Duration::from_secs(s));
+            }
+        }
+        // ...and tried again after that.
+        let late = t0 + Duration::from_secs(10 * 60);
+        let tries = (0..20)
+            .filter_map(|n| match b.decide(&r, late + Duration::from_secs(7 * n)) {
+                Action::Click { at: tap, .. } => {
+                    b.clicked(tap, late + Duration::from_secs(7 * n));
+                    Some(tap)
+                }
+                _ => None,
+            })
+            .filter(|&tap| tap == at)
+            .count();
+        assert!(tries > 0, "never tried again");
+        // A tap that got a reaction in between starts the count again.
+        let mut b = real_brain(Settings::default());
+        for n in 0..6 {
+            let now = t0 + Duration::from_secs(10 * n);
+            let (tap, _) = clicked(b.decide(&r, now));
+            assert_eq!(tap, at, "tap {n}");
+            b.clicked(tap, now);
+            if n % 2 == 0 {
+                b.no_reaction(tap, now + Duration::from_secs(3));
+            } else {
+                b.reacted(tap);
+            }
+        }
+        // Misses minutes apart (lag now and then) don't add up to a dead bubble either.
+        let mut b = real_brain(Settings::default());
+        for n in 0..6 {
+            let now = t0 + Duration::from_secs(90 * n);
+            let (tap, _) = clicked(b.decide(&r, now));
+            assert_eq!(tap, at, "spaced tap {n}");
+            b.clicked(tap, now);
+            b.no_reaction(tap, now + Duration::from_secs(3));
+        }
+    }
+
+    #[test]
+    fn answers_every_dialog_the_queues_bubbles_open_at_the_large_hud() {
+        let t0 = Instant::now();
+        let first = |name: &str| {
+            let r = at_big(name);
+            let mut b = real_brain(Settings::default());
+            // (Past the moment a dialog may still be sliding in.)
+            b.decide(&r, t0);
+            let (at, why) = clicked(b.decide(&r, t0 + Duration::from_secs(4)));
+            (px_of(&r, at), why)
+        };
+        // The yellow gift bubble's "Geo has a gift for you!": Accept (free).
+        let on_accept = |p: (u32, u32)| (1000..1380).contains(&p.0) && (615..695).contains(&p.1);
+        let (at, why) = first("gift_offer_big_hud_960x540");
+        assert!(on_accept(at), "{at:?} {why}");
+        // Then "Click to open the gift!": tap it.
+        let (at, why) = first("gift_open_big_hud_960x540");
+        assert!(why.contains("dialog"), "{why}");
+        assert!(at.1 > 150 && at.1 < 780, "{at:?}");
+        // The lightning bubble's helper ("+420 energy, FREE!"): Accept, never a gem button.
+        let (at, why) = first("helper_offer_big_hud_960x540");
+        assert!(on_accept(at), "{at:?} {why}");
+        // The "!" NPC's story: read on (its ▼).
+        let (at, why) = first("story_big_hud_960x540");
+        assert!(why.contains("dialog"), "{why}");
+        assert!(near(at, (1490, 836), 30), "{at:?}");
+        // The front customer's Gambeson: sold (at 93% energy, surcharged), never refused.
+        let (at, why) = first("sell_gambeson_big_hud_960x540");
+        assert!(why.contains("Surcharg") || why.contains("Sell"), "{why}");
+        assert!(at.0 > 1000, "{at:?} {why}");
     }
 }
 

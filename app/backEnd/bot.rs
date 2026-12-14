@@ -717,6 +717,9 @@ struct Pending {
     why: String,
     intent: Intent,
     sent: Instant,
+    /// A tap on the crafting menu's tabs or kinds: judged by its row of cards (see
+    /// [`Thumb::cards_changed`]).
+    cards: bool,
 }
 
 /// The main loop. Returns `Err(status)` to end with that status.
@@ -761,6 +764,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
     let mut trade_pictures = Throttle::new(TRADE_PICTURE_EVERY);
     let mut circles = Circles::new();
     let mut restarts = Restarts::default();
+    let mut purchase_closes = PurchaseCloses::default();
     // The last energy read, and when (see `ENERGY_FRESH`).
     let mut energy_seen: Option<(u8, Instant)> = None;
     ctl.note_memory();
@@ -872,6 +876,49 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
             ctl.note_memory();
         }
         let thumb = Thumb::new(&frame);
+        // A Steam purchase window (real money) over the game: never tap anything on it. Close
+        // the game at once, whatever the restart limits (Steam's window goes with it). If it
+        // keeps coming back, stop closing the game and wait for the player, still touching
+        // nothing.
+        if vision::steam_window(&frame) {
+            if !purchase_closes.allow(seen_at) {
+                if !purchase_closes.waiting {
+                    purchase_closes.waiting = true;
+                    ctl.log(
+                        "A Steam window is still over the game after closing it twice; touching \
+                         nothing until the player closes it",
+                    );
+                    ctl.record_screen(&frame, "purchase-again");
+                }
+                ctl.set(BotStatus::Running(
+                    "A Steam window is over the game: please close it (the bot touches nothing)"
+                        .into(),
+                ));
+                if ctl.stopped() {
+                    break;
+                }
+                // (Waiting on the player is no frozen game to restart once the window goes.)
+                stuck = Stuck::new(&settings);
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            }
+            ctl.log(
+                "A Steam purchase window opened over the game; closing the game without \
+                 touching it (nothing is bought)",
+            );
+            ctl.record_screen(&frame, "purchase");
+            ctl.set(BotStatus::Running(
+                "Closing a Steam purchase window (restarting the game)".into(),
+            ));
+            game.close().map_err(BotStatus::Error)?;
+            screen = connect(game, ctl)?;
+            stuck = Stuck::new(&settings);
+            circles = Circles::new();
+            brain.restarted(Instant::now());
+            (pending, last) = (None, None);
+            continue;
+        }
+        purchase_closes.waiting = false;
         let circling = circles.going(seen_at, &settings, brain.routine_clicks());
         let due = circling || stuck.frozen(&thumb, seen_at) || brain.wants_restart(seen_at);
         let restart = due
@@ -923,7 +970,12 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                 .patch
                 .as_ref()
                 .is_some_and(|b| Patch::new(&frame, p.at).change(b) >= Patch::REACTED);
-            if greyed || thumb.reacted(&p.before, p.at) {
+            let reacted = if p.cards {
+                thumb.cards_changed(&p.before, p.at)
+            } else {
+                thumb.reacted(&p.before, p.at)
+            };
+            if greyed || reacted {
                 brain.reacted(p.work_at);
                 // A sale or collect counts only once the brain saw it go through (a popup
                 // saying no is a reaction too); see `Brain::take_done`.
@@ -940,6 +992,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                 if !brain.judges_by_number(p.work_at) {
                     ctl.log(format!("No reaction to: {}", p.why));
                 }
+                brain.no_reaction(p.work_at, seen_at);
                 pending = None;
             } else {
                 live.offer(ctl, &frame);
@@ -1039,7 +1092,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
             }
             .save(dir);
         }
-        if let Some(intent) = brain.take_done() {
+        while let Some(intent) = brain.take_done() {
             report(ctl, intent, "");
             if let Some(gold) = brain.take_spent() {
                 ctl.stats(|s| s.build_gold_spent += gold);
@@ -1063,6 +1116,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
             s.shop_level = reading.shop_level.or(s.shop_level);
             s.see_gold(reading.gold);
             s.gems = reading.gems.or(s.gems);
+            s.needs_player = brain.needs_player(seen_at);
         });
 
         // act
@@ -1148,6 +1202,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                             at: at_frac,
                             work_at: at,
                             why,
+                            cards: brain.judges_by_cards(at),
                             intent,
                             sent: now,
                         });
@@ -1355,6 +1410,32 @@ impl Restarts {
         self.fruitless += 1;
         self.last = Some(screen.clone());
         Ok(())
+    }
+}
+
+/// Closing the game for a Steam purchase window over it: at most [`PURCHASE_CLOSES`] times in
+/// [`PURCHASE_CLOSES_WITHIN`]. Past that (a window that stays, or a screen taken for one) the
+/// bot waits for the player rather than restarting the game over and over.
+#[derive(Default)]
+pub struct PurchaseCloses {
+    closed: Vec<Instant>,
+    /// Waiting for the player (told once).
+    pub waiting: bool,
+}
+
+pub const PURCHASE_CLOSES: usize = 2;
+pub const PURCHASE_CLOSES_WITHIN: Duration = Duration::from_secs(10 * 60);
+
+impl PurchaseCloses {
+    /// A Steam window is over the game: `true` to close the game now (counted).
+    pub fn allow(&mut self, now: Instant) -> bool {
+        self.closed
+            .retain(|&t| now.duration_since(t) < PURCHASE_CLOSES_WITHIN);
+        if self.closed.len() >= PURCHASE_CLOSES {
+            return false;
+        }
+        self.closed.push(now);
+        true
     }
 }
 
@@ -1812,6 +1893,11 @@ impl Recheck {
     }
 }
 
+/// The crafting menu's cards and its tab and kind bars fill the picture from this far down (a
+/// fraction of its height); a tap there that shows other cards changes this share of it.
+const CARD_ROW_FROM: f32 = 0.5;
+const CARDS_CHANGED: f32 = 0.12;
+
 /// A tiny picture of a frame (a grid of sampled pixels), for telling whether and where the
 /// screen changed without reading it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1868,6 +1954,31 @@ impl Thumb {
     pub fn reacted(&self, before: &Thumb, at: (f32, f32)) -> bool {
         let (all, near) = self.change(before, at);
         all >= 0.12 || near >= 0.2
+    }
+
+    /// Share of cells that changed since `before` in the lower part of the picture, from
+    /// `from` (a fraction of the height) down.
+    pub fn change_below(&self, before: &Thumb, from: f32) -> f32 {
+        if self.cells.len() != before.cells.len() {
+            return 1.0;
+        }
+        let row0 = (from.clamp(0.0, 1.0) * Self::H as f32) as usize;
+        let start = row0 * Self::W as usize;
+        let (a, b) = (&self.cells[start..], &before.cells[start..]);
+        let changed = a
+            .iter()
+            .zip(b)
+            .filter(|(a, b)| Self::differs(**a, **b))
+            .count();
+        changed as f32 / a.len().max(1) as f32
+    }
+
+    /// Did a tap on the crafting menu's tabs or kinds (along its bottom edge) show another row
+    /// of cards? Picking another kind (heavy armor, then shoes) redraws the cards but not much
+    /// of the whole picture, nor much around the small icon tapped: [`Thumb::reacted`] missed
+    /// it (live, v0.4.2: "No reaction" to 26 such taps in 20 min, each waited out).
+    pub fn cards_changed(&self, before: &Thumb, at: (f32, f32)) -> bool {
+        self.reacted(before, at) || self.change_below(before, CARD_ROW_FROM) >= CARDS_CHANGED
     }
 }
 
@@ -2093,7 +2204,7 @@ const REFUSE_AFTER: Duration = Duration::from_secs(2);
 /// Confirm a refusal's "Are you sure?" warning only this soon after clicking Refuse ourselves.
 const CONFIRM_REFUSE_WITHIN: Duration = Duration::from_secs(10);
 /// On the refusal warning, "No" sits this far left of "Yes" (work-space pixels).
-const WARNING_NO_LEFT_OF_YES: u32 = 128;
+const WARNING_NO_LEFT_OF_YES: u32 = vision::NO_LEFT_OF_YES;
 /// Give up on a multi-screen errand when its next screen doesn't show up in this long.
 const ERRAND_STEP_TIMEOUT: Duration = Duration::from_secs(12);
 /// While the shop shows a free crafting slot, open the crafting menu at most this often; when the
@@ -2129,6 +2240,12 @@ const RETRY_EVERY: Duration = Duration::from_secs(30);
 const NOT_A_CUSTOMER_FOR: Duration = Duration::from_secs(5 * 60);
 /// ...when that close comes this soon after the tap.
 const NOT_A_CUSTOMER_WITHIN: Duration = Duration::from_secs(6);
+/// A bubble tapped this many times in a row without the game reacting (the shopkeeper's own
+/// bubble, behind the counter) is left alone for [`NOT_A_CUSTOMER_FOR`] too, so the customers
+/// queued behind it get served.
+const DEAD_BUBBLE_AFTER: u32 = 3;
+/// ...each within this long of the one before (older misses were lag, not a dead bubble).
+const DEAD_BUBBLE_WITHIN: Duration = Duration::from_secs(60);
 /// A click meant to get something done ([`Intent::finishes`]) whose screen after it doesn't
 /// settle into anything recognizable this long counts as not done.
 const OUTCOME_WAIT: Duration = Duration::from_secs(5);
@@ -2412,23 +2529,42 @@ const LISTING_MAX: Duration = Duration::from_secs(3 * 60);
 /// many items per collected craft may have come into stock since (a craft can turn out two;
 /// quest loot, a reward or a gift, any number of items, opens it again at once)...
 const STOCK_PER_COLLECT: u64 = 2;
-/// Taps on finished crafts this close together mean the game isn't taking them: a collect
-/// frees its slot, which must craft again before it's ready, so even a shop full of finished
-/// crafts takes a handful. (Live, v0.4.2: "Your inventory is full." on every tap, ~3 a second
-/// for as long as nothing sold, while the customers waited.)
-const COLLECT_BURST: usize = 8;
+/// A tap on a finished craft is judged by the "Ready" labels after it (see [`CollectTry`]): one
+/// fewer is a collect; as many is the game saying no. (Live, v0.4.2: "Your inventory is full."
+/// on every tap, ~3 a second for as long as nothing sold, while the customers waited, each
+/// logged as "Collected a finished craft".) The labels are counted on the shop views from
+/// `COLLECT_SETTLE` after the tap (its slot has gone by then), and the tap judged on the first
+/// one from `COLLECT_JUDGE` (maybe only after a sale or a trip into the crafting menu; given up
+/// unjudged after `COLLECT_JUDGE_MAX`). Only one tap is judged at a time; the labels before it
+/// are the most seen over `COLLECT_SETTLE`.
+const COLLECT_SETTLE: Duration = Duration::from_millis(1000);
+const COLLECT_JUDGE: Duration = Duration::from_millis(1500);
+const COLLECT_JUDGE_MAX: Duration = Duration::from_secs(60);
+/// This many taps the game said no to this close together: the inventory is full...
+const COLLECT_REFUSED: usize = 3;
 const COLLECT_BURST_WITHIN: Duration = Duration::from_secs(60);
-/// Then leave finished crafts alone this long (or until a sale makes room) and serve.
+/// ...(or, whatever the labels read, this many taps at all: a shop full of finished crafts
+/// is a handful, each judged before the next)...
+const COLLECT_BURST: usize = 16;
+/// ...then leave finished crafts alone this long (or until a sale makes room) and serve.
 const COLLECT_PAUSE: Duration = Duration::from_secs(3 * 60);
-/// Taps each sale lets through (ending a pause), before the next burst counts as one again.
-const COLLECT_AFTER_SALE: usize = 2;
+/// The player is told the inventory is full (see [`Brain::needs_player`]) until this long
+/// after the last refused tap or pause.
+const INVENTORY_FULL_TOLD_FOR: Duration = Duration::from_secs(6 * 60);
 /// A finished furniture upgrade's "COMPLETE" tapped this often this close together hasn't
 /// finished: the game says no in floating text (live, v0.4.2: "Not enough space to upgrade.
 /// Please move the furniture and try again.", then design mode, left, every 1.5 s). Only the
 /// player can make room: leave it alone a while.
 const COMPLETE_TRIES: usize = 3;
 const COMPLETE_TRIES_WITHIN: Duration = Duration::from_secs(5 * 60);
+/// ...or this many taps on any "COMPLETE" at all, wherever it showed (a tap can take the camera
+/// to it, so the same one may show somewhere else each time): all are left alone.
+const COMPLETE_TRIES_ANYWHERE: usize = 6;
 const COMPLETE_HOLD: Duration = Duration::from_secs(30 * 60);
+/// A "COMPLETE" left alone is gone (the player made room and finished it) once no shop view
+/// has shown one for this long. Meanwhile no new furniture upgrade is started: the game only
+/// answers "... is ready to upgrade. Finish it before starting a new one."
+const COMPLETE_GONE_AFTER: Duration = Duration::from_secs(2 * 60);
 /// ...or, whatever the stock, once this long has passed (a card that didn't read, one out of
 /// view: something the bot couldn't count).
 const NOTHING_SPARE_FOR: Duration = Duration::from_secs(2 * 60 * 60);
@@ -2448,6 +2584,17 @@ struct NothingSpare {
     judged: (u32, u64, u16),
     /// Its skip has been logged.
     told: bool,
+}
+
+/// A tap on a finished craft, sent at `sent` while the shop showed `before` "Ready" labels (the
+/// most of its last views): judged by the most its views show from [`COLLECT_SETTLE`] on
+/// (`after`), fewer meaning it was collected. Counting every label, not the one tapped: the
+/// slots move up as one goes (and the camera and the pulsing label move the one found).
+#[derive(Clone, Copy, Debug)]
+struct CollectTry {
+    sent: Instant,
+    before: u32,
+    after: Option<u32>,
 }
 
 /// After an arrow press, wait this long for the number to change before pressing again; one
@@ -2735,6 +2882,8 @@ pub struct Brain {
     tapped_bubble: Option<((u32, u32), Instant)>,
     /// Bubbles that turned out not to be customers, and when that was found.
     not_customers: Vec<((u32, u32), Instant)>,
+    /// Bubbles tapped as customers lately, and how many taps in a row the game didn't react to.
+    bubble_misses: Vec<((u32, u32), u32, Instant)>,
     /// Since when nothing on screen has been recognized.
     unknown_since: Option<Instant>,
     /// Not before this, press Retry on the game's Steam error again.
@@ -2756,8 +2905,9 @@ pub struct Brain {
     /// A click meant to get something done that the game reacted to, until the screen after
     /// it shows whether it did.
     attempt: Option<Try>,
-    /// Such a click that did: for the bot loop to count ([`Brain::take_done`]).
-    done: Option<Intent>,
+    /// Such clicks that did, in order: for the bot loop to count ([`Brain::take_done`]; a sale
+    /// and a collect can both show on one shop view).
+    done: VecDeque<Intent>,
     /// Lines for the bot loop to log ([`Brain::take_notes`]).
     notes: Vec<String>,
     /// Such a click that opened a popup instead: where, what for, when.
@@ -2827,15 +2977,31 @@ pub struct Brain {
     /// items that may have come into stock so far (by [`STOCK_PER_COLLECT`]).
     nothing_spare: Option<NothingSpare>,
     stock_in: u64,
-    /// Recent taps on finished crafts, and since when they're left alone for the inventory
-    /// being full (see [`COLLECT_BURST`]).
+    /// Recent taps on finished crafts, those the game said no to, since when they're left
+    /// alone for the inventory being full (see [`COLLECT_REFUSED`]), and the last sign of it
+    /// (a pause or a tap said no to, for the player: see [`INVENTORY_FULL_TOLD_FOR`]).
     collect_taps: Vec<Instant>,
+    collect_refused: Vec<Instant>,
     collect_paused: Option<Instant>,
-    /// The same for a finished furniture upgrade's "COMPLETE" (see [`COMPLETE_TRIES`]).
-    complete_taps: Vec<Instant>,
-    complete_held: Option<Instant>,
+    full_since: Option<Instant>,
+    /// The tap on a finished craft still to be judged, and the "Ready" labels the last shop
+    /// views counted (when; see [`CollectTry`]).
+    collect_try: Option<CollectTry>,
+    ready_seen: Vec<(Instant, u32)>,
+    /// Recent taps on finished furniture upgrades' "COMPLETE" and those left alone (where,
+    /// when; see [`COMPLETE_TRIES`]), and when a shop view last showed one.
+    complete_taps: Vec<((u32, u32), Instant)>,
+    complete_held: Vec<((u32, u32), Instant)>,
+    /// Every recent "COMPLETE" tap, wherever (see [`COMPLETE_TRIES_ANYWHERE`]); a spot left
+    /// alone keeps its taps here.
+    complete_any: Vec<Instant>,
+    complete_held_all: Option<Instant>,
+    complete_seen: Option<Instant>,
     /// Where the "COMPLETE" tap just decided on goes (counted once sent).
     complete_at: Option<(u32, u32)>,
+    /// When the game last said a finished furniture upgrade must be completed before another
+    /// starts (see [`Button::FinishFirstNo`]).
+    finish_first: Option<Instant>,
     slot_trip: Option<Instant>,
     slot_next: Option<Instant>,
     /// The market's requests (see [`Brain::in_requests`]): not before this, the look under
@@ -2903,6 +3069,7 @@ impl Brain {
             refuse_asked: None,
             tapped_bubble: None,
             not_customers: Vec::new(),
+            bubble_misses: Vec::new(),
             errand_undo: None,
             unknown_since: None,
             retry_next: None,
@@ -2916,7 +3083,7 @@ impl Brain {
             armed: None,
             decided: None,
             attempt: None,
-            done: None,
+            done: VecDeque::new(),
             notes: Vec::new(),
             refused: None,
             blocked: Vec::new(),
@@ -2948,10 +3115,18 @@ impl Brain {
             nothing_spare: None,
             stock_in: 0,
             collect_taps: Vec::new(),
+            collect_refused: Vec::new(),
             collect_paused: None,
+            full_since: None,
+            collect_try: None,
+            ready_seen: Vec::new(),
             complete_taps: Vec::new(),
-            complete_held: None,
+            complete_held: Vec::new(),
+            complete_any: Vec::new(),
+            complete_held_all: None,
+            complete_seen: None,
             complete_at: None,
+            finish_first: None,
             slot_trip: None,
             slot_next: None,
             requests_next: None,
@@ -2990,7 +3165,7 @@ impl Brain {
     /// A click the game reacted to that got its thing done (a sale, a collect...), to count;
     /// see [`Intent::finishes`]. Taken once.
     pub fn take_done(&mut self) -> Option<Intent> {
-        self.done.take()
+        self.done.pop_front()
     }
 
     /// What the brain found worth logging since last asked (e.g. a customer it can't sell to).
@@ -3124,15 +3299,30 @@ impl Brain {
     /// Record a click that was sent.
     pub fn clicked(&mut self, at: (u32, u32), now: Instant) {
         self.recent.push((at, now));
-        // Only taps actually sent count towards a burst (one held back or failed doesn't).
+        // Only taps actually sent count towards a burst (one held back or failed doesn't), and
+        // only they are judged by the "Ready" labels after them.
         if self
             .decided
             .is_some_and(|d| d.at == at && d.intent == Intent::CollectCraft)
         {
             self.collect_taps.push(now);
+            let before = self
+                .ready_seen
+                .iter()
+                .filter(|(t, _)| now.saturating_duration_since(*t) < COLLECT_SETTLE)
+                .map(|&(_, n)| n)
+                .max()
+                // (A slow read or click: the shop view the tap was chosen on.)
+                .or(self.ready_seen.last().map(|&(_, n)| n));
+            self.collect_try = before.map(|before| CollectTry {
+                sent: now,
+                before,
+                after: None,
+            });
         }
         if self.complete_at.take() == Some(at) {
-            self.complete_taps.push(now);
+            self.complete_taps.push((at, now));
+            self.complete_any.push(now);
         }
         if let Some(round) = self.round.as_mut() {
             round.clicks += 1;
@@ -3190,11 +3380,57 @@ impl Brain {
             .is_some_and(|p| p.at == at && p.sent.is_some())
     }
 
+    /// The game didn't react to the click at `at` (within [`REACT_TIMEOUT`]). A customer's
+    /// bubble that never reacts (the shopkeeper's own, over the counter) is left alone after
+    /// [`DEAD_BUBBLE_AFTER`] such taps in a row, so the bot moves on to the others.
+    pub fn no_reaction(&mut self, at: (u32, u32), now: Instant) {
+        if !self.tapped_bubble.is_some_and(|(p, _)| p == at) {
+            return;
+        }
+        self.bubble_misses
+            .retain(|&(_, _, t)| now.saturating_duration_since(t) < DEAD_BUBBLE_WITHIN);
+        let misses = match self
+            .bubble_misses
+            .iter_mut()
+            .find(|(p, _, _)| same_bubble(*p, at))
+        {
+            Some((p, n, t)) => {
+                (*p, *n, *t) = (at, *n + 1, now);
+                *n
+            }
+            None => {
+                self.bubble_misses.push((at, 1, now));
+                1
+            }
+        };
+        if misses >= DEAD_BUBBLE_AFTER {
+            self.bubble_misses.retain(|&(p, _, _)| !same_bubble(p, at));
+            self.not_customers.push((at, now));
+            self.tapped_bubble = None;
+            self.notes.push(format!(
+                "A bubble at {},{} didn't react to {misses} taps; leaving it alone for {} min",
+                at.0,
+                at.1,
+                NOT_A_CUSTOMER_FOR.as_secs() / 60
+            ));
+        }
+    }
+
+    /// The click at `at` taps the crafting menu's tabs or kinds (with the menu open): whether the
+    /// game took it shows in its cards (see [`Thumb::cards_changed`]).
+    pub fn judges_by_cards(&self, at: (u32, u32)) -> bool {
+        self.crafting.as_ref().is_some_and(|t| t.in_menu)
+            && self
+                .decided
+                .is_some_and(|d| d.at == at && d.intent == Intent::Navigate)
+    }
+
     /// The game reacted to the click at `at`: the same spot may be clicked again straight
     /// away (e.g. Sell for the next customer, the next line of a dialog). A click meant to get
     /// something done is judged by the next screen ([`Brain::decide`]).
     pub fn reacted(&mut self, at: (u32, u32)) {
         self.recent.retain(|&(p, _)| p != at);
+        self.bubble_misses.retain(|&(p, _, _)| !same_bubble(p, at));
         let Some(d) = self.decided.take().filter(|d| d.at == at) else {
             return;
         };
@@ -3202,8 +3438,8 @@ impl Brain {
         // known to pay gold may be an offer that didn't sell, its items back: any number.
         // Quest loot, a reward or a gift is any number of items (a quest brings back a
         // handful): the picker may find something to list again.
+        // (A collect only once it is known to have gone through: see `judge_collect`.)
         match d.intent {
-            Intent::CollectCraft => self.stock_in += STOCK_PER_COLLECT,
             Intent::QuestCollect | Intent::Claim | Intent::Gift => self.nothing_spare = None,
             Intent::Collect if d.market_gold.is_none() => self.nothing_spare = None,
             _ => {}
@@ -3304,7 +3540,7 @@ impl Brain {
         !self
             .not_customers
             .iter()
-            .any(|&(p, _)| p.0.abs_diff(b.center.0) < 30 && p.1.abs_diff(b.center.1) < 30)
+            .any(|&(p, _)| same_bubble(p, b.center))
     }
 
     /// The customer at the counter left (sold to, or turned away): forget what was learned
@@ -3360,6 +3596,7 @@ impl Brain {
         self.refuse_asked = None;
         self.tapped_bubble = None;
         self.not_customers.clear();
+        self.bubble_misses.clear();
         self.recent.clear();
         self.decided = None;
         self.attempt = None;
@@ -3369,6 +3606,8 @@ impl Brain {
         self.sale_tries = 0;
         self.plain_price = false;
         self.requests = None;
+        self.collect_try = None;
+        self.ready_seen.clear();
     }
 
     /// The bot is about to close something: if a bubble tap just opened it, that bubble
@@ -3395,65 +3634,200 @@ impl Brain {
             || blocked_at(&self.blocked, at, now)
     }
 
-    /// Finished crafts are being tapped faster than collecting them could free slots (see
-    /// [`COLLECT_BURST`]): the inventory is full. Leave them alone for [`COLLECT_PAUSE`], or
-    /// until a sale makes room.
+    /// Finished crafts the game won't take: [`COLLECT_REFUSED`] taps said no to (or
+    /// [`COLLECT_BURST`] taps at all) within [`COLLECT_BURST_WITHIN`]. The inventory is full:
+    /// leave them alone for [`COLLECT_PAUSE`], or until a sale makes room. Also while the last
+    /// tap is still being judged (see [`CollectTry`]).
     fn inventory_full(&mut self, now: Instant) -> bool {
-        self.collect_taps
-            .retain(|&t| now.duration_since(t) < COLLECT_BURST_WITHIN);
+        let recent = |t: &Instant| now.duration_since(*t) < COLLECT_BURST_WITHIN;
+        self.collect_taps.retain(recent);
+        self.collect_refused.retain(recent);
         if self
             .collect_paused
             .is_some_and(|t| now.duration_since(t) < COLLECT_PAUSE)
+            || self.collect_try.is_some()
         {
             return true;
         }
-        if self.collect_taps.len() < COLLECT_BURST {
+        if self.collect_refused.len() < COLLECT_REFUSED && self.collect_taps.len() < COLLECT_BURST {
             return false;
         }
         self.collect_paused = Some(now);
+        self.full_since = Some(now);
         self.collect_taps.clear();
+        self.collect_refused.clear();
         self.notes.push(format!(
-            "The game isn't taking finished crafts (inventory full?); serving customers and \
+            "The game isn't taking finished crafts (inventory full); serving customers and \
              leaving them for {} min",
             COLLECT_PAUSE.as_secs() / 60
         ));
         true
     }
 
-    /// A finished furniture upgrade's "COMPLETE" has been tapped [`COMPLETE_TRIES`] times
-    /// without finishing (no room for the bigger furniture): leave it alone for
-    /// [`COMPLETE_HOLD`].
-    fn complete_wont_fit(&mut self, now: Instant) -> bool {
+    /// Judge the tap on a finished craft under way by the "Ready" labels the shop shows after
+    /// it (see [`CollectTry`]): fewer, and it is counted and logged (the bot loop's
+    /// "Collected a finished craft"); as many, and the game said no (the inventory is full).
+    fn judge_collect(&mut self, r: &Reading, now: Instant) {
+        if r.shop {
+            let n = r.ready_count();
+            self.ready_seen.push((now, n));
+            self.ready_seen
+                .retain(|(t, _)| now.saturating_duration_since(*t) < 2 * COLLECT_SETTLE);
+            if let Some(t) = self.collect_try.as_mut()
+                && now.saturating_duration_since(t.sent) >= COLLECT_SETTLE
+            {
+                t.after = Some(t.after.map_or(n, |a| a.max(n)));
+            }
+        }
+        let Some(t) = self.collect_try else {
+            return;
+        };
+        let waited = now.saturating_duration_since(t.sent);
+        if waited < COLLECT_JUDGE {
+            return;
+        }
+        let Some(after) = t.after else {
+            if waited >= COLLECT_JUDGE_MAX {
+                // Never back in the shop to see: neither counted nor held against it.
+                self.collect_try = None;
+            }
+            return;
+        };
+        self.collect_try = None;
+        if after < t.before {
+            self.stock_in += STOCK_PER_COLLECT;
+            if let Some(round) = self.round.as_mut() {
+                round.clicks = 0;
+                round.trip = 0;
+            }
+            self.done.push_back(Intent::CollectCraft);
+        } else {
+            self.collect_refused.push(now);
+            if self
+                .full_since
+                .is_some_and(|t| now.duration_since(t) < INVENTORY_FULL_TOLD_FOR)
+            {
+                self.full_since = Some(now);
+            }
+        }
+    }
+
+    /// A finished furniture upgrade's "COMPLETE" at `at` has been tapped [`COMPLETE_TRIES`]
+    /// times without finishing (no room for the bigger furniture): leave that one alone for
+    /// [`COMPLETE_HOLD`]. (Each spot counts its own taps: two upgrades finishing close together
+    /// are no reason to stop.)
+    fn complete_wont_fit(&mut self, at: (u32, u32), now: Instant) -> bool {
         self.complete_taps
-            .retain(|&t| now.duration_since(t) < COMPLETE_TRIES_WITHIN);
-        if self
-            .complete_held
-            .is_some_and(|t| now.duration_since(t) < COMPLETE_HOLD)
+            .retain(|&(_, t)| now.duration_since(t) < COMPLETE_TRIES_WITHIN);
+        self.complete_held
+            .retain(|&(_, t)| now.duration_since(t) < COMPLETE_HOLD);
+        self.complete_held_all = self
+            .complete_held_all
+            .filter(|&t| now.duration_since(t) < COMPLETE_HOLD);
+        if self.complete_held_all.is_some() || self.complete_held.iter().any(|&(p, _)| near(p, at))
         {
             return true;
         }
-        if self.complete_taps.len() < COMPLETE_TRIES {
+        let taps = self
+            .complete_taps
+            .iter()
+            .filter(|&&(p, _)| near(p, at))
+            .count();
+        self.complete_any
+            .retain(|&t| now.duration_since(t) < COMPLETE_TRIES_WITHIN);
+        if self.complete_any.len() >= COMPLETE_TRIES_ANYWHERE {
+            self.complete_held_all = Some(now);
+            self.complete_taps.clear();
+            self.complete_any.clear();
+        } else if taps < COMPLETE_TRIES {
             return false;
         }
-        self.complete_held = Some(now);
-        self.complete_taps.clear();
+        self.complete_held.push((at, now));
+        self.complete_taps.retain(|&(p, _)| !near(p, at));
         self.notes.push(format!(
             "A finished furniture upgrade won't go in (the game says there isn't space: move \
-             furniture in the game to finish it); leaving it for {} min",
+             furniture in the game to finish it); leaving it for {} min, and starting no other \
+             upgrade meanwhile",
             COMPLETE_HOLD.as_secs() / 60
         ));
         true
     }
 
-    /// A sale made room in the inventory: finished crafts may be collected again, a few taps'
-    /// worth before another burst counts as the inventory being full.
+    /// What the shop shows of finished furniture upgrades: a "COMPLETE" left alone is gone once
+    /// none has shown for [`COMPLETE_GONE_AFTER`] (the player made room and finished it); one
+    /// that went through ("UPGRADE FINISHED!") takes its taps with it.
+    fn see_completes(&mut self, r: &Reading, now: Instant) {
+        if r.upgrade_finished {
+            self.complete_taps.clear();
+            self.complete_any.clear();
+            self.finish_first = None;
+        }
+        if !r.shop {
+            return;
+        }
+        if r.button(Button::FurnitureComplete).is_some() {
+            self.complete_seen = Some(now);
+        } else if (!self.complete_held.is_empty() || self.finish_first.is_some())
+            // (Counted from the popup, if that came after the last "COMPLETE" seen.)
+            && self
+                .complete_seen
+                .max(self.finish_first)
+                .is_none_or(|t| now.saturating_duration_since(t) >= COMPLETE_GONE_AFTER)
+        {
+            self.complete_held.clear();
+            self.complete_held_all = None;
+            self.finish_first = None;
+            self.notes.push(
+                "The finished furniture upgrade left alone no longer shows (room made, or out of \
+                 view); trying it, and other upgrades, again"
+                    .into(),
+            );
+        }
+    }
+
+    /// No new furniture upgrade is started while a finished one waits for its "COMPLETE" (the
+    /// game would only say "Finish it before starting a new one."): one left alone for want of
+    /// room, or one the game just said so about.
+    fn upgrades_paused(&self, now: Instant) -> bool {
+        let within = |t: Instant| now.saturating_duration_since(t) < COMPLETE_HOLD;
+        self.complete_held.iter().any(|&(_, t)| within(t)) || self.finish_first.is_some_and(within)
+    }
+
+    /// What only the player can fix, for the GUI to show while it lasts (the inventory full,
+    /// a finished furniture upgrade with no room to go in).
+    pub fn needs_player(&self, now: Instant) -> Vec<String> {
+        let mut todo = Vec::new();
+        if self
+            .full_since
+            .is_some_and(|t| now.saturating_duration_since(t) < INVENTORY_FULL_TOLD_FOR)
+        {
+            todo.push(
+                "Inventory full: the bot is selling to make room before it collects crafts".into(),
+            );
+        }
+        if self
+            .complete_held
+            .iter()
+            .any(|&(_, t)| now.saturating_duration_since(t) < COMPLETE_HOLD)
+        {
+            todo.push(
+                "A furniture upgrade needs floor space: move furniture in the game to finish it"
+                    .into(),
+            );
+        }
+        todo
+    }
+
+    /// A sale made room in the inventory: finished crafts may be collected again, and the
+    /// first tap the game then says no to pauses them again.
     fn sold_one(&mut self, now: Instant) {
         if self.collect_paused.take().is_some() {
-            self.collect_taps = vec![now; COLLECT_BURST];
+            self.collect_refused = vec![now; COLLECT_REFUSED - 1];
+            self.collect_taps.clear();
+        } else {
+            // Room for one more item: one tap said no to is forgiven.
+            self.collect_refused.pop();
         }
-        // Each sale is room for one more item; a craft can turn out two.
-        let keep = self.collect_taps.len().saturating_sub(COLLECT_AFTER_SALE);
-        self.collect_taps.truncate(keep);
     }
 
     /// Look at the screen after a click meant to get something done (see [`Intent::finishes`]):
@@ -3479,12 +3853,19 @@ impl Brain {
         // whose own X sits elsewhere than the dialog's. That X is no popup.
         let back_on_market =
             a.intent == Intent::BuySlot && r.market && r.button(Button::SlotGold).is_none();
+        // ("Finish it before starting a new one." over an upgrade dialog: no X of its own.)
         let popup = !r.selling()
             && !back_on_market
-            && r.button(Button::Close)
-                .is_some_and(|x| a.close.is_none_or(|c| !near(c, x)));
+            && (r
+                .button(Button::Close)
+                .is_some_and(|x| a.close.is_none_or(|c| !near(c, x)))
+                || r.button(Button::FinishFirstNo).is_some());
         if popup || (late && !r.recognized()) {
             self.refused = Some((a.at, a.intent, now));
+            if a.intent == Intent::CollectCraft {
+                // (Said no to by a popup: that spot is left alone, see `decide`.)
+                self.collect_try = None;
+            }
             if a.intent.sale() && !self.unsellable {
                 self.unsellable = true;
                 self.give_up(
@@ -3509,6 +3890,14 @@ impl Brain {
                 Intent::FillRequest => r.button(Button::FillRequest).is_some(),
                 _ => false,
             };
+        // A finished craft is judged by the "Ready" labels after it instead (`judge_collect`):
+        // with the inventory full the game says no in floating text, and the shop shows.
+        if a.intent == Intent::CollectCraft {
+            if unsettled && !late {
+                self.attempt = Some(a);
+            }
+            return;
+        }
         if unsettled {
             if !late {
                 self.attempt = Some(a);
@@ -3543,7 +3932,7 @@ impl Brain {
             round.trip = 0;
         }
         self.market_earned = a.market_gold;
-        self.done = Some(a.intent);
+        self.done.push_back(a.intent);
     }
 
     /// Clicking `at` for `intent` would repeat a click that just opened a popup instead of
@@ -3599,6 +3988,8 @@ impl Brain {
     /// What to do on the screen `r`, seen at `now`.
     pub fn decide(&mut self, r: &Reading, now: Instant) -> Action {
         self.judge(r, now);
+        self.judge_collect(r, now);
+        self.see_completes(r, now);
         if r.shop {
             self.shop_view(now);
             // The free slots on Craft's badge, trusted once two shop views in a row agree.
@@ -3636,6 +4027,24 @@ impl Brain {
                 BLOCKED_FOR.as_secs() / 60
             ));
             action = self.choose(r, now);
+        }
+        // Never a tap on a spot the reading rules out (the King's crown token: his vaults sell
+        // for real money), whatever chose it. Leave it alone and choose again.
+        for _ in 0..3 {
+            let Action::Click { at, .. } = action else {
+                break;
+            };
+            if !r.no_tap.iter().any(|z| z.pad(4).contains(at.0, at.1)) {
+                break;
+            }
+            self.held(at, now);
+            self.blocked.push((at, now));
+            action = self.choose(r, now);
+        }
+        if let Action::Click { at, .. } = action
+            && r.no_tap.iter().any(|z| z.pad(4).contains(at.0, at.1))
+        {
+            action = Action::Wait("nothing to tap but the King's crown token".into());
         }
         self.decided = match action {
             Action::Click { at, intent, .. } => Some(Try {
@@ -3739,6 +4148,31 @@ impl Brain {
             return click(at, why, intent);
         }
 
+        // 1'. "Furniture Upgrade: ... is ready to upgrade. Finish it before starting a new one."
+        //    (an Upgrade pressed while a finished upgrade waits for its "COMPLETE"): No, never
+        //    the Yes, nor the gem "Instant upgrade" of the dialog behind. No new upgrade is
+        //    started until that one is finished (see `upgrades_paused`).
+        if let Some(no) = r.button(Button::FinishFirstNo) {
+            self.errand = None;
+            self.build = None;
+            if !self.upgrades_paused(now) {
+                self.notes.push(
+                    "The game wants a finished furniture upgrade completed before it starts \
+                     another; not upgrading furniture until then"
+                        .into(),
+                );
+            }
+            self.finish_first = Some(now);
+            if self.cooling(no, now) {
+                return Action::Wait("Waiting for the popup to close".into());
+            }
+            return click(
+                no,
+                "Answering No: a finished furniture upgrade must be completed first",
+                Intent::Close,
+            );
+        }
+
         // 1a. The game couldn't sign in to Steam while loading ("Failed identification"):
         //     Retry, now and then (its X only brings the error back).
         if let Some(at) = r.button(Button::Retry) {
@@ -3836,7 +4270,7 @@ impl Brain {
         ] {
             if let Some(at) = r.button(b)
                 && !self.cooling(at, now)
-                && (b != Button::FurnitureComplete || !self.complete_wont_fit(now))
+                && (b != Button::FurnitureComplete || !self.complete_wont_fit(at, now))
             {
                 if b == Button::FurnitureComplete {
                     // (Tapping it can take the camera to it, away from the counter.)
@@ -4978,7 +5412,9 @@ impl Brain {
                 self.start("Looking into expanding the shop", EXPAND_SHOP, now);
                 return self.errand_step(r, now);
             }
-            if upgrade_due && self.settings.build_may_upgrade() {
+            // (Not while a finished upgrade waits for its "COMPLETE": the game only says to
+            // finish that one first.)
+            if upgrade_due && self.settings.build_may_upgrade() && !self.upgrades_paused(now) {
                 self.upgrade_next = Some(now + every);
                 self.upgrade_look = true;
                 self.round.get_or_insert_with(Round::paced).excuse = ROUND_EXCUSED_MAX;
@@ -5677,6 +6113,11 @@ impl Brain {
     }
 }
 
+/// Two taps (or bubbles) a bubble's bob apart, or less: the same bubble.
+fn same_bubble(a: (u32, u32), b: (u32, u32)) -> bool {
+    a.0.abs_diff(b.0) < 30 && a.1.abs_diff(b.1) < 30
+}
+
 /// Is `at` near a spot in `blocked` (spots left alone, and since when) that is still blocked?
 fn blocked_at(blocked: &[((u32, u32), Instant)], at: (u32, u32), now: Instant) -> bool {
     blocked
@@ -5715,6 +6156,115 @@ pub mod vision {
     /// Work space for a 16:9 window. Other aspect ratios keep the shorter side scaled to match.
     pub const WORK_W: u32 = 960;
     pub const WORK_H: u32 = 540;
+
+    /// A Steam purchase window (real money) is over the game. Live, v0.4.4 in testing: one
+    /// opened over the game ("Tasteful item bundle!", $29.99) and the bot tapped it 47 times as
+    /// a story dialog until a restart. Known by the straight edges between its flat window bars,
+    /// which no game scene has (a quest's battle in an ice cave is dark slate-blue all over
+    /// too), and Steam's dark slate (or grey) filling the stretch they span: whatever the
+    /// window's size and place.
+    pub fn steam_window(f: &Frame) -> bool {
+        let (w, h) = (f.width, f.height);
+        if w < 64 || h < 64 || f.rgba.len() < (w * h * 4) as usize {
+            return false;
+        }
+        let at = |x: u32, y: u32| {
+            let i = ((y * w + x) * 4) as usize;
+            [f.rgba[i] as i32, f.rgba[i + 1] as i32, f.rgba[i + 2] as i32]
+        };
+        let edges = bar_edges(f);
+        if edges.len() < 3 {
+            return false;
+        }
+        // The stretch the edges span: the window (its bars, at least).
+        let (x0, x1) = (
+            edges.iter().map(|e| e.0).min().unwrap_or(0),
+            edges.iter().map(|e| e.1).max().unwrap_or(0),
+        );
+        let (y0, y1) = (
+            edges.iter().map(|e| e.2).min().unwrap_or(0),
+            edges.iter().map(|e| e.2).max().unwrap_or(0),
+        );
+        if (x1 - x0) * 5 < w || (y1 - y0) * 10 < h {
+            return false;
+        }
+        let (cols, rows) = (24u32, 16u32);
+        let hit = (0..rows)
+            .flat_map(|yi| (0..cols).map(move |xi| (xi, yi)))
+            .filter(|&(xi, yi)| {
+                steam_dark(at(x0 + (x1 - x0) * xi / cols, y0 + (y1 - y0) * yi / rows))
+            })
+            .count() as u32;
+        hit * 100 >= cols * rows * 60
+    }
+
+    /// Steam's window colours: dark slate-blue or grey, not the black of a letterbox or of a
+    /// screen dimmed behind a window.
+    fn steam_dark([r, g, b]: [i32; 3]) -> bool {
+        r.max(g).max(b) >= 18 && r < 60 && g < 75 && b < 100 && b + 2 >= r && g + 2 >= r
+    }
+
+    /// Straight edges between Steam's flat window bars: a row with a run of one even Steam
+    /// colour across at least 20% of the frame's width, right next to another such row of a
+    /// different colour along most of it. A game scene's dark, even patches (a dimmed cave)
+    /// shade off softly instead. Each edge: where it starts and ends across, and its row.
+    fn bar_edges(f: &Frame) -> Vec<(u32, u32, u32)> {
+        let (w, h) = (f.width, f.height);
+        let at = |x: u32, y: u32| {
+            let i = ((y * w + x) * 4) as usize;
+            [f.rgba[i] as i32, f.rgba[i + 1] as i32, f.rgba[i + 2] as i32]
+        };
+        let samples = 120u32;
+        // Each row's longest even run: (first sample, past the last, colour).
+        let runs: Vec<Option<(u32, u32, [i32; 3])>> = (h * 3 / 100..h * 97 / 100)
+            .map(|y| {
+                let (mut start, mut from, mut run) = ([0; 3], 0u32, 0u32);
+                let mut best: Option<(u32, u32, [i32; 3])> = None;
+                for k in 0..samples {
+                    let p = at(w * (2 + k * 96 / samples) / 100, y);
+                    if run > 0 && (0..3).all(|c| (p[c] - start[c]).abs() <= 1) {
+                        run += 1;
+                    } else if steam_dark(p) {
+                        (start, from, run) = (p, k, 1);
+                    } else {
+                        run = 0;
+                    }
+                    if run > best.map_or(0, |(a, b, _)| b - a) {
+                        best = Some((from, k + 1, start));
+                    }
+                }
+                best.filter(|&(a, b, _)| (b - a) * 100 >= samples * 20)
+            })
+            .collect();
+        // An edge: two even rows of one colour, then (past a row for the edge itself) two of
+        // another, along most of the same stretch. A soft shading (each row a shade off the one
+        // before) is no edge.
+        let same = |a: [i32; 3], b: [i32; 3], d: i32| (0..3).all(|c| (a[c] - b[c]).abs() <= d);
+        let mut edges = Vec::new();
+        let mut last_edge = None;
+        let top = h * 3 / 100;
+        let x_of = |k: u32| w * (2 + k * 96 / samples) / 100;
+        for (i, rows) in runs.windows(5).enumerate() {
+            let [Some(a), Some(a2), _, Some(b), Some(b2)] =
+                [rows[0], rows[1], rows[2], rows[3], rows[4]]
+            else {
+                continue;
+            };
+            let overlap = a.1.min(b.1).saturating_sub(a.0.max(b.0));
+            if same(a.2, a2.2, 1)
+                && same(b.2, b2.2, 1)
+                && !same(a.2, b.2, 5)
+                && overlap * 100 >= samples * 15
+            {
+                if last_edge.is_none_or(|l| i > l + 3) {
+                    let (from, to) = (a.0.max(b.0), a.1.min(b.1));
+                    edges.push((x_of(from), x_of(to - 1), top + i as u32 + 2));
+                }
+                last_edge = Some(i);
+            }
+        }
+        edges
+    }
 
     /// Size of the work-space version of a `w` x `h` window.
     pub fn work_size(w: u32, h: u32) -> (u32, u32) {
@@ -6746,6 +7296,11 @@ pub mod vision {
         /// The game's side "MENU" (Store, Mailbox...): found by its title, clicked on the
         /// "≡" that closes it.
         MenuClose,
+        /// "No" on "Furniture Upgrade: (a piece) is ready to upgrade. Finish it before starting a
+        /// new one." (an Upgrade pressed while another finished upgrade waits for its
+        /// "COMPLETE"). Placed from the green Yes beside it, and only reported under that title;
+        /// the Yes, and the "Instant upgrade" for gems behind, are never pressed.
+        FinishFirstNo,
     }
 
     /// Everything the bot can tell from one frame. Coordinates are work-space pixels.
@@ -6756,6 +7311,9 @@ pub mod vision {
         /// The main shop view: the bottom bar (City ... Craft) is showing.
         pub shop: bool,
         pub bubbles: Vec<Bubble>,
+        /// Spots never to tap, whatever would (a tutorial arrow, a guess): the King's crown token
+        /// (see [`kings_token`]).
+        pub no_tap: Vec<Rect>,
         pub arrow: Option<Arrow>,
         /// The tutorial's text box is open at the top of the screen.
         pub tutorial_text: bool,
@@ -6827,6 +7385,8 @@ pub mod vision {
         /// of the shop's own, which pays items, nor an offer paid in gems), yet its gold didn't
         /// read: kept as a picture when it is collected (now and then), to learn from.
         pub trade_unread: bool,
+        /// In the shop: how many finished crafts ("Ready" labels) its crafting slots show.
+        pub crafts_ready: u32,
         /// Everything recognized, labelled, for the GUI's live view.
         pub seen: Vec<(String, Rect)>,
     }
@@ -6885,6 +7445,12 @@ pub mod vision {
     impl Reading {
         pub fn button(&self, b: Button) -> Option<(u32, u32)> {
             self.buttons.iter().find(|(k, _)| *k == b).map(|&(_, p)| p)
+        }
+
+        /// How many finished crafts the shop shows: at least the one it would tap.
+        pub fn ready_count(&self) -> u32 {
+            self.crafts_ready
+                .max(u32::from(self.button(Button::CollectCraft).is_some()))
         }
 
         /// A customer's dialog is open (Sell, or Refuse when the item they want is out of stock
@@ -7195,6 +7761,16 @@ pub mod vision {
             best
         }
 
+        /// Where it shows in a small `area` (searched in full, every look and size, down to
+        /// `threshold`), if it does.
+        fn find_in(&self, c: &Canvas, area: Rect, threshold: f32) -> Option<Match> {
+            self.looks
+                .iter()
+                .flatten()
+                .filter_map(|t| c.find_all(t, area, threshold).first().copied())
+                .max_by(|a, b| a.score.total_cmp(&b.score))
+        }
+
         /// [`Self::find`] around blobs of the hint colour.
         fn find_hinted(&self, c: &Canvas, area: Rect, hint: fn([u8; 3]) -> bool) -> Option<Match> {
             let (tw, th) = self.looks.first()?.first()?.size();
@@ -7222,8 +7798,8 @@ pub mod vision {
 
     /// All templates, prepared once.)
     pub struct Library {
-        /// Per bubble scale: tail, "!" and coin templates.
-        bubbles: Vec<(f32, Template, Template, Template)>,
+        /// Per bubble scale: tail, "!", coin and top half of the "!" templates.
+        bubbles: Vec<(f32, Template, Template, Template, Template)>,
         /// One arrow per direction, with the tip's offset inside the template.
         arrows: Vec<(Dir, (u32, u32), Template)>,
         buttons: Vec<(Button, Ui)>,
@@ -7283,6 +7859,17 @@ pub mod vision {
     /// Arrow template (pointing left): the tip's position inside it.
     const ARROW_TIP: (u32, u32) = (4, 31);
 
+    /// How far above the bottom edge the bottom bar starts, at the usual HUD size (it grows
+    /// with the HUD): nothing on the shop floor is seen below it.
+    const BAR_TOP: f32 = 60.0;
+    /// A cream bubble at scale 1 (see [`BUBBLE_SCALES`]): the width of its paper, and how far
+    /// below its top edge its middle and its tail's tip are.
+    const BUBBLE_W: f32 = 106.0;
+    const BUBBLE_TO_CENTER: f32 = 45.0;
+    const BUBBLE_TO_TIP: f32 = 128.0;
+    /// How far its tail hangs below its body.
+    const TAIL_TIP_BELOW_BODY: f32 = 30.0;
+
     const TAIL_THRESHOLD: f32 = 0.88;
     const CONTENT_THRESHOLD: f32 = 0.85;
     const ARROW_THRESHOLD: f32 = 0.85;
@@ -7310,7 +7897,19 @@ pub mod vision {
     }
 
     fn scaled(name: &'static str, gray: bool, scales: &[f32]) -> Vec<(f32, Template)> {
+        scaled_part(name, gray, scales, 1.0)
+    }
+
+    /// [`scaled`] for the top `part` of the template only.
+    fn scaled_part(
+        name: &'static str,
+        gray: bool,
+        scales: &[f32],
+        part: f32,
+    ) -> Vec<(f32, Template)> {
         let (img, mask) = decode(name);
+        let top = Rect::new(0, 0, img.w, ((img.h as f32 * part).round() as u32).max(1));
+        let (img, mask) = (img.crop(top), mask.map(|m| m.crop(top)));
         scales
             .iter()
             .map(|&s| {
@@ -7335,11 +7934,14 @@ pub mod vision {
             let tails = scaled("bubble_tail", true, &BUBBLE_SCALES);
             let talk = scaled("bubble_exclaim", false, &BUBBLE_SCALES);
             let coin = scaled("bubble_coin", false, &BUBBLE_SCALES);
+            // (A "!" whose bottom the bar hides.)
+            let talk_top = scaled_part("bubble_exclaim", false, &BUBBLE_SCALES, 0.5);
             let bubbles = tails
                 .into_iter()
                 .zip(talk)
                 .zip(coin)
-                .map(|(((s, t), (_, e)), (_, c))| (s, t, e, c))
+                .zip(talk_top)
+                .map(|((((s, t), (_, e)), (_, c)), (_, top))| (s, t, e, c, top))
                 .collect();
 
             let n = "tutorial_arrow";
@@ -7706,6 +8308,31 @@ pub mod vision {
         /// Read everything the bot cares about from a canvas.
         /// The shop's bottom bar (City and Craft) is on `c`: a quick look (a few ms) for what
         /// [`Self::read`] calls the shop.
+        /// Where to tap a scene with no button read on it (see [`story_box`]). Its one green
+        /// button only if it reads "Continue": the Continue pictures, matched more loosely than
+        /// as buttons (live, at 1600x900, a worker's level up's didn't match at all), inside it.
+        pub fn story_tap(&self, c: &Canvas) -> Option<(u32, u32)> {
+            story_box(c.image(), &|b| self.continue_score(c, b) >= CONTINUE_LOOSE)
+        }
+
+        /// How well the green button `b` reads "Continue" (the best of the Continue pictures).
+        pub fn continue_score(&self, c: &Canvas, b: Rect) -> f32 {
+            let (w, h) = c.size();
+            let area = Rect::new(
+                b.x.saturating_sub(b.w / 4),
+                b.y.saturating_sub(b.h / 2),
+                b.w * 3 / 2,
+                b.h * 2,
+            )
+            .clamp(w, h);
+            self.buttons
+                .iter()
+                .filter(|(k, _)| *k == Button::Continue)
+                .filter_map(|(_, ui)| ui.find_in(c, area, 0.3))
+                .map(|m| m.score)
+                .fold(0.0, f32::max)
+        }
+
         pub fn shop_bar(&self, c: &Canvas) -> bool {
             [Button::City, Button::Craft].into_iter().all(|b| {
                 self.buttons
@@ -7843,6 +8470,7 @@ pub mod vision {
             // (a Yes elsewhere could spend gems). That warning covers the sell dialog, whose
             // buttons then don't count.
             let warning = warning.into_inner().unwrap_or(false);
+            let busy = busy.into_inner().unwrap_or(false);
             let gift = gift.into_inner().unwrap_or(false);
             let masterpiece = masterpiece.into_inner().unwrap_or(false);
             let covered = |b: Button| {
@@ -7942,6 +8570,21 @@ pub mod vision {
                     }
                     r.buttons.push((*b, at));
                     r.seen.push((format!("{b:?}"), rect));
+                }
+            }
+            // "Furniture Upgrade: ... Finish it before starting a new one.": the green Yes (the
+            // refusal warning's) under that title, the red No left of it. Only the No is reported.
+            if busy
+                && !warning
+                && let Some((_, (yes, _))) = found.iter().find(|(k, _)| *k == Button::ConfirmRefuse)
+            {
+                let no = (yes.0.saturating_sub(NO_LEFT_OF_YES), yes.1);
+                if no_button_at(c.image(), no) {
+                    r.buttons.push((Button::FinishFirstNo, no));
+                    r.seen.push((
+                        "FinishFirstNo".into(),
+                        Rect::new(no.0.saturating_sub(50), no.1.saturating_sub(15), 100, 30),
+                    ));
                 }
             }
             // Retry only over the loading screen, where nothing but the error's X is beside it
@@ -8087,9 +8730,20 @@ pub mod vision {
             if let Some((gold, unread)) = collect_label.map(|l| self.trade_gold(c, l)) {
                 (r.trade_gold, r.trade_unread) = (gold, unread);
             }
-            r.upgrade_busy = busy.into_inner().unwrap_or(false);
+            r.upgrade_busy = busy;
             r.upgrade_finished = finished.into_inner().unwrap_or(false);
             r.shop = r.button(Button::City).is_some() && r.button(Button::Craft).is_some();
+            if r.shop
+                && let Some(craft) = r.button(Button::Craft)
+                && let Some((_, ui)) = self
+                    .buttons
+                    .iter()
+                    .find(|(b, _)| *b == Button::CollectCraft)
+            {
+                r.crafts_ready = ready_slots(c, craft)
+                    .filter(|&slot| ui.find_in(c, slot, READY_COUNT_THRESHOLD).is_some())
+                    .count() as u32;
+            }
             r.tutorial_text = tbox.into_inner().unwrap_or(false);
             r.craft_menu = title.into_inner().unwrap_or(false);
             // The new offer's item picker, on equipment: its first card (the item the shop has
@@ -8117,7 +8771,7 @@ pub mod vision {
             }
             r.more = more.into_inner().flatten();
             if r.more.is_none() && r.buttons.is_empty() {
-                r.more = story_box(c.image());
+                r.more = self.story_tap(c);
             }
             // (On the pet's screen a building's upgrade timer, a green up arrow, hangs in the
             // scenery.)
@@ -8133,11 +8787,28 @@ pub mod vision {
                     .into_iter()
                     .flat_map(|t| t.into_inner().unwrap_or_default());
                 r.bubbles = self.bubbles(world, found.collect());
+                // (In the shop only: a dialog's own paper is no bubble.)
+                if r.shop {
+                    let covered = self.covered_bubbles(world, k, &r.bubbles);
+                    r.bubbles.extend(covered);
+                }
                 for b in &mut r.bubbles {
                     b.center = to_hud(b.center);
                     b.tail = to_hud(b.tail);
                     b.scale /= k;
                 }
+                // The King's crown token opens his vaults: real-money packs only (live, v0.4.4 in
+                // testing, a Steam purchase for the $29.99 one, drawn right where the bubble was).
+                for b in r.bubbles.iter().filter(|b| kings_token(c.image(), b)) {
+                    let half = (44.0 * b.scale) as u32;
+                    r.no_tap.push(Rect::new(
+                        b.center.0.saturating_sub(half),
+                        b.center.1.saturating_sub(half),
+                        2 * half,
+                        2 * half,
+                    ));
+                }
+                r.bubbles.retain(|b| !kings_token(c.image(), b));
                 for b in &r.bubbles {
                     let half = (44.0 * b.scale) as u32;
                     let label = match b.kind {
@@ -8215,8 +8886,9 @@ pub mod vision {
         /// (`hud`: how much bigger than usual the bottom bar is drawn.)
         fn tails(&self, c: &Canvas, hud: f32, i: usize) -> Vec<(usize, Match)> {
             let (w, h) = c.size();
-            // Bubbles float over the shop floor, never over the bottom bar.
-            let area = Rect::new(0, 0, w, h.saturating_sub((70.0 * hud) as u32));
+            // Bubbles float over the shop floor, never over the bottom bar (whose top is about
+            // 58 px up at the usual HUD size; a tail may hang right down to it).
+            let area = Rect::new(0, 0, w, h.saturating_sub((BAR_TOP * hud) as u32));
             c.find_all(&self.bubbles[i].1, area, TAIL_THRESHOLD)
                 .into_iter()
                 .map(|m| (i, m))
@@ -8229,18 +8901,18 @@ pub mod vision {
             found.sort_by(|a, b| b.1.score.total_cmp(&a.1.score));
             let mut out: Vec<Bubble> = Vec::new();
             for (i, m) in found {
-                let (s, _, talk, coin) = &self.bubbles[i];
+                let (s, _, talk, coin, _) = &self.bubbles[i];
                 let s = *s;
                 let tip = (
                     m.rect.x + (TAIL_TO_TIP.0 * s) as u32,
                     m.rect.y + (TAIL_TO_TIP.1 * s) as u32,
                 );
-                // The same tail found at several scales: keep the best.
-                let near = (14.0 * s).max(5.0) as u32;
-                if out
-                    .iter()
-                    .any(|b| b.tail.0.abs_diff(tip.0) < near && b.tail.1.abs_diff(tip.1) < near)
-                {
+                // The same tail found at several scales: keep the best. (Judged at the bigger
+                // of the two sizes: a yellow bubble's tail matches at two neighbouring ones.)
+                if out.iter().any(|b| {
+                    let near = (14.0 * s.max(b.scale)).max(5.0) as u32;
+                    b.tail.0.abs_diff(tip.0) < near && b.tail.1.abs_diff(tip.1) < near
+                }) {
                     continue;
                 }
                 // A real tail hangs over the world: beside its tip there is no bubble paper.
@@ -8294,6 +8966,142 @@ pub mod vision {
                     scale: s,
                     score: m.score,
                 });
+            }
+            out
+        }
+
+        /// Speech bubbles whose lower part (and tail) is hidden behind the bottom bar or the
+        /// crafting slots, as the customers at the front of the queue are when the camera
+        /// leaves the counter low on screen: found by their paper's top edge and sides
+        /// instead. `found`: the bubbles already found by their tails. Each is tapped on its
+        /// visible part (never on the bar below it).
+        fn covered_bubbles(&self, c: &Canvas, hud: f32, found: &[Bubble]) -> Vec<Bubble> {
+            let img = c.image();
+            let (w, h) = c.size();
+            let bar = h.saturating_sub((BAR_TOP * hud) as u32);
+            let paper = |x: u32, y: u32| x < w && y < h && is_paper(img.get(x, y));
+            let smallest = BUBBLE_SCALES[BUBBLE_SCALES.len() - 1];
+            let (min_w, max_w) = ((BUBBLE_W * smallest * 0.85) as u32, (BUBBLE_W * 1.1) as u32);
+            let mut out: Vec<Bubble> = Vec::new();
+            // A bubble whose tail reaches the bar has its top at most this far above it.
+            let first = bar.saturating_sub((BUBBLE_TO_TIP + 4.0) as u32);
+            for y in first.max(1)..bar.saturating_sub(4) {
+                let mut x = 0;
+                while x < w {
+                    if !paper(x, y) || paper(x, y - 1) {
+                        x += 1;
+                        continue;
+                    }
+                    // A run of paper along this row, with none right above its middle.
+                    let x0 = x;
+                    while paper(x, y) {
+                        x += 1;
+                    }
+                    let mid = (x0 + x) / 2;
+                    // Its full width a little lower (below the rounded corners).
+                    let row = y + 2;
+                    if !paper(mid, row) {
+                        continue;
+                    }
+                    let (mut l, mut r) = (mid, mid);
+                    while l > 0 && paper(l - 1, row) {
+                        l -= 1;
+                    }
+                    while paper(r + 1, row) {
+                        r += 1;
+                    }
+                    let len = r + 1 - l;
+                    if !(min_w..=max_w).contains(&len) {
+                        continue;
+                    }
+                    let s = len as f32 / BUBBLE_W;
+                    // Its tail would hang past the bar's top (else the tails were enough).
+                    if (y as f32 + BUBBLE_TO_TIP * s) < bar as f32 {
+                        continue;
+                    }
+                    // Already found (by its tail), or this one's top found at another row.
+                    let center = (mid, y + (BUBBLE_TO_CENTER * s) as u32);
+                    let known = found.iter().chain(&out).any(|b| {
+                        let reach = (BUBBLE_W * s.max(b.scale)) as u32;
+                        b.center.0.abs_diff(center.0) < reach / 2
+                            && b.center.1.abs_diff(center.1) < reach
+                    });
+                    if known {
+                        continue;
+                    }
+                    // Nothing but sky above the top edge (not the inside of something paper).
+                    let above = (l..=r).filter(|&x| paper(x, y - 1)).count() as u32;
+                    if above * 4 > len {
+                        continue;
+                    }
+                    // A solid band of paper along the top...
+                    let band = ((6.0 * s) as u32).max(2);
+                    let solid = (y..y + band).all(|yy| {
+                        (l + 2..r - 1).filter(|&x| paper(x, yy)).count() as u32 * 10
+                            >= (len - 3) * 9
+                    });
+                    if !solid {
+                        continue;
+                    }
+                    // ...paper sides from there down until something covers them...
+                    let (sl, sr) = (l + 1, r - 1);
+                    let mut bottom = y;
+                    while bottom + 1 < h && paper(sl, bottom + 1) && paper(sr, bottom + 1) {
+                        bottom += 1;
+                    }
+                    let seen = bottom.min(bar) - y;
+                    if (seen as f32) < (30.0 * s).max(10.0) {
+                        continue;
+                    }
+                    // ...that go on past where its tail would have been found (else it is no
+                    // bubble whose tail the bar hides)...
+                    let body = BUBBLE_TO_TIP * s - TAIL_TIP_BELOW_BODY * s;
+                    if (bottom as f32) < y as f32 + body.min((bar - y) as f32) - 2.0 {
+                        continue;
+                    }
+                    // ...and something drawn inside (an item, a gift, a "!").
+                    let inside = Rect::new(
+                        l + (14.0 * s) as u32,
+                        y + band + (4.0 * s) as u32,
+                        len.saturating_sub((28.0 * s) as u32),
+                        seen.saturating_sub(band + (4.0 * s) as u32),
+                    );
+                    let cells = inside.w * inside.h;
+                    let drawn = (inside.y..inside.y + inside.h)
+                        .flat_map(|yy| (inside.x..inside.x + inside.w).map(move |x| (x, yy)))
+                        .filter(|&(x, yy)| !paper(x, yy))
+                        .count() as u32;
+                    if cells == 0 || drawn * 5 < cells {
+                        continue;
+                    }
+                    let p = img.get(mid, y + 2);
+                    // Tap the middle of what shows of it.
+                    let tap = (mid, center.1.min(y + seen / 2));
+                    let talk = self
+                        .bubbles
+                        .iter()
+                        .min_by(|a, b| (a.0 - s).abs().total_cmp(&(b.0 - s).abs()));
+                    let kind = match talk {
+                        Some((_, _, _, _, top)) => {
+                            let (tw, th) = top.size();
+                            let area = Rect::new(l, y, len + tw, (seen + th).min(h - y));
+                            if c.find_all(top, area, CONTENT_THRESHOLD).is_empty() {
+                                BubbleKind::Item
+                            } else {
+                                BubbleKind::Talk
+                            }
+                        }
+                        None => BubbleKind::Item,
+                    };
+                    out.push(Bubble {
+                        center: tap,
+                        tail: (mid, y + (BUBBLE_TO_TIP * s) as u32),
+                        kind,
+                        yellow: p[2] as i32 + 60 < p[0] as i32,
+                        scale: s,
+                        score: 0.0,
+                    });
+                }
             }
             out
         }
@@ -8932,6 +9740,42 @@ pub mod vision {
         cards
     }
 
+    /// The bubble `b` (on `img`, the work space) shows the King's crown token: a teal coin with
+    /// a gold crown, filling the middle of the bubble. Tapping it opens "THE KING'S VAULTS",
+    /// whose packs cost real money; there is nothing to sell there.
+    pub fn kings_token(img: &Image, b: &Bubble) -> bool {
+        let half = ((30.0 * b.scale) as u32).max(4);
+        let area = Rect::new(
+            b.center.0.saturating_sub(half),
+            (b.center.1 + (12.0 * b.scale) as u32).saturating_sub(half),
+            2 * half,
+            2 * half,
+        )
+        .clamp(img.w, img.h);
+        let cells = (area.w * area.h) as usize;
+        if cells == 0 {
+            return false;
+        }
+        let (mut teal, mut gold) = (0, 0);
+        for y in area.y..area.y + area.h {
+            for x in area.x..area.x + area.w {
+                let [r, g, b] = img.get(x, y).map(i32::from);
+                if r < 95 && g > 60 && g > r + 20 && b > r + 8 && (g - b).abs() < 50 {
+                    teal += 1;
+                } else if r > 190 && g > 120 && b < 90 {
+                    gold += 1;
+                }
+            }
+        }
+        // (A bubble half under the crafting bar, found by its paper, may hide the crown: a clear
+        // share of the coin's teal is enough there. A customer left out waits till they move up.)
+        let covered = b.score == 0.0;
+        teal * 100 >= cells * 9 && (gold * 100 >= cells * 4 || covered && teal * 100 >= cells * 12)
+    }
+    /// A green button reads "Continue" from this score of the Continue pictures on it (see
+    /// [`Library::story_tap`]).
+    pub const CONTINUE_LOOSE: f32 = 0.6;
+
     /// A story dialog: the game letterboxes the screen (black bars along the top and bottom)
     /// and shows its cream text box along the bottom. Its "more" marker blinks, so the dialog
     /// is recognized by this layout instead. Returns a spot in the box (a tap there shows the
@@ -8939,7 +9783,7 @@ pub mod vision {
     /// ("Click to open the gift!" over a guildmate's gift): its middle; or, with a big green
     /// button low down, that button (a worker's "LEVEL UP!" with its Continue: tapped in the
     /// middle 48 times one morning, until the game was restarted).
-    pub fn story_box(img: &Image) -> Option<(u32, u32)> {
+    pub fn story_box(img: &Image, says_continue: &dyn Fn(Rect) -> bool) -> Option<(u32, u32)> {
         let (w, h) = (img.w, img.h);
         if w < 64 || h < 64 {
             return None;
@@ -8958,18 +9802,45 @@ pub mod vision {
         }
         // Below the text lines, above the box's bottom edge.
         let y = h * 94 / 100;
-        Some(if across(y, &cream) >= 13 {
-            (w / 2, y)
-        } else {
-            let green = |[r, g, b]: [u8; 3]| {
-                let (r, g, b) = (r as i32, g as i32, b as i32);
-                g > 200 && g > r + 80 && g > b + 60
-            };
-            blobs(img, Rect::new(0, h / 2, w, h / 2), 200, green)
-                .into_iter()
-                .find(|b| b.w >= w / 8 && b.h >= h / 20 && b.w >= b.h * 2)
-                .map_or((w / 2, h / 2), |b| b.center())
-        })
+        if across(y, &cream) >= 13 {
+            return Some((w / 2, y));
+        }
+        let green = |[r, g, b]: [u8; 3]| {
+            let (r, g, b) = (r as i32, g as i32, b as i32);
+            g > 200 && g > r + 80 && g > b + 60
+        };
+        let buttons: Vec<Rect> = blobs(img, Rect::new(0, h / 2, w, h / 2), 200, green)
+            .into_iter()
+            .filter(|b| b.w >= w / 8 && b.h >= h / 20 && b.w >= b.h * 2)
+            .collect();
+        if buttons.is_empty() {
+            return Some((w / 2, h / 2));
+        }
+        // A big green button is tapped only as a "LEVEL UP!" screen's Continue: the only green
+        // button there, reading "Continue" (`says_continue`, see [`Library::story_tap`]), under
+        // the big white "LEVEL UP!" (a worker's, a hero's, a dungeon's). Any other may carry a
+        // price in real money (the store's offers are big green buttons: "Subscribe Now!
+        // $9.99/1 month"): nothing on such a screen is tapped, not even its middle.
+        match buttons[..] {
+            [b] if says_continue(b) && level_up_title(img, b) => Some(b.center()),
+            _ => None,
+        }
+    }
+
+    /// The big white "LEVEL UP!" across the top of a level up screen, over its button `b`.
+    fn level_up_title(img: &Image, b: Rect) -> bool {
+        let area = Rect::new(
+            b.x.saturating_sub(b.w / 4),
+            img.h * 10 / 100,
+            b.w * 3 / 2,
+            img.h * 17 / 100,
+        )
+        .clamp(img.w, img.h);
+        let white = (area.y..area.y + area.h)
+            .flat_map(|y| (area.x..area.x + area.w).map(move |x| (x, y)))
+            .filter(|&(x, y)| img.get(x, y).iter().all(|&c| c > 235))
+            .count();
+        white * 100 >= (area.w * area.h) as usize * 8
     }
 
     /// A red "!" badge where Craft's count goes (see [`Reading::craft_notice`]): a blob of
@@ -8997,6 +9868,51 @@ pub mod vision {
         let (_, craft) = r.seen.iter().find(|(l, _)| l == "Craft")?;
         count_badge(c, *craft)
     }
+
+    /// The shop's crafting slots, one per craft under way or done, side by side leftwards from
+    /// Craft: the distance from Craft's middle to the first one's, between them, and how far
+    /// their "Ready" labels sit below Craft's middle (work-space pixels).
+    const SLOT_FIRST_DX: u32 = 62;
+    const SLOT_PITCH: u32 = 55;
+    const SLOT_LABEL_DY: u32 = 18;
+    const SLOTS_MAX: u32 = 14;
+    /// A slot's label counts as "Ready" from this score (looser than finding one to tap: the
+    /// labels pulse, and the place is known).
+    const READY_COUNT_THRESHOLD: f32 = 0.72;
+
+    /// Where each crafting slot's "Ready" label would be, from Craft (at `craft`) leftwards.
+    fn ready_slots(c: &Canvas, craft: (u32, u32)) -> impl Iterator<Item = Rect> {
+        let (w, h) = c.size();
+        (0..SLOTS_MAX)
+            .map_while(move |i| craft.0.checked_sub(SLOT_FIRST_DX + SLOT_PITCH * i))
+            .take_while(move |&x| x >= w / 4)
+            .map(move |x| {
+                let y = craft.1 + SLOT_LABEL_DY;
+                Rect::new(x.saturating_sub(28), y.saturating_sub(15), 56, 30).clamp(w, h)
+            })
+    }
+
+    /// The red-orange of a dialog's "No" (and Cancel) button.
+    fn is_no_red([r, g, b]: [u8; 3]) -> bool {
+        r >= 220 && (40..=110).contains(&g) && b <= 70
+    }
+
+    /// A dialog's No: the red-orange button's face shows around `at`, left and right of its
+    /// white label (work-space pixels).
+    fn no_button_at(img: &Image, at: (u32, u32)) -> bool {
+        let spots = [-40i32, -30, -20, 20, 30, 40]
+            .into_iter()
+            .flat_map(|dx| [-8i32, 0, 8].map(|dy| (dx, dy)))
+            .filter_map(|(dx, dy)| {
+                let (x, y) = (at.0.checked_add_signed(dx)?, at.1.checked_add_signed(dy)?);
+                (x < img.w && y < img.h).then(|| img.get(x, y))
+            });
+        spots.filter(|&p| is_no_red(p)).count() >= 15
+    }
+
+    /// How far a dialog's No sits left of its green Yes (the refusal's warning, "Finish it
+    /// before starting a new one."), in work-space pixels.
+    pub const NO_LEFT_OF_YES: u32 = 128;
 
     /// Bright green: the "COMPLETE" bar and its arrow over a finished building.
     fn is_bar_green([r, g, b]: [u8; 3]) -> bool {
