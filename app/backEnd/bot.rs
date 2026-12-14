@@ -3720,7 +3720,9 @@ impl Brain {
     /// A finished furniture upgrade's "COMPLETE" at `at` has been tapped [`COMPLETE_TRIES`]
     /// times without finishing (no room for the bigger furniture): leave that one alone for
     /// [`COMPLETE_HOLD`]. (Each spot counts its own taps: two upgrades finishing close together
-    /// are no reason to stop.)
+    /// are no reason to stop.) Once one is left alone, every "COMPLETE" is: the same one shows
+    /// somewhere else whenever the camera moves (live, v0.4.5 dev: three more taps, each into
+    /// design mode and out, after every re-centring).
     fn complete_wont_fit(&mut self, at: (u32, u32), now: Instant) -> bool {
         self.complete_taps
             .retain(|&(_, t)| now.duration_since(t) < COMPLETE_TRIES_WITHIN);
@@ -3748,6 +3750,7 @@ impl Brain {
             return false;
         }
         self.complete_held.push((at, now));
+        self.complete_held_all = Some(now);
         self.complete_taps.retain(|&(p, _)| !near(p, at));
         self.notes.push(format!(
             "A finished furniture upgrade won't go in (the game says there isn't space: move \

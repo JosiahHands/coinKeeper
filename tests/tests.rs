@@ -3125,6 +3125,57 @@ mod bot {
     }
 
     #[test]
+    fn a_complete_left_alone_stays_alone_when_the_camera_moves() {
+        // Live (v0.4.5 dev): left alone after three taps, the same "COMPLETE" showed somewhere
+        // else after the counter was brought back into view, and got three taps more (each
+        // into design mode and out) after every re-centring.
+        let shop = |at: (u32, u32)| Reading {
+            size: (600, 338),
+            shop: true,
+            buttons: vec![
+                (Button::City, (29, 305)),
+                (Button::Craft, (542, 306)),
+                (Button::FurnitureComplete, at),
+            ],
+            ..Reading::default()
+        };
+        let design = Reading {
+            size: (600, 338),
+            buttons: vec![
+                (Button::EditShop, (566, 313)),
+                (Button::DesignDone, (301, 304)),
+            ],
+            ..Reading::default()
+        };
+        let (before, after) = ((303, 119), (212, 30));
+        let mut b = brain_with(no_build(), ALL);
+        let t0 = Instant::now();
+        let taps = |b: &mut Brain, spot: (u32, u32), from: u64| {
+            let mut taps = 0;
+            for n in 0..20u64 {
+                let now = t0 + Duration::from_secs(from + n * 4);
+                let r = if n % 2 == 0 {
+                    shop(spot)
+                } else {
+                    design.clone()
+                };
+                if let Action::Click { at, .. } = b.decide(&r, now) {
+                    b.clicked(at, now);
+                    b.reacted(at);
+                    taps += usize::from(at == spot && n % 2 == 0);
+                }
+            }
+            taps
+        };
+        assert_eq!(taps(&mut b, before, 0), 3);
+        assert_eq!(
+            taps(&mut b, after, 100),
+            0,
+            "the same tag, the camera moved"
+        );
+    }
+
+    #[test]
     fn two_finished_upgrades_close_together_are_both_finished() {
         // Each "COMPLETE" counts its own taps: two pieces finishing about the same time (each
         // tapped again while the camera moves) are no reason to leave either alone. (In v0.4.3
