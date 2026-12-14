@@ -2246,6 +2246,13 @@ const NOT_A_CUSTOMER_WITHIN: Duration = Duration::from_secs(6);
 const DEAD_BUBBLE_AFTER: u32 = 3;
 /// ...each within this long of the one before (older misses were lag, not a dead bubble).
 const DEAD_BUBBLE_WITHIN: Duration = Duration::from_secs(60);
+/// A bubble given up on again at the same spot (the shopkeeper's gift bubble, back every time
+/// it was left alone: live, some 50 taps in ten minutes) is left alone twice as long each
+/// time, up to this long. (Not reset by a tap "reacting" there: the bubble's own bob passes
+/// for one.)
+const DEAD_BUBBLE_MAX: Duration = Duration::from_secs(20 * 60);
+/// ...counting the times given up on within this long of the last.
+const DEAD_BUBBLE_MEMORY: Duration = Duration::from_secs(60 * 60);
 /// A click meant to get something done ([`Intent::finishes`]) whose screen after it doesn't
 /// settle into anything recognizable this long counts as not done.
 const OUTCOME_WAIT: Duration = Duration::from_secs(5);
@@ -2288,6 +2295,9 @@ struct Step {
     optional: bool,
     /// Click it as long as it keeps showing (e.g. several "collect" buttons).
     repeat: bool,
+    /// Only once this long has passed since the step before it was clicked (the screen still
+    /// moving).
+    settle: Duration,
 }
 
 const fn step(button: Button, intent: Intent) -> Step {
@@ -2296,6 +2306,7 @@ const fn step(button: Button, intent: Intent) -> Step {
         intent,
         optional: false,
         repeat: false,
+        settle: Duration::ZERO,
     }
 }
 
@@ -2305,7 +2316,13 @@ const fn optional(button: Button, intent: Intent) -> Step {
         intent,
         optional: true,
         repeat: false,
+        settle: Duration::ZERO,
     }
+}
+
+/// `s`, clicked only once `settle` has passed since the step before it.
+const fn settled(s: Step, settle: Duration) -> Step {
+    Step { settle, ..s }
 }
 
 /// What a trip into the crafting menu needs vision to see (see [`Brain::in_craft_menu`]): the
@@ -2415,14 +2432,25 @@ enum Nav {
 /// new quests started and the market visited (see [`Brain::in_city`]).
 const GO_TO_CITY: &[Step] = &[step(Button::City, Intent::Navigate)];
 
-/// Bring the counter back into view: design mode and straight out again ("Done" always leaves
-/// the camera on the counter). A tap on the shop floor (looking for furniture, onto a finished
-/// expansion's "COMPLETE") can leave the camera elsewhere, and customers then queue out of
-/// sight: once a live session lost 45 minutes of sales so.
+/// Bring the counter back into view: design mode, Edit Shop (the whole shop from above) and
+/// back out ("Go back", then "Done" leave the camera on the counter). A tap on the shop floor
+/// (looking for furniture, onto a finished expansion's "COMPLETE") can leave the camera
+/// elsewhere, and customers then queue out of sight: once a live session lost 45 minutes of
+/// sales so. Design and "Done" alone only put the camera back where it was before design mode
+/// (live, v0.4.4: on a big HUD the counter under the crafting bar, no sale for 12 minutes; a
+/// game restart came back to the same view).
 const RECENTER: &[Step] = &[
     step(Button::Design, Intent::Navigate),
-    step(Button::DesignDone, Intent::Close),
+    step(Button::EditShop, Intent::Navigate),
+    step(Button::GoBack, Intent::Close),
+    settled(step(Button::DesignDone, Intent::Close), RECENTER_SETTLE),
 ];
+
+/// After Edit Shop's "Go back" the camera glides back onto the counter: "Done" only once it
+/// is there (live, a "Done" a second after "Go back" now and then left no customer in sight).
+const RECENTER_SETTLE: Duration = Duration::from_millis(2500);
+/// A re-centring that gave up half way is tried again at once this many times in a row.
+const RECENTER_RETRIES: u32 = 2;
 
 /// The shop has shown no customer this long: the counter is taken to be out of view (they
 /// come every few seconds to it), and brought back ([`RECENTER`]). If still none shows, the
@@ -2497,6 +2525,7 @@ const VISIT_MARKET: &[Step] = &[
         intent: Intent::Collect,
         optional: true,
         repeat: true,
+        settle: Duration::ZERO,
     },
 ];
 
@@ -2699,6 +2728,7 @@ const CHECK_GOALS: &[Step] = &[
         intent: Intent::Claim,
         optional: true,
         repeat: true,
+        settle: Duration::ZERO,
     },
     step(Button::Close, Intent::Close),
 ];
@@ -2880,8 +2910,10 @@ pub struct Brain {
     errand_undo: Option<usize>,
     /// The bubble last tapped as a customer, and when.
     tapped_bubble: Option<((u32, u32), Instant)>,
-    /// Bubbles that turned out not to be customers, and when that was found.
+    /// Bubbles that turned out not to be customers, and until when they are left alone.
     not_customers: Vec<((u32, u32), Instant)>,
+    /// Spots a bubble was given up on (no reaction), how many times, and when last.
+    dead_bubbles: Vec<((u32, u32), u32, Instant)>,
     /// Bubbles tapped as customers lately, and how many taps in a row the game didn't react to.
     bubble_misses: Vec<((u32, u32), u32, Instant)>,
     /// Since when nothing on screen has been recognized.
@@ -2945,6 +2977,14 @@ pub struct Brain {
     /// A tap may just have moved the camera (onto a "COMPLETE"): bring the counter back the
     /// next time the shop shows no customer.
     recenter_soon: bool,
+    /// The shop shows the game's own camera (back from the city, a restarted game): on a big
+    /// HUD the counter sat under the crafting bar. Brought back once no customer is left to
+    /// serve, whatever bubbles show (live, a bubble that was no customer kept it from
+    /// happening for five minutes).
+    camera_reset: bool,
+    /// Re-centrings in a row that gave up half way (a screen of it never showed): each is
+    /// tried again at once, up to [`RECENTER_RETRIES`].
+    recenter_fails: u32,
     /// When a customer last showed, and since when they have been showing steadily (see
     /// [`STEADY_FOR`]); moved on by time spent away like `customer_seen`.
     last_customer: Option<Instant>,
@@ -3069,6 +3109,7 @@ impl Brain {
             refuse_asked: None,
             tapped_bubble: None,
             not_customers: Vec::new(),
+            dead_bubbles: Vec::new(),
             bubble_misses: Vec::new(),
             errand_undo: None,
             unknown_since: None,
@@ -3099,6 +3140,8 @@ impl Brain {
             counter_lost_after: COUNTER_LOST_AFTER,
             shop_last: None,
             recenter_soon: false,
+            camera_reset: false,
+            recenter_fails: 0,
             last_customer: None,
             steady_since: None,
             round: None,
@@ -3277,7 +3320,7 @@ impl Brain {
                 _ => Some(now + CLICK_COOLDOWN),
             };
         }
-        self.errand = None;
+        self.end_errand();
         self.errand_undo = None;
         self.tapped_bubble = None;
         self.decided = None;
@@ -3299,6 +3342,14 @@ impl Brain {
     /// Record a click that was sent.
     pub fn clicked(&mut self, at: (u32, u32), now: Instant) {
         self.recent.push((at, now));
+        // An errand's next step waits from when this one was sent, not decided on: a click
+        // waits out its delay first (up to two seconds), which left the camera half a second
+        // to settle on the counter after Go back.
+        if self.errand_undo.is_some()
+            && let Some(e) = self.errand.as_mut()
+        {
+            e.since = e.since.max(now);
+        }
         // Only taps actually sent count towards a burst (one held back or failed doesn't), and
         // only they are judged by the "Ready" labels after them.
         if self
@@ -3405,13 +3456,32 @@ impl Brain {
         };
         if misses >= DEAD_BUBBLE_AFTER {
             self.bubble_misses.retain(|&(p, _, _)| !same_bubble(p, at));
-            self.not_customers.push((at, now));
+            self.dead_bubbles
+                .retain(|&(_, _, t)| now.saturating_duration_since(t) < DEAD_BUBBLE_MEMORY);
+            let times = match self
+                .dead_bubbles
+                .iter_mut()
+                .find(|(p, _, _)| same_bubble(*p, at))
+            {
+                Some((p, n, t)) => {
+                    (*p, *n, *t) = (at, *n + 1, now);
+                    *n
+                }
+                None => {
+                    self.dead_bubbles.push((at, 1, now));
+                    1
+                }
+            };
+            let alone = NOT_A_CUSTOMER_FOR
+                .saturating_mul(1 << (times - 1).min(8))
+                .min(DEAD_BUBBLE_MAX);
+            self.not_customers.push((at, now + alone));
             self.tapped_bubble = None;
             self.notes.push(format!(
                 "A bubble at {},{} didn't react to {misses} taps; leaving it alone for {} min",
                 at.0,
                 at.1,
-                NOT_A_CUSTOMER_FOR.as_secs() / 60
+                alone.as_secs() / 60
             ));
         }
     }
@@ -3503,11 +3573,12 @@ impl Brain {
     /// no customer showing (not for a tap that may have moved the camera), the next wait is
     /// twice as long (up to [`COUNTER_LOST_MAX`]) until a customer shows.
     fn recentering(&mut self, now: Instant) {
-        if !self.recenter_soon {
+        if !self.recenter_soon && !self.camera_reset {
             self.counter_lost_after = (self.counter_lost_after * 2).min(COUNTER_LOST_MAX);
         }
         self.customer_seen = Some(now);
         self.recenter_soon = false;
+        self.camera_reset = false;
     }
 
     /// The shop view is showing at `now`. A gap since it last showed of over [`SHOP_AWAY`]
@@ -3582,13 +3653,18 @@ impl Brain {
     /// The game was restarted: forget screen-specific memory.
     pub fn restarted(&mut self, _now: Instant) {
         self.errand = None;
+        // (A build trip from before would keep the counter from being brought back.)
+        self.build = None;
+        self.recenter_fails = 0;
         self.crafting = None;
-        // (A new game starts with the camera on the counter.)
+        // (A new game starts with its own camera, which on a big HUD hid the counter under the
+        // crafting bar: brought back once no customer is left to serve.)
         self.customer_seen = None;
         self.last_customer = None;
         self.steady_since = None;
         self.counter_lost_after = COUNTER_LOST_AFTER;
         self.recenter_soon = false;
+        self.camera_reset = true;
         self.round = None;
         self.unknown_since = None;
         self.text_since = None;
@@ -3596,6 +3672,7 @@ impl Brain {
         self.refuse_asked = None;
         self.tapped_bubble = None;
         self.not_customers.clear();
+        self.dead_bubbles.clear();
         self.bubble_misses.clear();
         self.recent.clear();
         self.decided = None;
@@ -3621,7 +3698,7 @@ impl Brain {
         if let Some((at, t)) = self.tapped_bubble.take()
             && now.duration_since(t) < within
         {
-            self.not_customers.push((at, now));
+            self.not_customers.push((at, now + NOT_A_CUSTOMER_FOR));
         }
     }
 
@@ -3715,7 +3792,9 @@ impl Brain {
     /// A finished furniture upgrade's "COMPLETE" at `at` has been tapped [`COMPLETE_TRIES`]
     /// times without finishing (no room for the bigger furniture): leave that one alone for
     /// [`COMPLETE_HOLD`]. (Each spot counts its own taps: two upgrades finishing close together
-    /// are no reason to stop.)
+    /// are no reason to stop.) Once one is left alone, every "COMPLETE" is: the same one shows
+    /// somewhere else whenever the camera moves (live, v0.4.5 dev: three more taps, each into
+    /// design mode and out, after every re-centring).
     fn complete_wont_fit(&mut self, at: (u32, u32), now: Instant) -> bool {
         self.complete_taps
             .retain(|&(_, t)| now.duration_since(t) < COMPLETE_TRIES_WITHIN);
@@ -3743,6 +3822,7 @@ impl Brain {
             return false;
         }
         self.complete_held.push((at, now));
+        self.complete_held_all = Some(now);
         self.complete_taps.retain(|&(p, _)| !near(p, at));
         self.notes.push(format!(
             "A finished furniture upgrade won't go in (the game says there isn't space: move \
@@ -3961,6 +4041,26 @@ impl Brain {
     fn arm(&mut self, t: Timer, to: Option<Instant>) {
         let before = std::mem::replace(self.timer(t), to);
         self.armed = Some((t, before));
+    }
+
+    /// The errand under way gave up (or its click was held back). A look into expanding the
+    /// shop that never reached its plot ends with it: left waiting, it kept the counter from
+    /// being brought back into view (live, v0.4.5 in testing: Design pressed just as the city
+    /// opened, no sale for two minutes after).
+    fn end_errand(&mut self) {
+        let Some(e) = self.errand.take() else {
+            return;
+        };
+        if e.steps == EXPAND_SHOP {
+            self.build = self.build.filter(|t| !t.expand);
+        }
+        // A re-centring that gave up half way (timed out, or a press held back while the shop
+        // faded in) leaves the counter where it was: again at once (live, Edit Shop didn't
+        // open once, and no sale for 5 minutes).
+        if e.steps == RECENTER && self.recenter_fails < RECENTER_RETRIES {
+            self.recenter_fails += 1;
+            self.camera_reset = true;
+        }
     }
 
     fn can(&self, steps: &[Step]) -> bool {
@@ -4225,7 +4325,11 @@ impl Brain {
         //    when what they want is out of stock).
         if r.selling() {
             self.errand = None;
-            self.tapped_bubble = None;
+            // A customer after all: a spot given up on before starts afresh (the shopkeeper's
+            // own bubble never gets this far).
+            if let Some((at, _)) = self.tapped_bubble.take() {
+                self.dead_bubbles.retain(|&(p, _, _)| !same_bubble(p, at));
+            }
             self.counter_in_view(now);
             return self.serve(r, now);
         }
@@ -4323,8 +4427,7 @@ impl Brain {
                 .iter()
                 .filter(|b| b.kind != BubbleKind::Talk)
                 .collect();
-            self.not_customers
-                .retain(|&(_, t)| now.duration_since(t) < NOT_A_CUSTOMER_FOR);
+            self.not_customers.retain(|&(_, until)| now < until);
             // Only a customer shows the counter is in view, not a bubble known to be
             // something else (the shop's pet), which can show with the counter out of view.
             if waiting.iter().any(|b| self.maybe_customer(b)) {
@@ -4352,6 +4455,7 @@ impl Brain {
             // 7. Nobody to serve: errands. First, no customer for so long (or a tap that may
             //    have moved the camera): bring the counter back into view.
             let lost = self.recenter_soon
+                || self.camera_reset
                 || self
                     .customer_seen
                     .is_some_and(|t| now.duration_since(t) >= self.counter_lost_after);
@@ -4362,7 +4466,7 @@ impl Brain {
             {
                 self.recentering(now);
                 self.start(
-                    "Bringing the counter back into view (Design, then Done)",
+                    "Bringing the counter back into view (Design, Edit Shop, then out)",
                     RECENTER,
                     now,
                 );
@@ -4476,10 +4580,15 @@ impl Brain {
             return click(at, "Closing the game's menu", Intent::Close);
         }
 
-        // 8c. In the city with nothing to do there: back to the shop, where the work is.
+        // 8c. In the city with nothing to do there: back to the shop, where the work is. The
+        //     shop then shows the game's own camera, not one on the counter (live, big HUD:
+        //     the counter under the crafting bar after every trip to the city, and no sale
+        //     until the re-centring minutes later): bring the counter back once no customer is
+        //     left to serve.
         if let Some(at) = r.button(Button::Shop)
             && !self.cooling(at, now)
         {
+            self.camera_reset = true;
             return click(at, "Going back to the shop", Intent::Navigate);
         }
 
@@ -6068,12 +6177,18 @@ impl Brain {
         let e = self.errand.as_mut()?;
         loop {
             let Some(s) = e.steps.get(e.next).copied() else {
+                if e.steps == RECENTER {
+                    self.recenter_fails = 0;
+                }
                 self.errand = None;
                 return None;
             };
             let showing = r
                 .button(s.button)
                 .filter(|&at| !blocked_at(&self.blocked, at, now));
+            if showing.is_some() && now.saturating_duration_since(e.since) < s.settle {
+                return Some(Action::Wait(format!("{}...", e.name)));
+            }
             if let Some(at) = showing {
                 self.errand_undo = Some(e.next);
                 if s.intent == Intent::QuestStart {
@@ -6105,7 +6220,7 @@ impl Brain {
                 return None;
             }
             if now.duration_since(e.since) >= ERRAND_STEP_TIMEOUT {
-                self.errand = None;
+                self.end_errand();
                 return None;
             }
             return Some(Action::Wait(format!("{}...", e.name)));
@@ -8618,6 +8733,34 @@ pub mod vision {
                     }
                 }
             }
+            // With a bigger HUD the parties' round icons are bigger and reach further left than
+            // the bottom-right corner "Ready" is looked for in (live: three parties back, none
+            // seen, for an hour). Look along their row left of Quest, as the shop's finished
+            // crafts are counted. (Quest itself shows whatever its badge says.)
+            if city
+                && r.button(Button::CollectQuest).is_none()
+                && let Some((_, (quest, _))) = found.iter().find(|(k, _)| *k == Button::Quest)
+                && let Some((_, ui)) = self
+                    .buttons
+                    .iter()
+                    .find(|(b, _)| *b == Button::CollectCraft)
+            {
+                let (w, h) = c.size();
+                let y = quest.1 + SLOT_LABEL_DY;
+                let row = Rect::new(
+                    w / 4,
+                    y.saturating_sub(15),
+                    quest.0.saturating_sub(QUEST_READY_GAP + w / 4),
+                    30,
+                )
+                .clamp(w, h);
+                if let Some(m) = ui.find_in(c, row, READY_COUNT_THRESHOLD) {
+                    let (x, y) = m.rect.center();
+                    r.buttons
+                        .push((Button::CollectQuest, (x, y.saturating_sub(READY_ABOVE))));
+                    r.seen.push(("CollectQuest".into(), m.rect));
+                }
+            }
             if city && let Some(bar) = complete_bars(world.image()).first() {
                 let (x, y) = to_hud((bar.x, bar.y));
                 let bar = Rect::new(x, y, (bar.w as f32 / k) as u32, (bar.h as f32 / k) as u32);
@@ -8837,6 +8980,15 @@ pub mod vision {
                     .filter(|n| (1..=9).contains(n));
             } else if r.shop && craft_notice(c, &r) {
                 r.craft_notice = true;
+                // The "!" hides the count, and may stay however often the menu is opened (live,
+                // v0.4.5 in testing: no craft for 50 minutes). With no craft under way at all,
+                // no slot shows left of Craft: every slot is free, so one at least.
+                if let Some(craft) = r.button(Button::Craft)
+                    && !slot_shows(c, craft)
+                {
+                    r.craft_slot_free = true;
+                    r.craft_slots = Some(1);
+                }
             }
             if r.craft_menu {
                 r.craft_tab = craft_tab(c.image());
@@ -9760,9 +9912,11 @@ pub mod vision {
         for y in area.y..area.y + area.h {
             for x in area.x..area.x + area.w {
                 let [r, g, b] = img.get(x, y).map(i32::from);
-                if r < 95 && g > 60 && g > r + 20 && b > r + 8 && (g - b).abs() < 50 {
+                // (The coin's teal leans green, the crown's gold yellow: a pair of black boots
+                // shaded blue with orange cuffs is no token. Live, v0.4.5 in testing.)
+                if r < 95 && g > 60 && g > r + 20 && b > r + 8 && b <= g + 8 && g - b < 50 {
                     teal += 1;
-                } else if r > 190 && g > 120 && b < 90 {
+                } else if r > 190 && g > 150 && b < 90 {
                     gold += 1;
                 }
             }
@@ -9827,7 +9981,8 @@ pub mod vision {
         }
     }
 
-    /// The big white "LEVEL UP!" across the top of a level up screen, over its button `b`.
+    /// The big white (or gold) "LEVEL UP!" across the top of a level up screen, over its
+    /// button `b`.
     fn level_up_title(img: &Image, b: Rect) -> bool {
         let area = Rect::new(
             b.x.saturating_sub(b.w / 4),
@@ -9836,11 +9991,18 @@ pub mod vision {
             img.h * 17 / 100,
         )
         .clamp(img.w, img.h);
-        let white = (area.y..area.y + area.h)
+        // (The shop's own "LEVEL UP!" is gold, its Continue off to the right: live, v0.4.5 in
+        // testing, the bot tapped past it for minutes.)
+        let title = |[r, g, b]: [u8; 3]| {
+            let white = r > 235 && g > 235 && b > 235;
+            let gold = r > 220 && g > 170 && b < 110 && r >= g;
+            white || gold
+        };
+        let lit = (area.y..area.y + area.h)
             .flat_map(|y| (area.x..area.x + area.w).map(move |x| (x, y)))
-            .filter(|&(x, y)| img.get(x, y).iter().all(|&c| c > 235))
+            .filter(|&(x, y)| title(img.get(x, y)))
             .count();
-        white * 100 >= (area.w * area.h) as usize * 8
+        lit * 100 >= (area.w * area.h) as usize * 8
     }
 
     /// A red "!" badge where Craft's count goes (see [`Reading::craft_notice`]): a blob of
@@ -9875,6 +10037,11 @@ pub mod vision {
     const SLOT_FIRST_DX: u32 = 62;
     const SLOT_PITCH: u32 = 55;
     const SLOT_LABEL_DY: u32 = 18;
+    /// The city's parties back from quests: their "Ready" labels end this far left of Quest's
+    /// middle, and the round icon to tap is this far above a label's middle (as the
+    /// [`Button::CollectCraft`] template aims).
+    const QUEST_READY_GAP: u32 = 25;
+    const READY_ABOVE: u32 = 16;
     const SLOTS_MAX: u32 = 14;
     /// A slot's label counts as "Ready" from this score (looser than finding one to tap: the
     /// labels pulse, and the place is known).
@@ -9890,6 +10057,28 @@ pub mod vision {
                 let y = craft.1 + SLOT_LABEL_DY;
                 Rect::new(x.saturating_sub(28), y.saturating_sub(15), 56, 30).clamp(w, h)
             })
+    }
+
+    /// Whether the first crafting slot left of Craft (at `craft`) shows: a craft under way or
+    /// done. Every slot's round face is green (its ring, its background), whatever the item;
+    /// the shop floor where an empty bar leaves it is not (on the captures: 32% green and more
+    /// on a slot, 15% at most without, a lawn behind the bar with the camera off the counter).
+    fn slot_shows(c: &Canvas, craft: (u32, u32)) -> bool {
+        let Some(x) = craft.0.checked_sub(SLOT_FIRST_DX) else {
+            return true;
+        };
+        let (w, h) = c.size();
+        let area = Rect::new(x.saturating_sub(22), craft.1.saturating_sub(26), 44, 44).clamp(w, h);
+        let cells = (area.w * area.h) as usize;
+        let img = c.image();
+        let green = (area.y..area.y + area.h)
+            .flat_map(|y| (area.x..area.x + area.w).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let [r, g, b] = img.get(x, y).map(i32::from);
+                g > r + 30 && g > b + 15
+            })
+            .count();
+        cells == 0 || green * 100 >= cells * 25
     }
 
     /// The red-orange of a dialog's "No" (and Cancel) button.

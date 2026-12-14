@@ -1488,6 +1488,13 @@ mod bot {
         ("shop_kings_vault_bubble_big_hud_960x540", 56235, 960, 540),
         ("kings_vaults_big_hud_960x540", 56775, 960, 540),
         ("worker_level_up_live_big_hud_1600x900", 57315, 1600, 900),
+        // Live, v0.4.5 in testing: a customer asking for black boots shaded blue with orange
+        // cuffs, taken for the King's crown token and left waiting.
+        ("shop_boots_bubble_big_hud_960x540", 58335, 960, 540),
+        // ...and the King's crown token over the counter, with four crafts Ready, that night.
+        ("shop_kings_token_counter_big_hud_960x540", 58875, 960, 540),
+        // ...and the shop's own "LEVEL UP!" (gold, Continue off to the right) that night.
+        ("shop_level_up_big_hud_960x540", 59415, 960, 540),
         ("finish_first_big_hud_960x540", 52855, 960, 540),
         ("tutorial_1280x720", 9403, 1280, 720),
     ];
@@ -1502,6 +1509,7 @@ mod bot {
         ("building_levelup_960x540", 15733, 440, 130, 300, 300),
         ("city_quest_ready_960x540", 16033, 0, 470, 280, 70),
         ("city_quest_ready_960x540", 16103, 690, 440, 270, 100),
+        ("city_quests_ready_big_hud_960x540", 58215, 0, 420, 960, 120),
         ("goals_claim_960x540", 16203, 340, 140, 290, 290),
         ("market_create_960x540", 16493, 330, 150, 300, 260),
         ("offer_confirm_960x540", 16753, 330, 135, 300, 275),
@@ -3124,6 +3132,57 @@ mod bot {
     }
 
     #[test]
+    fn a_complete_left_alone_stays_alone_when_the_camera_moves() {
+        // Live (v0.4.5 dev): left alone after three taps, the same "COMPLETE" showed somewhere
+        // else after the counter was brought back into view, and got three taps more (each
+        // into design mode and out) after every re-centring.
+        let shop = |at: (u32, u32)| Reading {
+            size: (600, 338),
+            shop: true,
+            buttons: vec![
+                (Button::City, (29, 305)),
+                (Button::Craft, (542, 306)),
+                (Button::FurnitureComplete, at),
+            ],
+            ..Reading::default()
+        };
+        let design = Reading {
+            size: (600, 338),
+            buttons: vec![
+                (Button::EditShop, (566, 313)),
+                (Button::DesignDone, (301, 304)),
+            ],
+            ..Reading::default()
+        };
+        let (before, after) = ((303, 119), (212, 30));
+        let mut b = brain_with(no_build(), ALL);
+        let t0 = Instant::now();
+        let taps = |b: &mut Brain, spot: (u32, u32), from: u64| {
+            let mut taps = 0;
+            for n in 0..20u64 {
+                let now = t0 + Duration::from_secs(from + n * 4);
+                let r = if n % 2 == 0 {
+                    shop(spot)
+                } else {
+                    design.clone()
+                };
+                if let Action::Click { at, .. } = b.decide(&r, now) {
+                    b.clicked(at, now);
+                    b.reacted(at);
+                    taps += usize::from(at == spot && n % 2 == 0);
+                }
+            }
+            taps
+        };
+        assert_eq!(taps(&mut b, before, 0), 3);
+        assert_eq!(
+            taps(&mut b, after, 100),
+            0,
+            "the same tag, the camera moved"
+        );
+    }
+
+    #[test]
     fn two_finished_upgrades_close_together_are_both_finished() {
         // Each "COMPLETE" counts its own taps: two pieces finishing about the same time (each
         // tapped again while the camera moves) are no reason to leave either alone. (In v0.4.3
@@ -3992,13 +4051,43 @@ mod bot {
         // Live, after a morning of crafting: a red "!" on Craft instead of the count of free
         // slots (a recipe's milestone), all four slots free, and no craft started for as long
         // as it showed. Opening the menu clears it.
-        let notice = big("craft_notice_big_hud_960x540");
-        assert!(notice.shop && notice.craft_notice, "{:?}", notice.seen);
-        assert!(!notice.craft_slot_free, "no count to go by");
+        let empty = big("craft_notice_big_hud_960x540");
+        assert!(empty.shop && empty.craft_notice, "{:?}", empty.seen);
         for &(name, ..) in SCREENS {
             assert!(!read(name).craft_notice, "{name}");
         }
         assert!(!big("craft_slots_free_big_hud_960x540").craft_notice);
+        // (Live, v0.4.5 in testing, the mark stayed however often the menu was opened: no
+        // craft for 50 minutes. No slot shows left of Craft there, so none is busy: one craft
+        // at least may start.)
+        assert!(empty.craft_slot_free && empty.craft_slots == Some(1));
+        // A craft in the first slot (one ready to collect, from a capture with the same bar)
+        // and the mark hides how many are left: none is known to be free.
+        let mut busy = fixture("craft_notice_big_hud_960x540");
+        let under_way = fixture("shop_kings_token_counter_big_hud_960x540");
+        for y in 440..530 {
+            for x in 720..815 {
+                let i = (y * 960 + x) as usize;
+                busy.px[i] = under_way.px[i];
+            }
+        }
+        let busy = Library::get().read(&Canvas::with_hud(busy, vision::HUD_SIZES[1]));
+        assert!(
+            busy.craft_notice && !busy.craft_slot_free && busy.craft_slots.is_none(),
+            "{:?}",
+            busy.seen
+        );
+        let mut b = real_brain(Settings {
+            use_market: false,
+            ..Settings::default()
+        });
+        let mut menu = CraftMenu::on(1);
+        craft_trip(&mut b, &empty, &mut menu, Instant::now());
+        assert_eq!(menu.taps.len(), 1, "{:?}", menu.taps);
+        // With crafts under way the mark hides how many slots are left.
+        let mut notice = empty.clone();
+        notice.craft_slot_free = false;
+        notice.craft_slots = None;
 
         let mut b = real_brain(Settings {
             use_market: false,
@@ -5769,6 +5858,27 @@ mod bot {
     }
 
     #[test]
+    fn collects_finished_quests_with_a_bigger_hud() {
+        // Live (v0.4.4, big HUD, at night): three parties back, "Ready" by each, and none seen
+        // in an hour of city trips. Their icons are bigger than the usual HUD's and reach left
+        // of the bottom-right corner "Ready" was looked for in. (The picture the bot kept when
+        // it restarted the game.)
+        let r = at_big("city_quests_ready_big_hud_960x540");
+        let at = r.button(Button::CollectQuest).expect("a party back");
+        let icons = [(985, 823), (1133, 823), (1281, 823)];
+        assert!(
+            icons.iter().any(|&i| near(px_of(&r, at), i, 30)),
+            "{:?}",
+            px_of(&r, at)
+        );
+        // In the city: no finished craft, and the tap is a quest's.
+        assert_eq!(r.button(Button::CollectCraft), None);
+        let (tap, why) = clicked(real_brain(Settings::default()).decide(&r, Instant::now()));
+        assert_eq!(tap, at, "{why}");
+        assert!(why.contains("quest"), "{why}");
+    }
+
+    #[test]
     fn continues_past_a_workers_level_up_by_its_green_button() {
         // Live: crafting all day levelled a worker up, letterboxed, its Continue not matching
         // the button's picture. Tapped in the middle as a scene, 48 times, until the game was
@@ -5807,6 +5917,8 @@ mod bot {
         for (name, at) in [
             ("shop_kings_vault_bubble_big_hud_960x540", (1132, 738)),
             ("shop_big_hud_960x540", (895, 283)),
+            // (v0.4.5: still told apart from boots shaded blue with orange cuffs.)
+            ("shop_kings_token_counter_big_hud_960x540", (685, 264)),
         ] {
             let r = at_big(name);
             assert!(
@@ -5867,6 +5979,37 @@ mod bot {
     }
 
     #[test]
+    fn serves_a_customer_whose_boots_look_a_little_like_the_crown_token() {
+        // Live, v0.4.5 in testing: black boots shaded blue with orange cuffs passed for the
+        // coin's teal and the crown's gold, and the customer was left waiting for minutes.
+        let r = at_big("shop_boots_bubble_big_hud_960x540");
+        assert!(r.no_tap.is_empty(), "{:?}", r.no_tap);
+        assert!(
+            r.bubbles
+                .iter()
+                .any(|b| near(px_of(&r, b.center), (501, 336), 40)),
+            "{:?}",
+            r.bubbles
+        );
+        let mut b = real_brain(Settings::default());
+        let t = Instant::now();
+        // (The shopkeeper's gift bubble beside it doesn't react to taps, as live.)
+        let mut taps = vec![];
+        for n in 0..16 {
+            let now = t + Duration::from_secs(4 * n);
+            if let Action::Click { at, why, .. } = b.decide(&r, now) {
+                taps.push((px_of(&r, at), why));
+                b.clicked(at, now);
+                b.no_reaction(at, now + Duration::from_secs(2));
+            }
+        }
+        assert!(
+            taps.iter().any(|(at, _)| near(*at, (501, 336), 40)),
+            "{taps:?}"
+        );
+    }
+
+    #[test]
     fn continues_past_a_workers_level_up_as_captured_live() {
         // Live, v0.4.4 in testing, at 1600x900: its Continue matched no button picture, and the
         // screen was tapped past (at its top) until the game was restarted. Its green button
@@ -5874,6 +6017,11 @@ mod bot {
         let r = at_big("worker_level_up_live_big_hud_1600x900");
         let (tap, why) = clicked(real_brain(Settings::default()).decide(&r, Instant::now()));
         assert!(near(px_of(&r, tap), (1104, 786), 30), "{tap:?} {why}");
+        // The shop's own level up (v0.4.5 in testing, level 32): its "LEVEL UP!" is gold, not
+        // white, and it was tapped past for two minutes until the game was restarted.
+        let r = at_big("shop_level_up_big_hud_960x540");
+        let (tap, why) = clicked(real_brain(Settings::default()).decide(&r, Instant::now()));
+        assert!(near(px_of(&r, tap), (1096, 778), 30), "{tap:?} {why}");
     }
 
     #[test]
@@ -6385,6 +6533,24 @@ missing_requirements_960x540 1.6 |
             (
                 "crafts_ready_big_hud_960x540 1.6",
                 "City@29,305 CollectCraft@480,308 Craft@542,306 Design@250,312 Goals@141,310",
+            ),
+            // v0.4.5: parties back from quests, read along their row left of Quest.
+            (
+                "city_quests_ready_big_hud_960x540 1.6",
+                "CollectQuest@370,309 Market@141,305 Shop@29,305",
+            ),
+            // v0.4.5: a customer asking for boots (no crown token).
+            (
+                "shop_boots_bubble_big_hud_960x540 1.6",
+                "City@29,305 Craft@542,306 Design@250,312 FurnitureComplete@182,40 Goals@141,310",
+            ),
+            // v0.4.5: the shop's own "LEVEL UP!" (its Continue is read as the scene's tap).
+            ("shop_level_up_big_hud_960x540 1.6", ""),
+            // v0.4.5: the King's crown token over the counter (no button), four crafts Ready.
+            (
+                "shop_kings_token_counter_big_hud_960x540 1.6",
+                "City@29,305 CollectCraft@480,309 Craft@542,306 Design@250,312 \
+                 FurnitureComplete@215,33 Goals@141,310",
             ),
         ];
         let mut want: std::collections::BTreeMap<String, String> = V030_BUTTONS
@@ -7308,7 +7474,7 @@ missing_requirements_960x540 1.6 |
         let furniture =
             |a: &Action| matches!(a, Action::Click { why, .. } if why.contains("furniture"));
         // Does the bot go looking at `t`? (After hours without a customer it first brings the
-        // counter back into view: Design, then Done.)
+        // counter back into view: Design, Edit Shop and out.)
         let looks = |b: &mut Brain, t: Instant| {
             let a = b.decide(&build_shop(30_000_000), t);
             if matches!(&a, Action::Click { why, .. } if why.contains("counter")) {
@@ -7452,14 +7618,6 @@ missing_requirements_960x540 1.6 |
 
         let t0 = Instant::now();
         let s = |n: u64| t0 + Duration::from_secs(n);
-        let design = Reading {
-            size: (600, 338),
-            buttons: vec![
-                (Button::EditShop, (566, 313)),
-                (Button::DesignDone, (301, 304)),
-            ],
-            ..Reading::default()
-        };
         let no_build = Settings {
             build_mode: coinkeeper::types::BuildMode::Off,
             use_market: false,
@@ -7469,7 +7627,7 @@ missing_requirements_960x540 1.6 |
         let (at, why) = clicked(b.decide(&off, t0));
         assert_eq!(at, complete, "{why}");
         b.clicked(at, t0);
-        // Tapping it may move the camera: Design, then Done, puts it back on the counter.
+        // Tapping it may move the camera: Design, Edit Shop and out put it back on the counter.
         // (Its COMPLETE gone, and no craft or Goals errand to get in the way.)
         let quiet = Reading {
             buttons: off
@@ -7485,9 +7643,7 @@ missing_requirements_960x540 1.6 |
         assert_eq!(Some(at), quiet.button(Button::Design), "{why}");
         assert!(why.contains("counter"), "{why}");
         b.clicked(at, s(3));
-        let (at, why) = clicked(b.decide(&design, s(5)));
-        assert_eq!(at, (301, 304), "{why}");
-        b.clicked(at, s(5));
+        finish_recentre(&mut b, s(3));
         // Back in the shop with customers: served, no more re-centring.
         let (_, why) = clicked(b.decide(&on, s(8)));
         assert!(why.contains("customer"), "{why}");
@@ -7509,7 +7665,7 @@ missing_requirements_960x540 1.6 |
         let (at, why) = clicked(b.decide(&quiet, s(181)));
         assert_eq!(Some(at), quiet.button(Button::Design), "{why}");
         b.clicked(at, s(181));
-        b.decide(&design, s(183));
+        finish_recentre(&mut b, s(181));
         wait(&mut b, s(200));
         // Customers in view keep it from happening at all.
         let mut b = build_brain(Settings {
@@ -7585,6 +7741,44 @@ missing_requirements_960x540 1.6 |
         // An "Expand Shop" it didn't come for is closed.
         let (at, _) = clicked(build_brain(Settings::default()).decide(&dialog, t0));
         assert_eq!(at, (429, 85));
+    }
+
+    #[test]
+    fn a_look_into_expanding_that_gives_up_doesnt_keep_the_counter_hidden() {
+        // Live, v0.4.5 in testing: Design pressed for an expansion just as the city opened; the
+        // errand gave up there, but the look stayed "under way" for two minutes, and back in
+        // the shop the counter wasn't brought back into view meanwhile: no sale.
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let city = Reading {
+            size: (600, 338),
+            buttons: vec![(Button::Shop, (29, 305)), (Button::Market, (141, 305))],
+            ..Reading::default()
+        };
+        let quiet = build_shop(30_000_000);
+        let mut b = build_brain(Settings {
+            build_upgrades: false,
+            use_market: false,
+            ..Settings::default()
+        });
+        trust_gold(&mut b, 30_000_000);
+        let (at, why) = clicked(b.decide(&quiet, s(0)));
+        assert!(why.contains("expanding"), "{why}");
+        b.clicked(at, s(0));
+        // In the city, Edit Shop never shows: the errand gives up, then back to the shop.
+        let mut n = 2;
+        loop {
+            assert!(n < 40, "never went back to the shop");
+            if let Action::Click { at, .. } = b.decide(&city, s(n)) {
+                b.clicked(at, s(n));
+                if at == (29, 305) {
+                    break;
+                }
+            }
+            n += 2;
+        }
+        let a = b.decide(&quiet, s(n + 3));
+        assert!(recenters(&a), "{a:?}");
     }
 
     #[test]
@@ -7757,6 +7951,127 @@ missing_requirements_960x540 1.6 |
         matches!(a, Action::Click { why, .. } if why.contains("counter"))
     }
 
+    /// The rest of a re-centring whose Design was tapped at `t`, as read on a big HUD: design
+    /// mode's Edit Shop, Edit Shop's Go back (never an expansion plot), then design mode's
+    /// Done. (Design, Done alone leave the camera where it was: live, the counter stayed under
+    /// the crafting bar.)
+    fn finish_recentre(b: &mut Brain, t: Instant) {
+        let s = |n: u64| t + Duration::from_secs(n);
+        let design = Reading {
+            size: (600, 338),
+            buttons: vec![
+                (Button::EditShop, (566, 313)),
+                (Button::DesignDone, (301, 304)),
+            ],
+            ..Reading::default()
+        };
+        let edit = Reading {
+            size: (600, 338),
+            buttons: vec![
+                (Button::ExpandPlot, (297, 120)),
+                (Button::GoBack, (300, 304)),
+            ],
+            ..Reading::default()
+        };
+        for (n, r, want) in [
+            (1, &design, (566, 313)),
+            (2, &edit, (300, 304)),
+            // (Done once the camera had time to settle on the counter.)
+            (5, &design, (301, 304)),
+        ] {
+            if n == 5 {
+                // (Not a moment after Go back: the camera still gliding back.)
+                let a = b.decide(r, s(3));
+                assert!(matches!(a, Action::Wait(_)), "{a:?}");
+            }
+            let (at, why) = clicked(b.decide(r, s(n)));
+            assert_eq!(at, want, "{n}: {why}");
+            b.clicked(at, s(n));
+        }
+    }
+
+    #[test]
+    fn the_camera_settles_from_when_go_back_was_sent() {
+        // A click waits out its delay before it is sent: the settle before Done runs from
+        // the press, not from when Go back was decided on.
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let quiet = build_shop(30_000_000);
+        let mut b = build_brain(no_build());
+        let mut n = 0;
+        let a = loop {
+            let a = b.decide(&quiet, s(n));
+            if recenters(&a) || n > 400 {
+                break a;
+            }
+            n += 5;
+        };
+        let (at, why) = clicked(a);
+        assert!(why.contains("counter"), "{why}");
+        b.clicked(at, s(n));
+        let design = Reading {
+            size: (600, 338),
+            buttons: vec![
+                (Button::EditShop, (566, 313)),
+                (Button::DesignDone, (301, 304)),
+            ],
+            ..Reading::default()
+        };
+        let edit = Reading {
+            size: (600, 338),
+            buttons: vec![(Button::GoBack, (300, 304))],
+            ..Reading::default()
+        };
+        let (at, _) = clicked(b.decide(&design, s(n + 1)));
+        b.clicked(at, s(n + 1));
+        let (at, _) = clicked(b.decide(&edit, s(n + 2)));
+        assert_eq!(at, (300, 304));
+        // Sent two seconds after it was decided on.
+        b.clicked(at, s(n + 4));
+        let a = b.decide(&design, s(n + 5));
+        assert!(matches!(a, Action::Wait(_)), "{a:?}");
+        let (at, why) = clicked(b.decide(&design, s(n + 7)));
+        assert_eq!(at, (301, 304), "{why}");
+    }
+
+    #[test]
+    fn a_recentring_held_back_half_way_is_tried_again_at_once() {
+        // Back from the city the shop still fades in: Edit Shop's press is held back (the
+        // spot changed). The counter stays hidden unless the re-centring starts over.
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let quiet = build_shop(30_000_000);
+        let mut b = build_brain(no_build());
+        let mut n = 0;
+        let a = loop {
+            let a = b.decide(&quiet, s(n));
+            if recenters(&a) || n > 400 {
+                break a;
+            }
+            n += 5;
+        };
+        let (at, why) = clicked(a);
+        assert!(why.contains("counter"), "{why}");
+        b.clicked(at, s(n));
+        let design = Reading {
+            size: (600, 338),
+            buttons: vec![
+                (Button::EditShop, (566, 313)),
+                (Button::DesignDone, (301, 304)),
+            ],
+            ..Reading::default()
+        };
+        let (at, _) = clicked(b.decide(&design, s(n + 1)));
+        assert_eq!(at, (566, 313));
+        b.held_briefly(at, s(n + 1));
+        // Out of design mode, then straight into a new re-centring.
+        let (at, why) = clicked(b.decide(&design, s(n + 2)));
+        assert_eq!(at, (301, 304), "{why}");
+        b.clicked(at, s(n + 2));
+        let again = (n + 3..n + 30).any(|m| recenters(&b.decide(&quiet, s(m))));
+        assert!(again, "no re-centring after the held press");
+    }
+
     #[test]
     fn a_pets_bubble_doesnt_keep_the_counter_in_view() {
         let t0 = Instant::now();
@@ -7829,8 +8144,27 @@ missing_requirements_960x540 1.6 |
     }
 
     /// Drives `b` through `shop`, read every 5 s from `from` to `to` seconds after `t0`, through
-    /// each re-centring (Design, then Done): when each one started.
+    /// each re-centring (Design, Edit Shop and out): when each one started.
     fn recentre_times(b: &mut Brain, shop: &Reading, t0: Instant, from: u64, to: u64) -> Vec<u64> {
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let mut times = Vec::new();
+        for n in (from..=to).step_by(5) {
+            let a = b.decide(shop, s(n));
+            if recenters(&a) {
+                times.push(n);
+                let (at, _) = clicked(a);
+                b.clicked(at, s(n));
+                finish_recentre(b, s(n));
+            }
+        }
+        times
+    }
+
+    #[test]
+    fn a_recentring_that_gives_up_half_way_is_tried_again() {
+        // Live (v0.4.5 dev): Edit Shop didn't open after its tap, the re-centring gave up, and
+        // the counter stayed out of sight until the next trip to the city 5 minutes later.
+        let t0 = Instant::now();
         let s = |n: u64| t0 + Duration::from_secs(n);
         let design = Reading {
             size: (600, 338),
@@ -7840,19 +8174,103 @@ missing_requirements_960x540 1.6 |
             ],
             ..Reading::default()
         };
-        let mut times = Vec::new();
-        for n in (from..=to).step_by(5) {
-            let a = b.decide(shop, s(n));
-            if recenters(&a) {
-                times.push(n);
-                let (at, _) = clicked(a);
-                b.clicked(at, s(n));
-                let (at, why) = clicked(b.decide(&design, s(n + 2)));
-                assert_eq!(at, (301, 304), "{why}");
-                b.clicked(at, s(n + 2));
+        let quiet = build_shop(30_000_000);
+        // The shop read every 5 s from `from` until a re-centring starts: when it does.
+        let next = |b: &mut Brain, from: u64| {
+            for n in (from..from + 2_000).step_by(5) {
+                let a = b.decide(&quiet, s(n));
+                if recenters(&a) {
+                    let (at, _) = clicked(a);
+                    b.clicked(at, s(n));
+                    return n;
+                }
             }
+            panic!("no re-centring from {from}");
+        };
+        // Design tapped at `n`: onto Edit Shop, which never opens, given up on, and out of
+        // design mode.
+        let fail = |b: &mut Brain, n: u64| {
+            let (at, _) = clicked(b.decide(&design, s(n + 1)));
+            assert_eq!(at, (566, 313));
+            b.clicked(at, s(n + 1));
+            for k in (n + 3..n + 14).step_by(3) {
+                assert!(matches!(b.decide(&design, s(k)), Action::Wait(_)), "{k}");
+            }
+            let (at, why) = clicked(b.decide(&design, s(n + 15)));
+            assert_eq!(at, (301, 304), "{why}");
+            b.clicked(at, s(n + 15));
+        };
+        let mut b = build_brain(no_build());
+        let n = next(&mut b, 0);
+        assert_eq!(n, 180, "the first once no customer has shown for 3 minutes");
+        fail(&mut b, n);
+        // Tried again at once, twice...
+        let mut n = n;
+        for _ in 0..2 {
+            let again = next(&mut b, n + 20);
+            assert_eq!(again, n + 20);
+            fail(&mut b, again);
+            n = again;
         }
-        times
+        // ...then not straight away (the wait for customers as usual).
+        assert!(next(&mut b, n + 20) > n + 60);
+        // A re-centring that goes through starts the count afresh.
+        let mut b = build_brain(no_build());
+        let n = next(&mut b, 0);
+        fail(&mut b, n);
+        let n = next(&mut b, n + 20);
+        finish_recentre(&mut b, s(n));
+        let n = next(&mut b, n + 10);
+        fail(&mut b, n);
+        assert_eq!(next(&mut b, n + 20), n + 20, "tried again");
+    }
+
+    #[test]
+    fn the_counter_is_brought_back_after_a_trip_to_the_city() {
+        // Live (v0.4.5 dev, big HUD): back from the city, the shop showed the game's own
+        // camera, the counter under the crafting bar, and nothing sold until the re-centring
+        // minutes later. Now straight away, unless a customer shows first.
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let city = Reading {
+            size: (600, 338),
+            buttons: vec![(Button::Shop, (29, 305)), (Button::Market, (141, 305))],
+            ..Reading::default()
+        };
+        let quiet = build_shop(30_000_000);
+        let mut b = build_brain(no_build());
+        // A customer a moment ago: the counter is in view.
+        let mut with_customer = quiet.clone();
+        with_customer.bubbles = vec![Bubble {
+            center: (200, 150),
+            tail: (200, 170),
+            kind: BubbleKind::Item,
+            yellow: false,
+            scale: 1.0,
+            score: 0.9,
+        }];
+        clicked(b.decide(&with_customer, s(0)));
+        let (at, why) = clicked(b.decide(&city, s(10)));
+        assert_eq!(at, (29, 305), "{why}");
+        b.clicked(at, s(10));
+        let a = b.decide(&quiet, s(13));
+        assert!(recenters(&a), "{a:?}");
+        let (at, _) = clicked(a);
+        b.clicked(at, s(13));
+        finish_recentre(&mut b, s(13));
+        assert!(!recenters(&b.decide(&quiet, s(20))));
+        // A bubble showing on the way back is served first; it doesn't say the counter is in
+        // view (live, one that was no customer kept the counter hidden for five minutes).
+        let mut b = build_brain(no_build());
+        clicked(b.decide(&with_customer, s(0)));
+        let (at, _) = clicked(b.decide(&city, s(10)));
+        b.clicked(at, s(10));
+        let (at, why) = clicked(b.decide(&with_customer, s(13)));
+        assert!(why.contains("customer"), "{why}");
+        b.clicked(at, s(13));
+        // (Its spot cooling, it is left alone, and the counter brought back.)
+        let a = b.decide(&with_customer, s(15));
+        assert!(recenters(&a), "{a:?}");
     }
 
     #[test]
@@ -7889,10 +8307,14 @@ missing_requirements_960x540 1.6 |
             }
         }
         assert_eq!(recentre_times(&mut b, &quiet, t0, 4_370, 4_600), [4_545]);
-        // A restarted game starts afresh too.
+        // A restarted game starts afresh too: its own camera is brought back to the counter at
+        // once, then the wait is 3 minutes again.
         recentre_times(&mut b, &quiet, t0, 4_605, 5_000);
         b.restarted(s(5_000));
-        assert_eq!(recentre_times(&mut b, &quiet, t0, 5_005, 5_200), [5_185]);
+        assert_eq!(
+            recentre_times(&mut b, &quiet, t0, 5_005, 5_200),
+            [5_005, 5_185]
+        );
     }
 
     /// `shop` with a customer waiting.
@@ -7955,7 +8377,7 @@ missing_requirements_960x540 1.6 |
         assert_eq!(act(&mut b, &dialog, s(4)).1, Intent::Upgrade);
         // Paid for; Back out of the piece's bar...
         assert_eq!(act(&mut b, &bar, s(6)).0, (323, 305));
-        // ...and straight into Design, then Done.
+        // ...and straight into a re-centring.
         let a = b.decide(&shop, s(8));
         assert!(recenters(&a), "{a:?}");
     }
@@ -8008,12 +8430,12 @@ missing_requirements_960x540 1.6 |
         b.decide(&shop, s(17));
         assert_eq!(b.take_excused(), 0);
 
-        // A re-centring for want of customers: Design, then Done.
+        // A re-centring for want of customers: Design, Edit Shop, Go back, Done.
         let quiet = build_shop(30_000_000);
         let mut b = build_brain(no_build());
         assert_eq!(recentre_times(&mut b, &quiet, t0, 0, 180), [180]);
         b.decide(&quiet, s(185));
-        assert_eq!(b.take_excused(), 2);
+        assert_eq!(b.take_excused(), 4);
     }
 
     #[test]
@@ -8499,6 +8921,72 @@ missing_requirements_960x540 1.6 |
             b.clicked(tap, now);
             b.no_reaction(tap, now + Duration::from_secs(3));
         }
+    }
+
+    #[test]
+    fn a_bubble_given_up_on_again_is_left_alone_longer() {
+        // Live, v0.4.5 in testing: the shopkeeper's gift bubble was given up on every 5 minutes
+        // and tapped again each time after (some 50 taps in ten minutes). Each time again, it
+        // is left alone twice as long, up to 20 minutes.
+        let mut r = at_big("shop_customers_under_bar_big_hud_960x540");
+        let size = r.size;
+        let shopkeeper =
+            |p: (u32, u32)| near((p.0 * 1600 / size.0, p.1 * 900 / size.1), (975, 605), 14);
+        r.bubbles.retain(|b| shopkeeper(b.center));
+        r.buttons
+            .retain(|(k, _)| !matches!(k, Button::CollectCraft | Button::FurnitureComplete));
+        let at = r.bubbles[0].center;
+        let t0 = Instant::now();
+        let mut b = real_brain(Settings::default());
+        // Gives up on it from `from` (seconds), and returns when it is tapped next.
+        let give_up = |b: &mut Brain, from: u64| -> u64 {
+            let mut misses = 0;
+            let mut s = from;
+            while misses < 3 {
+                assert!(s < from + 10 * 60, "stopped tapping it ({misses} misses)");
+                let now = t0 + Duration::from_secs(s);
+                if let Action::Click { at: tap, .. } = b.decide(&r, now) {
+                    b.clicked(tap, now);
+                    if tap == at {
+                        b.no_reaction(tap, now + Duration::from_secs(3));
+                        misses += 1;
+                    }
+                }
+                s += 10;
+            }
+            let notes = b.take_notes();
+            assert!(
+                notes.iter().any(|n| n.contains("leaving it alone")),
+                "{notes:?}"
+            );
+            loop {
+                assert!(s < from + 60 * 60, "never tried again");
+                let now = t0 + Duration::from_secs(s);
+                if let Action::Click { at: tap, .. } = b.decide(&r, now) {
+                    b.clicked(tap, now);
+                    if tap == at {
+                        return s;
+                    }
+                }
+                s += 30;
+            }
+        };
+        let mut from = 0;
+        let mut gaps = vec![];
+        for _ in 0..4 {
+            let back = give_up(&mut b, from);
+            gaps.push((back - from) / 60);
+            from = back;
+        }
+        // (Minutes from the first miss to the next tap: 5, 10, then 20 at most.)
+        assert!(matches!(gaps[..], [5, 10, 20, 20]), "{gaps:?}");
+        // A sale at the spot (a real customer there after all) starts it afresh.
+        let (at, why) =
+            clicked(b.decide(&sell_dialog(Some(100)), t0 + Duration::from_secs(from + 2)));
+        assert!(why.contains("customer"), "{why}");
+        b.clicked(at, t0 + Duration::from_secs(from + 2));
+        let back = give_up(&mut b, from + 10);
+        assert_eq!((back - from - 10) / 60, 5);
     }
 
     #[test]
