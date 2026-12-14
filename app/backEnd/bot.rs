@@ -9845,9 +9845,11 @@ pub mod vision {
         for y in area.y..area.y + area.h {
             for x in area.x..area.x + area.w {
                 let [r, g, b] = img.get(x, y).map(i32::from);
-                if r < 95 && g > 60 && g > r + 20 && b > r + 8 && (g - b).abs() < 50 {
+                // (The coin's teal leans green, the crown's gold yellow: a pair of black boots
+                // shaded blue with orange cuffs is no token. Live, v0.4.5 in testing.)
+                if r < 95 && g > 60 && g > r + 20 && b > r + 8 && b <= g + 8 && g - b < 50 {
                     teal += 1;
-                } else if r > 190 && g > 120 && b < 90 {
+                } else if r > 190 && g > 150 && b < 90 {
                     gold += 1;
                 }
             }

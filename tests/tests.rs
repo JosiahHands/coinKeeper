@@ -1488,6 +1488,9 @@ mod bot {
         ("shop_kings_vault_bubble_big_hud_960x540", 56235, 960, 540),
         ("kings_vaults_big_hud_960x540", 56775, 960, 540),
         ("worker_level_up_live_big_hud_1600x900", 57315, 1600, 900),
+        // Live, v0.4.5 in testing: a customer asking for black boots shaded blue with orange
+        // cuffs, taken for the King's crown token and left waiting.
+        ("shop_boots_bubble_big_hud_960x540", 58335, 960, 540),
         ("finish_first_big_hud_960x540", 52855, 960, 540),
         ("tutorial_1280x720", 9403, 1280, 720),
     ];
@@ -5940,6 +5943,37 @@ mod bot {
     }
 
     #[test]
+    fn serves_a_customer_whose_boots_look_a_little_like_the_crown_token() {
+        // Live, v0.4.5 in testing: black boots shaded blue with orange cuffs passed for the
+        // coin's teal and the crown's gold, and the customer was left waiting for minutes.
+        let r = at_big("shop_boots_bubble_big_hud_960x540");
+        assert!(r.no_tap.is_empty(), "{:?}", r.no_tap);
+        assert!(
+            r.bubbles
+                .iter()
+                .any(|b| near(px_of(&r, b.center), (501, 336), 40)),
+            "{:?}",
+            r.bubbles
+        );
+        let mut b = real_brain(Settings::default());
+        let t = Instant::now();
+        // (The shopkeeper's gift bubble beside it doesn't react to taps, as live.)
+        let mut taps = vec![];
+        for n in 0..16 {
+            let now = t + Duration::from_secs(4 * n);
+            if let Action::Click { at, why, .. } = b.decide(&r, now) {
+                taps.push((px_of(&r, at), why));
+                b.clicked(at, now);
+                b.no_reaction(at, now + Duration::from_secs(2));
+            }
+        }
+        assert!(
+            taps.iter().any(|(at, _)| near(*at, (501, 336), 40)),
+            "{taps:?}"
+        );
+    }
+
+    #[test]
     fn continues_past_a_workers_level_up_as_captured_live() {
         // Live, v0.4.4 in testing, at 1600x900: its Continue matched no button picture, and the
         // screen was tapped past (at its top) until the game was restarted. Its green button
@@ -6463,6 +6497,11 @@ missing_requirements_960x540 1.6 |
             (
                 "city_quests_ready_big_hud_960x540 1.6",
                 "CollectQuest@370,309 Market@141,305 Shop@29,305",
+            ),
+            // v0.4.5: a customer asking for boots (no crown token).
+            (
+                "shop_boots_bubble_big_hud_960x540 1.6",
+                "City@29,305 Craft@542,306 Design@250,312 FurnitureComplete@182,40 Goals@141,310",
             ),
         ];
         let mut want: std::collections::BTreeMap<String, String> = V030_BUTTONS
