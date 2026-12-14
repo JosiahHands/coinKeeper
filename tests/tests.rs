@@ -7850,8 +7850,14 @@ missing_requirements_960x540 1.6 |
         for (n, r, want) in [
             (1, &design, (566, 313)),
             (2, &edit, (300, 304)),
-            (3, &design, (301, 304)),
+            // (Done once the camera had time to settle on the counter.)
+            (5, &design, (301, 304)),
         ] {
+            if n == 5 {
+                // (Not a moment after Go back: the camera still gliding back.)
+                let a = b.decide(r, s(3));
+                assert!(matches!(a, Action::Wait(_)), "{a:?}");
+            }
             let (at, why) = clicked(b.decide(r, s(n)));
             assert_eq!(at, want, "{n}: {why}");
             b.clicked(at, s(n));

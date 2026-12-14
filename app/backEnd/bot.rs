@@ -2288,6 +2288,9 @@ struct Step {
     optional: bool,
     /// Click it as long as it keeps showing (e.g. several "collect" buttons).
     repeat: bool,
+    /// Only once this long has passed since the step before it was clicked (the screen still
+    /// moving).
+    settle: Duration,
 }
 
 const fn step(button: Button, intent: Intent) -> Step {
@@ -2296,6 +2299,7 @@ const fn step(button: Button, intent: Intent) -> Step {
         intent,
         optional: false,
         repeat: false,
+        settle: Duration::ZERO,
     }
 }
 
@@ -2305,7 +2309,13 @@ const fn optional(button: Button, intent: Intent) -> Step {
         intent,
         optional: true,
         repeat: false,
+        settle: Duration::ZERO,
     }
+}
+
+/// `s`, clicked only once `settle` has passed since the step before it.
+const fn settled(s: Step, settle: Duration) -> Step {
+    Step { settle, ..s }
 }
 
 /// What a trip into the crafting menu needs vision to see (see [`Brain::in_craft_menu`]): the
@@ -2426,8 +2436,12 @@ const RECENTER: &[Step] = &[
     step(Button::Design, Intent::Navigate),
     step(Button::EditShop, Intent::Navigate),
     step(Button::GoBack, Intent::Close),
-    step(Button::DesignDone, Intent::Close),
+    settled(step(Button::DesignDone, Intent::Close), RECENTER_SETTLE),
 ];
+
+/// After Edit Shop's "Go back" the camera glides back onto the counter: "Done" only once it
+/// is there (live, a "Done" a second after "Go back" now and then left no customer in sight).
+const RECENTER_SETTLE: Duration = Duration::from_millis(2500);
 
 /// The shop has shown no customer this long: the counter is taken to be out of view (they
 /// come every few seconds to it), and brought back ([`RECENTER`]). If still none shows, the
@@ -2502,6 +2516,7 @@ const VISIT_MARKET: &[Step] = &[
         intent: Intent::Collect,
         optional: true,
         repeat: true,
+        settle: Duration::ZERO,
     },
 ];
 
@@ -2704,6 +2719,7 @@ const CHECK_GOALS: &[Step] = &[
         intent: Intent::Claim,
         optional: true,
         repeat: true,
+        settle: Duration::ZERO,
     },
     step(Button::Close, Intent::Close),
 ];
@@ -6097,6 +6113,9 @@ impl Brain {
             let showing = r
                 .button(s.button)
                 .filter(|&at| !blocked_at(&self.blocked, at, now));
+            if showing.is_some() && now.saturating_duration_since(e.since) < s.settle {
+                return Some(Action::Wait(format!("{}...", e.name)));
+            }
             if let Some(at) = showing {
                 self.errand_undo = Some(e.next);
                 if s.intent == Intent::QuestStart {
