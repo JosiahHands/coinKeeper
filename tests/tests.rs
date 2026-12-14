@@ -1502,6 +1502,7 @@ mod bot {
         ("building_levelup_960x540", 15733, 440, 130, 300, 300),
         ("city_quest_ready_960x540", 16033, 0, 470, 280, 70),
         ("city_quest_ready_960x540", 16103, 690, 440, 270, 100),
+        ("city_quests_ready_big_hud_960x540", 58215, 0, 420, 960, 120),
         ("goals_claim_960x540", 16203, 340, 140, 290, 290),
         ("market_create_960x540", 16493, 330, 150, 300, 260),
         ("offer_confirm_960x540", 16753, 330, 135, 300, 275),
@@ -5769,6 +5770,27 @@ mod bot {
     }
 
     #[test]
+    fn collects_finished_quests_with_a_bigger_hud() {
+        // Live (v0.4.4, big HUD, at night): three parties back, "Ready" by each, and none seen
+        // in an hour of city trips. Their icons are bigger than the usual HUD's and reach left
+        // of the bottom-right corner "Ready" was looked for in. (The picture the bot kept when
+        // it restarted the game.)
+        let r = at_big("city_quests_ready_big_hud_960x540");
+        let at = r.button(Button::CollectQuest).expect("a party back");
+        let icons = [(985, 823), (1133, 823), (1281, 823)];
+        assert!(
+            icons.iter().any(|&i| near(px_of(&r, at), i, 30)),
+            "{:?}",
+            px_of(&r, at)
+        );
+        // In the city: no finished craft, and the tap is a quest's.
+        assert_eq!(r.button(Button::CollectCraft), None);
+        let (tap, why) = clicked(real_brain(Settings::default()).decide(&r, Instant::now()));
+        assert_eq!(tap, at, "{why}");
+        assert!(why.contains("quest"), "{why}");
+    }
+
+    #[test]
     fn continues_past_a_workers_level_up_by_its_green_button() {
         // Live: crafting all day levelled a worker up, letterboxed, its Continue not matching
         // the button's picture. Tapped in the middle as a scene, 48 times, until the game was
@@ -6385,6 +6407,11 @@ missing_requirements_960x540 1.6 |
             (
                 "crafts_ready_big_hud_960x540 1.6",
                 "City@29,305 CollectCraft@480,308 Craft@542,306 Design@250,312 Goals@141,310",
+            ),
+            // v0.4.5: parties back from quests, read along their row left of Quest.
+            (
+                "city_quests_ready_big_hud_960x540 1.6",
+                "CollectQuest@370,309 Market@141,305 Shop@29,305",
             ),
         ];
         let mut want: std::collections::BTreeMap<String, String> = V030_BUTTONS
@@ -7308,7 +7335,7 @@ missing_requirements_960x540 1.6 |
         let furniture =
             |a: &Action| matches!(a, Action::Click { why, .. } if why.contains("furniture"));
         // Does the bot go looking at `t`? (After hours without a customer it first brings the
-        // counter back into view: Design, then Done.)
+        // counter back into view: Design, Edit Shop and out.)
         let looks = |b: &mut Brain, t: Instant| {
             let a = b.decide(&build_shop(30_000_000), t);
             if matches!(&a, Action::Click { why, .. } if why.contains("counter")) {
@@ -7452,14 +7479,6 @@ missing_requirements_960x540 1.6 |
 
         let t0 = Instant::now();
         let s = |n: u64| t0 + Duration::from_secs(n);
-        let design = Reading {
-            size: (600, 338),
-            buttons: vec![
-                (Button::EditShop, (566, 313)),
-                (Button::DesignDone, (301, 304)),
-            ],
-            ..Reading::default()
-        };
         let no_build = Settings {
             build_mode: coinkeeper::types::BuildMode::Off,
             use_market: false,
@@ -7469,7 +7488,7 @@ missing_requirements_960x540 1.6 |
         let (at, why) = clicked(b.decide(&off, t0));
         assert_eq!(at, complete, "{why}");
         b.clicked(at, t0);
-        // Tapping it may move the camera: Design, then Done, puts it back on the counter.
+        // Tapping it may move the camera: Design, Edit Shop and out put it back on the counter.
         // (Its COMPLETE gone, and no craft or Goals errand to get in the way.)
         let quiet = Reading {
             buttons: off
@@ -7485,9 +7504,7 @@ missing_requirements_960x540 1.6 |
         assert_eq!(Some(at), quiet.button(Button::Design), "{why}");
         assert!(why.contains("counter"), "{why}");
         b.clicked(at, s(3));
-        let (at, why) = clicked(b.decide(&design, s(5)));
-        assert_eq!(at, (301, 304), "{why}");
-        b.clicked(at, s(5));
+        finish_recentre(&mut b, s(3));
         // Back in the shop with customers: served, no more re-centring.
         let (_, why) = clicked(b.decide(&on, s(8)));
         assert!(why.contains("customer"), "{why}");
@@ -7509,7 +7526,7 @@ missing_requirements_960x540 1.6 |
         let (at, why) = clicked(b.decide(&quiet, s(181)));
         assert_eq!(Some(at), quiet.button(Button::Design), "{why}");
         b.clicked(at, s(181));
-        b.decide(&design, s(183));
+        finish_recentre(&mut b, s(181));
         wait(&mut b, s(200));
         // Customers in view keep it from happening at all.
         let mut b = build_brain(Settings {
@@ -7757,6 +7774,39 @@ missing_requirements_960x540 1.6 |
         matches!(a, Action::Click { why, .. } if why.contains("counter"))
     }
 
+    /// The rest of a re-centring whose Design was tapped at `t`, as read on a big HUD: design
+    /// mode's Edit Shop, Edit Shop's Go back (never an expansion plot), then design mode's
+    /// Done. (Design, Done alone leave the camera where it was: live, the counter stayed under
+    /// the crafting bar.)
+    fn finish_recentre(b: &mut Brain, t: Instant) {
+        let s = |n: u64| t + Duration::from_secs(n);
+        let design = Reading {
+            size: (600, 338),
+            buttons: vec![
+                (Button::EditShop, (566, 313)),
+                (Button::DesignDone, (301, 304)),
+            ],
+            ..Reading::default()
+        };
+        let edit = Reading {
+            size: (600, 338),
+            buttons: vec![
+                (Button::ExpandPlot, (297, 120)),
+                (Button::GoBack, (300, 304)),
+            ],
+            ..Reading::default()
+        };
+        for (n, r, want) in [
+            (1, &design, (566, 313)),
+            (2, &edit, (300, 304)),
+            (3, &design, (301, 304)),
+        ] {
+            let (at, why) = clicked(b.decide(r, s(n)));
+            assert_eq!(at, want, "{n}: {why}");
+            b.clicked(at, s(n));
+        }
+    }
+
     #[test]
     fn a_pets_bubble_doesnt_keep_the_counter_in_view() {
         let t0 = Instant::now();
@@ -7829,17 +7879,9 @@ missing_requirements_960x540 1.6 |
     }
 
     /// Drives `b` through `shop`, read every 5 s from `from` to `to` seconds after `t0`, through
-    /// each re-centring (Design, then Done): when each one started.
+    /// each re-centring (Design, Edit Shop and out): when each one started.
     fn recentre_times(b: &mut Brain, shop: &Reading, t0: Instant, from: u64, to: u64) -> Vec<u64> {
         let s = |n: u64| t0 + Duration::from_secs(n);
-        let design = Reading {
-            size: (600, 338),
-            buttons: vec![
-                (Button::EditShop, (566, 313)),
-                (Button::DesignDone, (301, 304)),
-            ],
-            ..Reading::default()
-        };
         let mut times = Vec::new();
         for n in (from..=to).step_by(5) {
             let a = b.decide(shop, s(n));
@@ -7847,9 +7889,7 @@ missing_requirements_960x540 1.6 |
                 times.push(n);
                 let (at, _) = clicked(a);
                 b.clicked(at, s(n));
-                let (at, why) = clicked(b.decide(&design, s(n + 2)));
-                assert_eq!(at, (301, 304), "{why}");
-                b.clicked(at, s(n + 2));
+                finish_recentre(b, s(n));
             }
         }
         times
@@ -7955,7 +7995,7 @@ missing_requirements_960x540 1.6 |
         assert_eq!(act(&mut b, &dialog, s(4)).1, Intent::Upgrade);
         // Paid for; Back out of the piece's bar...
         assert_eq!(act(&mut b, &bar, s(6)).0, (323, 305));
-        // ...and straight into Design, then Done.
+        // ...and straight into a re-centring.
         let a = b.decide(&shop, s(8));
         assert!(recenters(&a), "{a:?}");
     }
@@ -8008,12 +8048,12 @@ missing_requirements_960x540 1.6 |
         b.decide(&shop, s(17));
         assert_eq!(b.take_excused(), 0);
 
-        // A re-centring for want of customers: Design, then Done.
+        // A re-centring for want of customers: Design, Edit Shop, Go back, Done.
         let quiet = build_shop(30_000_000);
         let mut b = build_brain(no_build());
         assert_eq!(recentre_times(&mut b, &quiet, t0, 0, 180), [180]);
         b.decide(&quiet, s(185));
-        assert_eq!(b.take_excused(), 2);
+        assert_eq!(b.take_excused(), 4);
     }
 
     #[test]

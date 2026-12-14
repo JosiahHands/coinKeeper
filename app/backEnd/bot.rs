@@ -2415,12 +2415,17 @@ enum Nav {
 /// new quests started and the market visited (see [`Brain::in_city`]).
 const GO_TO_CITY: &[Step] = &[step(Button::City, Intent::Navigate)];
 
-/// Bring the counter back into view: design mode and straight out again ("Done" always leaves
-/// the camera on the counter). A tap on the shop floor (looking for furniture, onto a finished
-/// expansion's "COMPLETE") can leave the camera elsewhere, and customers then queue out of
-/// sight: once a live session lost 45 minutes of sales so.
+/// Bring the counter back into view: design mode, Edit Shop (the whole shop from above) and
+/// back out ("Go back", then "Done" leave the camera on the counter). A tap on the shop floor
+/// (looking for furniture, onto a finished expansion's "COMPLETE") can leave the camera
+/// elsewhere, and customers then queue out of sight: once a live session lost 45 minutes of
+/// sales so. Design and "Done" alone only put the camera back where it was before design mode
+/// (live, v0.4.4: on a big HUD the counter under the crafting bar, no sale for 12 minutes; a
+/// game restart came back to the same view).
 const RECENTER: &[Step] = &[
     step(Button::Design, Intent::Navigate),
+    step(Button::EditShop, Intent::Navigate),
+    step(Button::GoBack, Intent::Close),
     step(Button::DesignDone, Intent::Close),
 ];
 
@@ -4362,7 +4367,7 @@ impl Brain {
             {
                 self.recentering(now);
                 self.start(
-                    "Bringing the counter back into view (Design, then Done)",
+                    "Bringing the counter back into view (Design, Edit Shop, then out)",
                     RECENTER,
                     now,
                 );
@@ -8618,6 +8623,34 @@ pub mod vision {
                     }
                 }
             }
+            // With a bigger HUD the parties' round icons are bigger and reach further left than
+            // the bottom-right corner "Ready" is looked for in (live: three parties back, none
+            // seen, for an hour). Look along their row left of Quest, as the shop's finished
+            // crafts are counted. (Quest itself shows whatever its badge says.)
+            if city
+                && r.button(Button::CollectQuest).is_none()
+                && let Some((_, (quest, _))) = found.iter().find(|(k, _)| *k == Button::Quest)
+                && let Some((_, ui)) = self
+                    .buttons
+                    .iter()
+                    .find(|(b, _)| *b == Button::CollectCraft)
+            {
+                let (w, h) = c.size();
+                let y = quest.1 + SLOT_LABEL_DY;
+                let row = Rect::new(
+                    w / 4,
+                    y.saturating_sub(15),
+                    quest.0.saturating_sub(QUEST_READY_GAP + w / 4),
+                    30,
+                )
+                .clamp(w, h);
+                if let Some(m) = ui.find_in(c, row, READY_COUNT_THRESHOLD) {
+                    let (x, y) = m.rect.center();
+                    r.buttons
+                        .push((Button::CollectQuest, (x, y.saturating_sub(READY_ABOVE))));
+                    r.seen.push(("CollectQuest".into(), m.rect));
+                }
+            }
             if city && let Some(bar) = complete_bars(world.image()).first() {
                 let (x, y) = to_hud((bar.x, bar.y));
                 let bar = Rect::new(x, y, (bar.w as f32 / k) as u32, (bar.h as f32 / k) as u32);
@@ -9875,6 +9908,11 @@ pub mod vision {
     const SLOT_FIRST_DX: u32 = 62;
     const SLOT_PITCH: u32 = 55;
     const SLOT_LABEL_DY: u32 = 18;
+    /// The city's parties back from quests: their "Ready" labels end this far left of Quest's
+    /// middle, and the round icon to tap is this far above a label's middle (as the
+    /// [`Button::CollectCraft`] template aims).
+    const QUEST_READY_GAP: u32 = 25;
+    const READY_ABOVE: u32 = 16;
     const SLOTS_MAX: u32 = 14;
     /// A slot's label counts as "Ready" from this score (looser than finding one to tap: the
     /// labels pulse, and the place is known).
