@@ -8807,6 +8807,64 @@ missing_requirements_960x540 1.6 |
     }
 
     #[test]
+    fn a_bubble_given_up_on_again_is_left_alone_longer() {
+        // Live, v0.4.5 in testing: the shopkeeper's gift bubble was given up on every 5 minutes
+        // and tapped again each time after (some 50 taps in ten minutes). Each time again, it
+        // is left alone twice as long, up to 20 minutes.
+        let mut r = at_big("shop_customers_under_bar_big_hud_960x540");
+        let size = r.size;
+        let shopkeeper =
+            |p: (u32, u32)| near((p.0 * 1600 / size.0, p.1 * 900 / size.1), (975, 605), 14);
+        r.bubbles.retain(|b| shopkeeper(b.center));
+        r.buttons
+            .retain(|(k, _)| !matches!(k, Button::CollectCraft | Button::FurnitureComplete));
+        let at = r.bubbles[0].center;
+        let t0 = Instant::now();
+        let mut b = real_brain(Settings::default());
+        // Gives up on it from `from` (seconds), and returns when it is tapped next.
+        let give_up = |b: &mut Brain, from: u64| -> u64 {
+            let mut misses = 0;
+            let mut s = from;
+            while misses < 3 {
+                let now = t0 + Duration::from_secs(s);
+                if let Action::Click { at: tap, .. } = b.decide(&r, now) {
+                    b.clicked(tap, now);
+                    if tap == at {
+                        b.no_reaction(tap, now + Duration::from_secs(3));
+                        misses += 1;
+                    }
+                }
+                s += 10;
+            }
+            let notes = b.take_notes();
+            assert!(
+                notes.iter().any(|n| n.contains("leaving it alone")),
+                "{notes:?}"
+            );
+            loop {
+                assert!(s < from + 60 * 60, "never tried again");
+                let now = t0 + Duration::from_secs(s);
+                if let Action::Click { at: tap, .. } = b.decide(&r, now) {
+                    b.clicked(tap, now);
+                    if tap == at {
+                        return s;
+                    }
+                }
+                s += 30;
+            }
+        };
+        let mut from = 0;
+        let mut gaps = vec![];
+        for _ in 0..4 {
+            let back = give_up(&mut b, from);
+            gaps.push((back - from) / 60);
+            from = back;
+        }
+        // (Minutes from the first miss to the next tap: 5, 10, then 20 at most.)
+        assert!(matches!(gaps[..], [5, 10, 20, 20]), "{gaps:?}");
+    }
+
+    #[test]
     fn answers_every_dialog_the_queues_bubbles_open_at_the_large_hud() {
         let t0 = Instant::now();
         let first = |name: &str| {

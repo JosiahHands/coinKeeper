@@ -2246,6 +2246,13 @@ const NOT_A_CUSTOMER_WITHIN: Duration = Duration::from_secs(6);
 const DEAD_BUBBLE_AFTER: u32 = 3;
 /// ...each within this long of the one before (older misses were lag, not a dead bubble).
 const DEAD_BUBBLE_WITHIN: Duration = Duration::from_secs(60);
+/// A bubble given up on again at the same spot (the shopkeeper's gift bubble, back every time
+/// it was left alone: live, some 50 taps in ten minutes) is left alone twice as long each
+/// time, up to this long. (Not reset by a tap "reacting" there: the bubble's own bob passes
+/// for one.)
+const DEAD_BUBBLE_MAX: Duration = Duration::from_secs(20 * 60);
+/// ...counting the times given up on within this long of the last.
+const DEAD_BUBBLE_MEMORY: Duration = Duration::from_secs(60 * 60);
 /// A click meant to get something done ([`Intent::finishes`]) whose screen after it doesn't
 /// settle into anything recognizable this long counts as not done.
 const OUTCOME_WAIT: Duration = Duration::from_secs(5);
@@ -2903,8 +2910,10 @@ pub struct Brain {
     errand_undo: Option<usize>,
     /// The bubble last tapped as a customer, and when.
     tapped_bubble: Option<((u32, u32), Instant)>,
-    /// Bubbles that turned out not to be customers, and when that was found.
+    /// Bubbles that turned out not to be customers, and until when they are left alone.
     not_customers: Vec<((u32, u32), Instant)>,
+    /// Spots a bubble was given up on (no reaction), how many times, and when last.
+    dead_bubbles: Vec<((u32, u32), u32, Instant)>,
     /// Bubbles tapped as customers lately, and how many taps in a row the game didn't react to.
     bubble_misses: Vec<((u32, u32), u32, Instant)>,
     /// Since when nothing on screen has been recognized.
@@ -3100,6 +3109,7 @@ impl Brain {
             refuse_asked: None,
             tapped_bubble: None,
             not_customers: Vec::new(),
+            dead_bubbles: Vec::new(),
             bubble_misses: Vec::new(),
             errand_undo: None,
             unknown_since: None,
@@ -3438,13 +3448,32 @@ impl Brain {
         };
         if misses >= DEAD_BUBBLE_AFTER {
             self.bubble_misses.retain(|&(p, _, _)| !same_bubble(p, at));
-            self.not_customers.push((at, now));
+            self.dead_bubbles
+                .retain(|&(_, _, t)| now.saturating_duration_since(t) < DEAD_BUBBLE_MEMORY);
+            let times = match self
+                .dead_bubbles
+                .iter_mut()
+                .find(|(p, _, _)| same_bubble(*p, at))
+            {
+                Some((p, n, t)) => {
+                    (*p, *n, *t) = (at, *n + 1, now);
+                    *n
+                }
+                None => {
+                    self.dead_bubbles.push((at, 1, now));
+                    1
+                }
+            };
+            let alone = NOT_A_CUSTOMER_FOR
+                .saturating_mul(1 << (times - 1).min(8))
+                .min(DEAD_BUBBLE_MAX);
+            self.not_customers.push((at, now + alone));
             self.tapped_bubble = None;
             self.notes.push(format!(
                 "A bubble at {},{} didn't react to {misses} taps; leaving it alone for {} min",
                 at.0,
                 at.1,
-                NOT_A_CUSTOMER_FOR.as_secs() / 60
+                alone.as_secs() / 60
             ));
         }
     }
@@ -3632,6 +3661,7 @@ impl Brain {
         self.refuse_asked = None;
         self.tapped_bubble = None;
         self.not_customers.clear();
+        self.dead_bubbles.clear();
         self.bubble_misses.clear();
         self.recent.clear();
         self.decided = None;
@@ -3657,7 +3687,7 @@ impl Brain {
         if let Some((at, t)) = self.tapped_bubble.take()
             && now.duration_since(t) < within
         {
-            self.not_customers.push((at, now));
+            self.not_customers.push((at, now + NOT_A_CUSTOMER_FOR));
         }
     }
 
@@ -4372,8 +4402,7 @@ impl Brain {
                 .iter()
                 .filter(|b| b.kind != BubbleKind::Talk)
                 .collect();
-            self.not_customers
-                .retain(|&(_, t)| now.duration_since(t) < NOT_A_CUSTOMER_FOR);
+            self.not_customers.retain(|&(_, until)| now < until);
             // Only a customer shows the counter is in view, not a bubble known to be
             // something else (the shop's pet), which can show with the counter out of view.
             if waiting.iter().any(|b| self.maybe_customer(b)) {
