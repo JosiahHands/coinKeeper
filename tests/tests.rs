@@ -4047,13 +4047,27 @@ mod bot {
         // Live, after a morning of crafting: a red "!" on Craft instead of the count of free
         // slots (a recipe's milestone), all four slots free, and no craft started for as long
         // as it showed. Opening the menu clears it.
-        let notice = big("craft_notice_big_hud_960x540");
-        assert!(notice.shop && notice.craft_notice, "{:?}", notice.seen);
-        assert!(!notice.craft_slot_free, "no count to go by");
+        let empty = big("craft_notice_big_hud_960x540");
+        assert!(empty.shop && empty.craft_notice, "{:?}", empty.seen);
         for &(name, ..) in SCREENS {
             assert!(!read(name).craft_notice, "{name}");
         }
         assert!(!big("craft_slots_free_big_hud_960x540").craft_notice);
+        // (Live, v0.4.5 in testing, the mark stayed however often the menu was opened: no
+        // craft for 50 minutes. No slot shows left of Craft there, so none is busy: one craft
+        // at least may start.)
+        assert!(empty.craft_slot_free && empty.craft_slots == Some(1));
+        let mut b = real_brain(Settings {
+            use_market: false,
+            ..Settings::default()
+        });
+        let mut menu = CraftMenu::on(1);
+        craft_trip(&mut b, &empty, &mut menu, Instant::now());
+        assert_eq!(menu.taps.len(), 1, "{:?}", menu.taps);
+        // With crafts under way the mark hides how many slots are left.
+        let mut notice = empty.clone();
+        notice.craft_slot_free = false;
+        notice.craft_slots = None;
 
         let mut b = real_brain(Settings {
             use_market: false,

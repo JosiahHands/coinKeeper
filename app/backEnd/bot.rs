@@ -8932,6 +8932,15 @@ pub mod vision {
                     .filter(|n| (1..=9).contains(n));
             } else if r.shop && craft_notice(c, &r) {
                 r.craft_notice = true;
+                // The "!" hides the count, and may stay however often the menu is opened (live,
+                // v0.4.5 in testing: no craft for 50 minutes). With no craft under way at all,
+                // no slot shows left of Craft: every slot is free, so one at least.
+                if let Some(craft) = r.button(Button::Craft)
+                    && !slot_shows(c, craft)
+                {
+                    r.craft_slot_free = true;
+                    r.craft_slots = Some(1);
+                }
             }
             if r.craft_menu {
                 r.craft_tab = craft_tab(c.image());
@@ -9992,6 +10001,28 @@ pub mod vision {
                 let y = craft.1 + SLOT_LABEL_DY;
                 Rect::new(x.saturating_sub(28), y.saturating_sub(15), 56, 30).clamp(w, h)
             })
+    }
+
+    /// Whether the first crafting slot left of Craft (at `craft`) shows: a craft under way or
+    /// done. Every slot's round face is green (its ring, its background), whatever the item;
+    /// the shop floor where an empty bar leaves it is not (live: 37% green and more on a slot,
+    /// 5% at most without).
+    fn slot_shows(c: &Canvas, craft: (u32, u32)) -> bool {
+        let Some(x) = craft.0.checked_sub(SLOT_FIRST_DX) else {
+            return true;
+        };
+        let (w, h) = c.size();
+        let area = Rect::new(x.saturating_sub(22), craft.1.saturating_sub(26), 44, 44).clamp(w, h);
+        let cells = (area.w * area.h) as usize;
+        let img = c.image();
+        let green = (area.y..area.y + area.h)
+            .flat_map(|y| (area.x..area.x + area.w).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let [r, g, b] = img.get(x, y).map(i32::from);
+                g > r + 30 && g > b + 15
+            })
+            .count();
+        cells == 0 || green * 100 >= cells * 20
     }
 
     /// The red-orange of a dialog's "No" (and Cancel) button.
