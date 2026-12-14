@@ -7953,6 +7953,71 @@ missing_requirements_960x540 1.6 |
     }
 
     #[test]
+    fn a_recentring_that_gives_up_half_way_is_tried_again() {
+        // Live (v0.4.5 dev): Edit Shop didn't open after its tap, the re-centring gave up, and
+        // the counter stayed out of sight until the next trip to the city 5 minutes later.
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let design = Reading {
+            size: (600, 338),
+            buttons: vec![
+                (Button::EditShop, (566, 313)),
+                (Button::DesignDone, (301, 304)),
+            ],
+            ..Reading::default()
+        };
+        let quiet = build_shop(30_000_000);
+        // The shop read every 5 s from `from` until a re-centring starts: when it does.
+        let next = |b: &mut Brain, from: u64| {
+            for n in (from..from + 2_000).step_by(5) {
+                let a = b.decide(&quiet, s(n));
+                if recenters(&a) {
+                    let (at, _) = clicked(a);
+                    b.clicked(at, s(n));
+                    return n;
+                }
+            }
+            panic!("no re-centring from {from}");
+        };
+        // Design tapped at `n`: onto Edit Shop, which never opens, given up on, and out of
+        // design mode.
+        let fail = |b: &mut Brain, n: u64| {
+            let (at, _) = clicked(b.decide(&design, s(n + 1)));
+            assert_eq!(at, (566, 313));
+            b.clicked(at, s(n + 1));
+            for k in (n + 3..n + 14).step_by(3) {
+                assert!(matches!(b.decide(&design, s(k)), Action::Wait(_)), "{k}");
+            }
+            let (at, why) = clicked(b.decide(&design, s(n + 15)));
+            assert_eq!(at, (301, 304), "{why}");
+            b.clicked(at, s(n + 15));
+        };
+        let mut b = build_brain(no_build());
+        let n = next(&mut b, 0);
+        assert_eq!(n, 180, "the first once no customer has shown for 3 minutes");
+        fail(&mut b, n);
+        // Tried again at once, twice...
+        let mut n = n;
+        for _ in 0..2 {
+            let again = next(&mut b, n + 20);
+            assert_eq!(again, n + 20);
+            fail(&mut b, again);
+            n = again;
+        }
+        // ...then not straight away (the wait for customers as usual).
+        assert!(next(&mut b, n + 20) > n + 60);
+        // A re-centring that goes through starts the count afresh.
+        let mut b = build_brain(no_build());
+        let n = next(&mut b, 0);
+        fail(&mut b, n);
+        let n = next(&mut b, n + 20);
+        finish_recentre(&mut b, s(n));
+        let n = next(&mut b, n + 10);
+        fail(&mut b, n);
+        assert_eq!(next(&mut b, n + 20), n + 20, "tried again");
+    }
+
+    #[test]
     fn the_counter_is_brought_back_after_a_trip_to_the_city() {
         // Live (v0.4.5 dev, big HUD): back from the city, the shop showed the game's own
         // camera, the counter under the crafting bar, and nothing sold until the re-centring

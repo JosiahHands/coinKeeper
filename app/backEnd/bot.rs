@@ -2442,6 +2442,8 @@ const RECENTER: &[Step] = &[
 /// After Edit Shop's "Go back" the camera glides back onto the counter: "Done" only once it
 /// is there (live, a "Done" a second after "Go back" now and then left no customer in sight).
 const RECENTER_SETTLE: Duration = Duration::from_millis(2500);
+/// A re-centring that gave up half way is tried again at once this many times in a row.
+const RECENTER_RETRIES: u32 = 2;
 
 /// The shop has shown no customer this long: the counter is taken to be out of view (they
 /// come every few seconds to it), and brought back ([`RECENTER`]). If still none shows, the
@@ -2971,6 +2973,9 @@ pub struct Brain {
     /// serve, whatever bubbles show (live, a bubble that was no customer kept it from
     /// happening for five minutes).
     camera_reset: bool,
+    /// Re-centrings in a row that gave up half way (a screen of it never showed): each is
+    /// tried again at once, up to [`RECENTER_RETRIES`].
+    recenter_fails: u32,
     /// When a customer last showed, and since when they have been showing steadily (see
     /// [`STEADY_FOR`]); moved on by time spent away like `customer_seen`.
     last_customer: Option<Instant>,
@@ -3126,6 +3131,7 @@ impl Brain {
             shop_last: None,
             recenter_soon: false,
             camera_reset: false,
+            recenter_fails: 0,
             last_customer: None,
             steady_since: None,
             round: None,
@@ -6107,6 +6113,9 @@ impl Brain {
         let e = self.errand.as_mut()?;
         loop {
             let Some(s) = e.steps.get(e.next).copied() else {
+                if e.steps == RECENTER {
+                    self.recenter_fails = 0;
+                }
                 self.errand = None;
                 return None;
             };
@@ -6147,6 +6156,12 @@ impl Brain {
                 return None;
             }
             if now.duration_since(e.since) >= ERRAND_STEP_TIMEOUT {
+                // A re-centring that gave up half way leaves the counter where it was: again
+                // at once (live, Edit Shop didn't open once, and no sale for 5 minutes).
+                if e.steps == RECENTER && self.recenter_fails < RECENTER_RETRIES {
+                    self.recenter_fails += 1;
+                    self.camera_reset = true;
+                }
                 self.errand = None;
                 return None;
             }
