@@ -7947,6 +7947,49 @@ missing_requirements_960x540 1.6 |
     }
 
     #[test]
+    fn the_counter_is_brought_back_after_a_trip_to_the_city() {
+        // Live (v0.4.5 dev, big HUD): back from the city, the shop showed the game's own
+        // camera, the counter under the crafting bar, and nothing sold until the re-centring
+        // minutes later. Now straight away, unless a customer shows first.
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let city = Reading {
+            size: (600, 338),
+            buttons: vec![(Button::Shop, (29, 305)), (Button::Market, (141, 305))],
+            ..Reading::default()
+        };
+        let quiet = build_shop(30_000_000);
+        let mut b = build_brain(no_build());
+        // A customer a moment ago: the counter is in view.
+        let mut with_customer = quiet.clone();
+        with_customer.bubbles = vec![Bubble {
+            center: (200, 150),
+            tail: (200, 170),
+            kind: BubbleKind::Item,
+            yellow: false,
+            scale: 1.0,
+            score: 0.9,
+        }];
+        clicked(b.decide(&with_customer, s(0)));
+        let (at, why) = clicked(b.decide(&city, s(10)));
+        assert_eq!(at, (29, 305), "{why}");
+        b.clicked(at, s(10));
+        let a = b.decide(&quiet, s(13));
+        assert!(recenters(&a), "{a:?}");
+        let (at, _) = clicked(a);
+        b.clicked(at, s(13));
+        finish_recentre(&mut b, s(13));
+        assert!(!recenters(&b.decide(&quiet, s(20))));
+        // A customer showing on the way back: no re-centring.
+        let mut b = build_brain(no_build());
+        clicked(b.decide(&with_customer, s(0)));
+        let (at, _) = clicked(b.decide(&city, s(10)));
+        b.clicked(at, s(10));
+        let a = b.decide(&with_customer, s(13));
+        assert!(!recenters(&a), "{a:?}");
+    }
+
+    #[test]
     fn a_quiet_shop_is_recentred_less_and_less_often() {
         // Live in v0.4.1 the shop was just quiet, and Design, Done ran every 3 minutes. Each
         // re-centring no customer follows doubles the wait for the next: 3, 6, then 12
@@ -7980,10 +8023,14 @@ missing_requirements_960x540 1.6 |
             }
         }
         assert_eq!(recentre_times(&mut b, &quiet, t0, 4_370, 4_600), [4_545]);
-        // A restarted game starts afresh too.
+        // A restarted game starts afresh too: its own camera is brought back to the counter at
+        // once, then the wait is 3 minutes again.
         recentre_times(&mut b, &quiet, t0, 4_605, 5_000);
         b.restarted(s(5_000));
-        assert_eq!(recentre_times(&mut b, &quiet, t0, 5_005, 5_200), [5_185]);
+        assert_eq!(
+            recentre_times(&mut b, &quiet, t0, 5_005, 5_200),
+            [5_005, 5_185]
+        );
     }
 
     /// `shop` with a customer waiting.

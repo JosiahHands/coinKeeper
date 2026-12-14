@@ -3588,12 +3588,13 @@ impl Brain {
     pub fn restarted(&mut self, _now: Instant) {
         self.errand = None;
         self.crafting = None;
-        // (A new game starts with the camera on the counter.)
+        // (A new game starts with its own camera, which on a big HUD hid the counter under the
+        // crafting bar: brought back once the shop shows, unless a customer shows first.)
         self.customer_seen = None;
         self.last_customer = None;
         self.steady_since = None;
         self.counter_lost_after = COUNTER_LOST_AFTER;
-        self.recenter_soon = false;
+        self.recenter_soon = true;
         self.round = None;
         self.unknown_since = None;
         self.text_since = None;
@@ -4484,10 +4485,15 @@ impl Brain {
             return click(at, "Closing the game's menu", Intent::Close);
         }
 
-        // 8c. In the city with nothing to do there: back to the shop, where the work is.
+        // 8c. In the city with nothing to do there: back to the shop, where the work is. The
+        //     shop then shows the game's own camera, not one on the counter (live, big HUD:
+        //     the counter under the crafting bar after every trip to the city, and no sale
+        //     until the re-centring minutes later): bring the counter back unless a customer
+        //     shows first.
         if let Some(at) = r.button(Button::Shop)
             && !self.cooling(at, now)
         {
+            self.recenter_soon = true;
             return click(at, "Going back to the shop", Intent::Navigate);
         }
 
