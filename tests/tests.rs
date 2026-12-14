@@ -7980,13 +7980,18 @@ missing_requirements_960x540 1.6 |
         b.clicked(at, s(13));
         finish_recentre(&mut b, s(13));
         assert!(!recenters(&b.decide(&quiet, s(20))));
-        // A customer showing on the way back: no re-centring.
+        // A bubble showing on the way back is served first; it doesn't say the counter is in
+        // view (live, one that was no customer kept the counter hidden for five minutes).
         let mut b = build_brain(no_build());
         clicked(b.decide(&with_customer, s(0)));
         let (at, _) = clicked(b.decide(&city, s(10)));
         b.clicked(at, s(10));
-        let a = b.decide(&with_customer, s(13));
-        assert!(!recenters(&a), "{a:?}");
+        let (at, why) = clicked(b.decide(&with_customer, s(13)));
+        assert!(why.contains("customer"), "{why}");
+        b.clicked(at, s(13));
+        // (Its spot cooling, it is left alone, and the counter brought back.)
+        let a = b.decide(&with_customer, s(15));
+        assert!(recenters(&a), "{a:?}");
     }
 
     #[test]

@@ -2950,6 +2950,11 @@ pub struct Brain {
     /// A tap may just have moved the camera (onto a "COMPLETE"): bring the counter back the
     /// next time the shop shows no customer.
     recenter_soon: bool,
+    /// The shop shows the game's own camera (back from the city, a restarted game): on a big
+    /// HUD the counter sat under the crafting bar. Brought back once no customer is left to
+    /// serve, whatever bubbles show (live, a bubble that was no customer kept it from
+    /// happening for five minutes).
+    camera_reset: bool,
     /// When a customer last showed, and since when they have been showing steadily (see
     /// [`STEADY_FOR`]); moved on by time spent away like `customer_seen`.
     last_customer: Option<Instant>,
@@ -3104,6 +3109,7 @@ impl Brain {
             counter_lost_after: COUNTER_LOST_AFTER,
             shop_last: None,
             recenter_soon: false,
+            camera_reset: false,
             last_customer: None,
             steady_since: None,
             round: None,
@@ -3508,11 +3514,12 @@ impl Brain {
     /// no customer showing (not for a tap that may have moved the camera), the next wait is
     /// twice as long (up to [`COUNTER_LOST_MAX`]) until a customer shows.
     fn recentering(&mut self, now: Instant) {
-        if !self.recenter_soon {
+        if !self.recenter_soon && !self.camera_reset {
             self.counter_lost_after = (self.counter_lost_after * 2).min(COUNTER_LOST_MAX);
         }
         self.customer_seen = Some(now);
         self.recenter_soon = false;
+        self.camera_reset = false;
     }
 
     /// The shop view is showing at `now`. A gap since it last showed of over [`SHOP_AWAY`]
@@ -3589,12 +3596,13 @@ impl Brain {
         self.errand = None;
         self.crafting = None;
         // (A new game starts with its own camera, which on a big HUD hid the counter under the
-        // crafting bar: brought back once the shop shows, unless a customer shows first.)
+        // crafting bar: brought back once no customer is left to serve.)
         self.customer_seen = None;
         self.last_customer = None;
         self.steady_since = None;
         self.counter_lost_after = COUNTER_LOST_AFTER;
-        self.recenter_soon = true;
+        self.recenter_soon = false;
+        self.camera_reset = true;
         self.round = None;
         self.unknown_since = None;
         self.text_since = None;
@@ -4361,6 +4369,7 @@ impl Brain {
             // 7. Nobody to serve: errands. First, no customer for so long (or a tap that may
             //    have moved the camera): bring the counter back into view.
             let lost = self.recenter_soon
+                || self.camera_reset
                 || self
                     .customer_seen
                     .is_some_and(|t| now.duration_since(t) >= self.counter_lost_after);
@@ -4488,12 +4497,12 @@ impl Brain {
         // 8c. In the city with nothing to do there: back to the shop, where the work is. The
         //     shop then shows the game's own camera, not one on the counter (live, big HUD:
         //     the counter under the crafting bar after every trip to the city, and no sale
-        //     until the re-centring minutes later): bring the counter back unless a customer
-        //     shows first.
+        //     until the re-centring minutes later): bring the counter back once no customer is
+        //     left to serve.
         if let Some(at) = r.button(Button::Shop)
             && !self.cooling(at, now)
         {
-            self.recenter_soon = true;
+            self.camera_reset = true;
             return click(at, "Going back to the shop", Intent::Navigate);
         }
 
