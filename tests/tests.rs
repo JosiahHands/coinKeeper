@@ -1491,6 +1491,8 @@ mod bot {
         // Live, v0.4.5 in testing: a customer asking for black boots shaded blue with orange
         // cuffs, taken for the King's crown token and left waiting.
         ("shop_boots_bubble_big_hud_960x540", 58335, 960, 540),
+        // ...and the King's crown token over the counter, with four crafts Ready, that night.
+        ("shop_kings_token_counter_big_hud_960x540", 58875, 960, 540),
         ("finish_first_big_hud_960x540", 52855, 960, 540),
         ("tutorial_1280x720", 9403, 1280, 720),
     ];
@@ -5897,6 +5899,8 @@ mod bot {
         for (name, at) in [
             ("shop_kings_vault_bubble_big_hud_960x540", (1132, 738)),
             ("shop_big_hud_960x540", (895, 283)),
+            // (v0.4.5: still told apart from boots shaded blue with orange cuffs.)
+            ("shop_kings_token_counter_big_hud_960x540", (685, 264)),
         ] {
             let r = at_big(name);
             assert!(
@@ -6516,6 +6520,12 @@ missing_requirements_960x540 1.6 |
             (
                 "shop_boots_bubble_big_hud_960x540 1.6",
                 "City@29,305 Craft@542,306 Design@250,312 FurnitureComplete@182,40 Goals@141,310",
+            ),
+            // v0.4.5: the King's crown token over the counter (no button), four crafts Ready.
+            (
+                "shop_kings_token_counter_big_hud_960x540 1.6",
+                "City@29,305 CollectCraft@480,309 Craft@542,306 Design@250,312 \
+                 FurnitureComplete@215,33 Goals@141,310",
             ),
         ];
         let mut want: std::collections::BTreeMap<String, String> = V030_BUTTONS
