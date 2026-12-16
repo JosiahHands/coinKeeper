@@ -2766,6 +2766,76 @@ mod bot {
     }
 
     #[test]
+    fn tells_one_customers_dialog_from_the_next_ones() {
+        // The card over the counter (the item, how many in stock, its price) is each
+        // customer's own.
+        let hero = read("sell_hero_960x540.png");
+        let knife = read("sell_1280x673.png");
+        let gambeson = big("sell_gambeson_big_hud_960x540");
+        let cards: Vec<_> = [&hero, &knife, &gambeson]
+            .iter()
+            .map(|r| r.sale_card.expect("a card"))
+            .collect();
+        for (i, a) in cards.iter().enumerate() {
+            assert!(!vision::other_card(a, a), "{i}");
+            for (j, b) in cards.iter().enumerate().skip(i + 1) {
+                assert!(vision::other_card(a, b), "{i} {j}");
+            }
+        }
+        // The same card a little lighter or darker (the shop's light changing): the same.
+        for card in &cards {
+            let lighter = card.map(|p| p.map(|c| c.saturating_add(15)));
+            let darker = card.map(|p| p.map(|c| c.saturating_sub(15)));
+            assert!(!vision::other_card(card, &lighter));
+            assert!(!vision::other_card(card, &darker));
+        }
+        // No dialog, no card.
+        assert!(big("craft_slots_free_big_hud_960x540").sale_card.is_none());
+    }
+
+    #[test]
+    fn a_queue_sold_at_the_asking_price_isnt_turned_away() {
+        // Live (v0.4.5, gold at 36M): each sale's dialog made way straight for the next
+        // customer's, at the asking price (no price button greyed out) and the gold as shown
+        // the same (36.87M). Three such sales in a row passed for Sell not working, and the
+        // next customer was turned away. The card over the counter tells the customers apart.
+        let mut first = big("sell_gambeson_big_hud_960x540");
+        // (Its price buttons greyed out, as after a price change or at low energy.)
+        first
+            .buttons
+            .retain(|(k, _)| matches!(k, Button::Sell | Button::Refuse));
+        let mut second = first.clone();
+        second.sale_card = read("sell_1280x673.png").sale_card;
+        let mut b = real_brain(Settings::default());
+        let t0 = Instant::now();
+        for n in 0..6u64 {
+            let now = t0 + Duration::from_secs(2 * n);
+            let dialog = if n % 2 == 0 { &first } else { &second };
+            let (_, intent) = act(&mut b, dialog, now);
+            assert_eq!(intent, Intent::Sell, "customer {n}");
+            if n > 0 {
+                assert_eq!(b.take_done(), Some(Intent::Sell), "customer {n}");
+            }
+        }
+        assert!(b.take_notes().is_empty(), "{:?}", b.take_notes());
+        // The same customer's dialog after Sell (nothing changed on it) still counts as Sell
+        // not working.
+        let mut b = real_brain(Settings::default());
+        let intents: Vec<_> = (0..4u64)
+            .map(|n| {
+                let now = t0 + Duration::from_secs(6 * n);
+                let intent = act(&mut b, &first, now).1;
+                b.decide(&first, now + Duration::from_secs(1));
+                intent
+            })
+            .collect();
+        assert_eq!(
+            intents,
+            [Intent::Sell, Intent::Sell, Intent::Sell, Intent::Refuse]
+        );
+    }
+
+    #[test]
     fn a_collect_that_only_opens_a_popup_is_left_alone() {
         // E.g. a finished craft that can't be collected: tapping "Ready" brings up a popup with
         // an X, and closing it shows the same "Ready" again.

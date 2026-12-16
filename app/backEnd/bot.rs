@@ -2868,6 +2868,8 @@ struct Try {
     /// The build it pays for (an `Upgrade`, `Expand` or `BuySlot` click): its gold counts as
     /// spent once it went through.
     spend: Option<Spend>,
+    /// The card over the counter when it was decided on (see [`Reading::sale_card`]).
+    card: Option<[[u8; 3]; vision::SALE_CARD_CELLS]>,
 }
 
 impl Try {
@@ -2877,6 +2879,16 @@ impl Try {
         let lit = r.button(Button::Surcharge).is_some() || r.button(Button::Discount).is_some();
         self.intent == Intent::Sell
             && (matches!((self.gold, r.gold), (Some(a), Some(b)) if b > a) || (self.priced && lit))
+    }
+
+    /// A Sell that went through though a customer's dialog still shows: the dialog, settled,
+    /// is another customer's (their card differs). With gold in the tens of millions a sale
+    /// often doesn't change it as shown, and a sale at the asking price greys out no price
+    /// button: live, three sales to a queue in a row passed for Sell not working, and the
+    /// next customer was turned away.
+    fn other_customer(&self, r: &Reading) -> bool {
+        self.intent == Intent::Sell
+            && matches!((&self.card, &r.sale_card), (Some(a), Some(b)) if vision::other_card(a, b))
     }
 }
 
@@ -3924,9 +3936,10 @@ impl Brain {
         };
         let since = *a.since.get_or_insert(now);
         let late = now.duration_since(since) >= OUTCOME_WAIT;
-        if !r.selling() || a.paid(r) {
-            // The dialog went away (a sale, or a popup over it), or the gold went up. The next
-            // customer's dialog may open right after, without the shop in between.
+        if !r.selling() || a.paid(r) || a.other_customer(r) {
+            // The dialog went away (a sale, or a popup over it), the gold went up, or the
+            // dialog is the next customer's. It may open right after, without the shop in
+            // between.
             a.gone = true;
         }
         // A trade slot bought: "Trade Slot Purchase" closes onto the market it was opened from,
@@ -4163,6 +4176,7 @@ impl Brain {
                     _ => None,
                 },
                 spend: self.spending,
+                card: r.sale_card,
             }),
             Action::Wait(_) => None,
         };
@@ -7502,6 +7516,10 @@ pub mod vision {
         pub trade_unread: bool,
         /// In the shop: how many finished crafts ("Ready" labels) its crafting slots show.
         pub crafts_ready: u32,
+        /// In a customer's dialog: a coarse picture of the card over the counter (the item they
+        /// want, how many are in stock, its price), to tell one customer's dialog from the next
+        /// one's (see [`SALE_CARD_CELLS`]).
+        pub sale_card: Option<[[u8; 3]; SALE_CARD_CELLS]>,
         /// Everything recognized, labelled, for the GUI's live view.
         pub seen: Vec<(String, Rect)>,
     }
@@ -8970,6 +8988,9 @@ pub mod vision {
             r.shop_level = level.into_inner().flatten();
             r.gold = gold.into_inner().flatten();
             r.gems = gems.into_inner().flatten();
+            if r.selling() {
+                r.sale_card = Some(sale_card(c));
+            }
             if let Some(badge) = craft_badge(c, &r).filter(|_| r.shop) {
                 r.craft_slot_free = true;
                 // (Its yellow is a ring around the white number.)
@@ -10003,6 +10024,55 @@ pub mod vision {
             .filter(|&(x, y)| title(img.get(x, y)))
             .count();
         lit * 100 >= (area.w * area.h) as usize * 8
+    }
+
+    /// Cells (columns x rows) of [`Reading::sale_card`].
+    const SALE_CARD_COLS: u32 = 10;
+    pub const SALE_CARD_CELLS: usize = 50;
+
+    /// [`Reading::sale_card`]: the average colour of each cell inside the card, where the dialog
+    /// puts it (work space, the same at either HUD size). Only the card: it is opaque, while
+    /// the "wants to buy" line above it shows the shop through.
+    fn sale_card(c: &Canvas) -> [[u8; 3]; SALE_CARD_CELLS] {
+        let (w, h) = c.size();
+        let area = Rect::new(250, 60, 100, 40).clamp(w, h);
+        let img = c.image();
+        let rows = SALE_CARD_CELLS as u32 / SALE_CARD_COLS;
+        let mut card = [[0u8; 3]; SALE_CARD_CELLS];
+        for (i, cell) in card.iter_mut().enumerate() {
+            let (col, row) = (i as u32 % SALE_CARD_COLS, i as u32 / SALE_CARD_COLS);
+            let (x0, x1) = (
+                area.x + col * area.w / SALE_CARD_COLS,
+                area.x + (col + 1) * area.w / SALE_CARD_COLS,
+            );
+            let (y0, y1) = (
+                area.y + row * area.h / rows,
+                area.y + (row + 1) * area.h / rows,
+            );
+            let mut sum = [0u32; 3];
+            let mut n = 0;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let p = img.get(x, y);
+                    (0..3).for_each(|k| sum[k] += u32::from(p[k]));
+                    n += 1;
+                }
+            }
+            if n > 0 {
+                *cell = sum.map(|s| (s / n) as u8);
+            }
+        }
+        card
+    }
+
+    /// Whether two [`Reading::sale_card`]s show different customers: enough of their cells
+    /// differ (another item, or another price).
+    pub fn other_card(a: &[[u8; 3]; SALE_CARD_CELLS], b: &[[u8; 3]; SALE_CARD_CELLS]) -> bool {
+        a.iter()
+            .zip(b)
+            .filter(|(p, q)| (0..3).any(|k| p[k].abs_diff(q[k]) > 40))
+            .count()
+            >= 3
     }
 
     /// A red "!" badge where Craft's count goes (see [`Reading::craft_notice`]): a blob of
