@@ -6934,6 +6934,106 @@ missing_requirements_960x540 1.6 |
     }
 
     #[test]
+    fn ten_minutes_without_a_click_restarts_the_game() {
+        use coinkeeper::bot::{IDLE_LOOK_GAP, IDLE_RESTART_AFTER, NoClicks};
+        assert_eq!(IDLE_RESTART_AFTER, Duration::from_secs(10 * 60));
+        let on = Settings::default();
+        assert!(on.stuck_restart_secs > 0);
+        let shop = Reading {
+            size: (960, 540),
+            shop: true,
+            ..Reading::default()
+        };
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        // Looking at the game every 10 s from `from` up to `to` s, as the bot loop does: due
+        // at the last look?
+        let watch = |idle: &mut NoClicks, from: u64, to: u64, s_: &Settings, r: &Reading| {
+            let mut due = false;
+            for n in (from..=to).step_by(10) {
+                due = idle.due(s(n), s_, Some(r));
+            }
+            due
+        };
+        let mut idle = NoClicks::new(t0);
+        assert!(!watch(&mut idle, 0, 590, &on, &shop));
+        assert!(watch(&mut idle, 600, 600, &on, &shop));
+        assert!(watch(&mut idle, 610, 3_600, &on, &shop));
+        // A click (or time the bot couldn't click) starts the count over.
+        idle.reset(s(3_600));
+        assert!(!watch(&mut idle, 3_610, 4_190, &on, &shop));
+        assert!(watch(&mut idle, 4_200, 4_200, &on, &shop));
+
+        // "Restart the game if stuck" set to 0: never.
+        let off = Settings {
+            stuck_restart_secs: 0,
+            ..Settings::default()
+        };
+        let mut idle = NoClicks::new(t0);
+        assert!(!watch(&mut idle, 0, 7_200, &off, &shop));
+
+        // The bot not looking for a while (the PC asleep) is no idle time: the count starts
+        // over at the first look after.
+        let mut idle = NoClicks::new(t0);
+        assert!(!watch(&mut idle, 0, 300, &on, &shop));
+        let back = 300 + IDLE_LOOK_GAP.as_secs() + 3_600;
+        assert!(!watch(&mut idle, back, back + 590, &on, &shop));
+        assert!(watch(&mut idle, back + 600, back + 600, &on, &shop));
+        // Nor is the time before the first look.
+        let mut idle = NoClicks::new(t0);
+        assert!(idle.due(s(700), &on, Some(&shop)));
+    }
+
+    #[test]
+    fn waiting_on_a_game_setting_is_no_idle_time() {
+        use coinkeeper::bot::{IDLE_LOOK_GAP, NoClicks};
+        let on = Settings::default();
+        let shop = Reading {
+            size: (960, 540),
+            shop: true,
+            ..Reading::default()
+        };
+        assert!(!shop.needs_setting());
+        // A HUD set bigger than the bot reads, or a portrait window: only the player can fix
+        // those, and restarting the game wouldn't.
+        let big = Reading {
+            hud_too_big: true,
+            ..shop.clone()
+        };
+        assert!(big.needs_setting());
+        let tall = Reading {
+            size: (540, 960),
+            ..Reading::default()
+        };
+        assert!(tall.too_tall() && tall.needs_setting());
+
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        for wait in [&big, &tall] {
+            // An hour waiting on the setting, looking every 10 s: no restart.
+            let mut idle = NoClicks::new(t0);
+            for n in (0..=3_600).step_by(10) {
+                assert!(!idle.due(s(n), &on, Some(wait)), "{n} s");
+            }
+            // Fixed: ten minutes from then on.
+            for n in (3_610..4_200).step_by(10) {
+                assert!(!idle.due(s(n), &on, Some(&shop)), "{n} s");
+            }
+            assert!(idle.due(s(4_200), &on, Some(&shop)));
+            // Waiting on the setting, then the PC asleep for an hour: the first look after
+            // (last having read the setting screen) restarts nothing.
+            let mut idle = NoClicks::new(t0);
+            assert!(!idle.due(s(10), &on, Some(wait)));
+            assert!(!idle.due(s(3_610), &on, Some(wait)));
+            // ... even with looks closer together than a sleep would leave.
+            let mut idle = NoClicks::new(t0);
+            for n in (0..=3_600).step_by(IDLE_LOOK_GAP.as_secs() as usize / 2) {
+                assert!(!idle.due(s(n), &on, Some(wait)), "{n} s");
+            }
+        }
+    }
+
+    #[test]
     fn a_build_is_paid_for_only_if_a_fresh_frame_reads_the_same() {
         use coinkeeper::bot::{Recheck, Spend};
         use coinkeeper::types::BuildTask;

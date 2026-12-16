@@ -1987,7 +1987,8 @@ impl App {
                 setting_row(
                     ui,
                     "Restart the game if stuck for",
-                    "If the screen doesn't change for this long, restart Shop Titans. 0 = never.",
+                    "If the screen doesn't change for this long, restart Shop Titans. It's also \
+                     restarted when the bot hasn't clicked anything for 10 minutes. 0 = never.",
                     |ui| {
                         ui.add(
                             egui::DragValue::new(&mut s.stuck_restart_secs)

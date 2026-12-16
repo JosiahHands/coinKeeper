@@ -743,6 +743,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
             .map_or(0x9e37_79b9, |d| d.as_nanos() as u64),
     );
     let mut stuck = Stuck::new(&settings);
+    let mut idle = NoClicks::new(Instant::now());
     let mut capture_errors = 0;
     let mut last: Option<(Thumb, Reading)> = None;
     // When the buttons on screen last moved or changed, and since when they have kept doing so
@@ -794,6 +795,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                             // The picture went unwatched meanwhile: start the frozen-screen
                             // clock and the click tracking over.
                             stuck = Stuck::new(&settings);
+                            idle.reset(Instant::now());
                             (pending, last) = (None, None);
                         }
                     }
@@ -825,6 +827,8 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                     "Switching to {} mode",
                     settings.mode.name()
                 )));
+                // (Clicking waits for the window: no idle time.)
+                idle.reset(Instant::now());
                 ctl.sleep(poll_every(&settings));
                 continue;
             }
@@ -838,6 +842,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
             // Time spent paused isn't time the game was stuck or unrecognized: start those
             // clocks over, so resuming never restarts a healthy game.
             stuck = Stuck::new(&settings);
+            idle.reset(Instant::now());
             brain.paused();
             circles = Circles::new();
             ctl.sleep(Duration::from_millis(250));
@@ -864,6 +869,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                     }
                     screen = connect(game, ctl)?;
                     (capture_errors, pending, last) = (0, None, None);
+                    idle.reset(Instant::now());
                 } else {
                     ctl.sleep(poll_every(&settings));
                 }
@@ -899,6 +905,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                 }
                 // (Waiting on the player is no frozen game to restart once the window goes.)
                 stuck = Stuck::new(&settings);
+                idle.reset(Instant::now());
                 std::thread::sleep(Duration::from_secs(2));
                 continue;
             }
@@ -913,6 +920,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
             game.close().map_err(BotStatus::Error)?;
             screen = connect(game, ctl)?;
             stuck = Stuck::new(&settings);
+            idle.reset(Instant::now());
             circles = Circles::new();
             brain.restarted(Instant::now());
             (pending, last) = (None, None);
@@ -920,7 +928,9 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
         }
         purchase_closes.waiting = false;
         let circling = circles.going(seen_at, &settings, brain.routine_clicks());
-        let due = circling || stuck.frozen(&thumb, seen_at) || brain.wants_restart(seen_at);
+        let stuck_now = stuck.frozen(&thumb, seen_at) || brain.wants_restart(seen_at);
+        let idling = idle.due(seen_at, &settings, last.as_ref().map(|(_, r)| r));
+        let due = circling || stuck_now || idling;
         let restart = due
             && match restarts.allow(&thumb, seen_at) {
                 Ok(()) => true,
@@ -937,8 +947,8 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
             };
         if restart {
             // Nothing on screen has moved (or made sense) for a long time, or the bot keeps
-            // clicking without getting anywhere: close the game and start it again (connect()
-            // relaunches it once it's gone).
+            // clicking without getting anywhere, or hasn't clicked at all for a long time:
+            // close the game and start it again (connect() relaunches it once it's gone).
             ctl.set(BotStatus::Running("Restarting the game".into()));
             if circling {
                 ctl.log(format!(
@@ -947,6 +957,12 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                     seen_at.duration_since(circles.since).as_secs() / 60
                 ));
                 ctl.record_screen(&frame, "circles");
+            } else if !stuck_now {
+                ctl.log(format!(
+                    "No click in {} min (the bot only waited); restarting the game",
+                    IDLE_RESTART_AFTER.as_secs() / 60
+                ));
+                ctl.record_screen(&frame, "idle");
             } else {
                 ctl.log("The game looks stuck; restarting it");
                 ctl.record_screen(&frame, "stuck");
@@ -954,6 +970,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
             game.close().map_err(BotStatus::Error)?;
             screen = connect(game, ctl)?;
             stuck = Stuck::new(&settings);
+            idle.reset(Instant::now());
             circles = Circles::new();
             brain.restarted(Instant::now());
             (pending, last) = (None, None);
@@ -1191,6 +1208,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                         ctl.stats(|s| s.clicks += 1);
                         circles.clicks += 1;
                         last_click = Some(now);
+                        idle.reset(now);
                         let at_frac = (
                             x as f32 / frame.width.max(1) as f32,
                             y as f32 / frame.height.max(1) as f32,
@@ -1208,11 +1226,13 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                         });
                     }
                     Err(Press::Failed(e)) if e == screen::USER_ACTIVE_ERR => {
+                        idle.reset(Instant::now());
                         brain.click_failed();
                         ctl.set(BotStatus::PausedForUser);
                     }
                     // Background mode: the user is moving the mouse; the next frame tries again.
                     Err(Press::Failed(e)) if e == screen::USER_BUSY_ERR => {
+                        idle.reset(Instant::now());
                         brain.click_failed();
                         ctl.set(BotStatus::Running(e));
                     }
@@ -1222,6 +1242,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                         // is then refused): keep watching, try again a little later.
                         ctl.set(BotStatus::Running(format!("Click failed: {e}; retrying")));
                         ctl.sleep(CLICK_RETRY);
+                        idle.reset(Instant::now());
                     }
                 }
             }
@@ -1355,6 +1376,50 @@ impl Circles {
         settings.stuck_restart_secs > 0
             && self.clicks.saturating_sub(routine) >= CIRCLE_CLICKS
             && now.duration_since(self.since) >= CIRCLE_TIME
+    }
+}
+
+/// How long since the bot last sent a click. Past [`IDLE_RESTART_AFTER`] without one, the
+/// game is restarted (only when the "restart the game" setting is on), as for a frozen game:
+/// a game that animates (so isn't frozen) and shows something the bot only waits on would
+/// otherwise keep it idle for good. Time the bot can't click doesn't count: paused while the
+/// user has the PC, a Steam window up (the caller starts over then), a game setting only the
+/// player can change, or the bot not looking at all for [`IDLE_LOOK_GAP`] (the PC asleep).
+pub struct NoClicks {
+    since: Instant,
+    /// The last look at the game (see [`NoClicks::due`]).
+    looked: Option<Instant>,
+}
+
+pub const IDLE_RESTART_AFTER: Duration = Duration::from_secs(10 * 60);
+/// Looks at the game this far apart mean the bot wasn't running in between.
+pub const IDLE_LOOK_GAP: Duration = Duration::from_secs(60);
+
+impl NoClicks {
+    pub fn new(now: Instant) -> Self {
+        Self {
+            since: now,
+            looked: None,
+        }
+    }
+
+    /// A click was sent, or the bot couldn't click: count from `now`.
+    pub fn reset(&mut self, now: Instant) {
+        self.since = now;
+    }
+
+    /// The bot looks at the game at `now`, last having read `last` (if anything): idle long
+    /// enough for a restart?
+    pub fn due(&mut self, now: Instant, settings: &Settings, last: Option<&Reading>) -> bool {
+        let away = self
+            .looked
+            .is_some_and(|t| now.saturating_duration_since(t) >= IDLE_LOOK_GAP);
+        self.looked = Some(now);
+        if away || last.is_some_and(Reading::needs_setting) {
+            self.since = now;
+        }
+        settings.stuck_restart_secs > 0
+            && now.saturating_duration_since(self.since) >= IDLE_RESTART_AFTER
     }
 }
 
@@ -4228,7 +4293,7 @@ impl Brain {
         };
 
         // 0. The game lays itself out differently in tall (portrait) windows; don't guess there.
-        if r.size.1 * 4 > r.size.0 * 5 {
+        if r.too_tall() {
             return Action::Wait(
                 "The game window is too tall and narrow; make it landscape (e.g. 1600x900)".into(),
             );
@@ -7604,6 +7669,18 @@ pub mod vision {
             self.button(Button::Sell).is_some()
                 || self.button(Button::Refuse).is_some()
                 || self.button(Button::Accept).is_some()
+        }
+
+        /// The game window is too tall and narrow to read (the game lays itself out
+        /// differently in portrait windows).
+        pub fn too_tall(&self) -> bool {
+            self.size.1 * 4 > self.size.0 * 5
+        }
+
+        /// The bot can't play until the player changes something (the window's shape, the
+        /// game's HUD size), and only waits: restarting the game wouldn't help.
+        pub fn needs_setting(&self) -> bool {
+            self.too_tall() || self.hud_too_big
         }
 
         /// Something on screen is known (a screen, a button, a dialog, the tutorial).
