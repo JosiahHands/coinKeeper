@@ -2868,8 +2868,6 @@ struct Try {
     /// The build it pays for (an `Upgrade`, `Expand` or `BuySlot` click): its gold counts as
     /// spent once it went through.
     spend: Option<Spend>,
-    /// The card over the counter when it was decided on (see [`Reading::sale_card`]).
-    card: Option<[[u8; 3]; vision::SALE_CARD_CELLS]>,
 }
 
 impl Try {
@@ -2879,16 +2877,6 @@ impl Try {
         let lit = r.button(Button::Surcharge).is_some() || r.button(Button::Discount).is_some();
         self.intent == Intent::Sell
             && (matches!((self.gold, r.gold), (Some(a), Some(b)) if b > a) || (self.priced && lit))
-    }
-
-    /// A Sell that went through though a customer's dialog still shows: the dialog, settled,
-    /// is another customer's (their card differs). With gold in the tens of millions a sale
-    /// often doesn't change it as shown, and a sale at the asking price greys out no price
-    /// button: live, three sales to a queue in a row passed for Sell not working, and the
-    /// next customer was turned away.
-    fn other_customer(&self, r: &Reading) -> bool {
-        self.intent == Intent::Sell
-            && matches!((&self.card, &r.sale_card), (Some(a), Some(b)) if vision::other_card(a, b))
     }
 }
 
@@ -2963,6 +2951,9 @@ pub struct Brain {
     unsellable: bool,
     /// Sell or Accept presses the game reacted to since the shop last showed.
     sale_tries: u32,
+    /// The card over the counter when the last Sell was decided on (see
+    /// [`Reading::sale_card`]).
+    sell_card: Option<vision::CardCrop>,
     /// Surcharge or Discount didn't change the open dialog's price: just Sell.
     plain_price: bool,
     /// Building (see [`Brain::build`]): the look under way, not before these, spots on the
@@ -3142,6 +3133,7 @@ impl Brain {
             blocked: Vec::new(),
             unsellable: false,
             sale_tries: 0,
+            sell_card: None,
             plain_price: false,
             build: None,
             upgrade_next: None,
@@ -3922,6 +3914,16 @@ impl Brain {
         }
     }
 
+    /// A Sell (`a`) that went through though a customer's dialog still shows: the dialog,
+    /// settled, is another customer's (its card differs). With gold in the tens of millions a
+    /// sale often doesn't change it as shown, and a sale at the asking price greys out no
+    /// price button: live, three sales to a queue in a row passed for Sell not working, and
+    /// the next customer was turned away.
+    fn other_customer(&self, a: &Try, r: &Reading) -> bool {
+        a.intent == Intent::Sell
+            && matches!((&self.sell_card, &r.sale_card), (Some(x), Some(y)) if vision::other_card(x, y))
+    }
+
     /// Look at the screen after a click meant to get something done (see [`Intent::finishes`]):
     /// did it? A popup that wasn't there before (a new close button, the customer's dialog
     /// gone) means the game said no: the sale or collect didn't happen. Otherwise it counts
@@ -3936,7 +3938,7 @@ impl Brain {
         };
         let since = *a.since.get_or_insert(now);
         let late = now.duration_since(since) >= OUTCOME_WAIT;
-        if !r.selling() || a.paid(r) || a.other_customer(r) {
+        if !r.selling() || a.paid(r) || self.other_customer(&a, r) {
             // The dialog went away (a sale, or a popup over it), the gold went up, or the
             // dialog is the next customer's. It may open right after, without the shop in
             // between.
@@ -4176,10 +4178,12 @@ impl Brain {
                     _ => None,
                 },
                 spend: self.spending,
-                card: r.sale_card,
             }),
             Action::Wait(_) => None,
         };
+        if self.decided.is_some_and(|d| d.intent == Intent::Sell) {
+            self.sell_card = r.sale_card.clone();
+        }
         action
     }
 
@@ -7516,10 +7520,10 @@ pub mod vision {
         pub trade_unread: bool,
         /// In the shop: how many finished crafts ("Ready" labels) its crafting slots show.
         pub crafts_ready: u32,
-        /// In a customer's dialog: a coarse picture of the card over the counter (the item they
+        /// In a customer's dialog: the card over the counter (the item they
         /// want, how many are in stock, its price), to tell one customer's dialog from the next
-        /// one's (see [`SALE_CARD_CELLS`]).
-        pub sale_card: Option<[[u8; 3]; SALE_CARD_CELLS]>,
+        /// one's (see [`other_card`]).
+        pub sale_card: Option<CardCrop>,
         /// Everything recognized, labelled, for the GUI's live view.
         pub seen: Vec<(String, Rect)>,
     }
@@ -8989,7 +8993,7 @@ pub mod vision {
             r.gold = gold.into_inner().flatten();
             r.gems = gems.into_inner().flatten();
             if r.selling() {
-                r.sale_card = Some(sale_card(c));
+                r.sale_card = sale_card(c);
             }
             if let Some(badge) = craft_badge(c, &r).filter(|_| r.shop) {
                 r.craft_slot_free = true;
@@ -10026,54 +10030,146 @@ pub mod vision {
         lit * 100 >= (area.w * area.h) as usize * 8
     }
 
-    /// Cells (columns x rows) of [`Reading::sale_card`].
-    const SALE_CARD_COLS: u32 = 10;
-    pub const SALE_CARD_CELLS: usize = 50;
+    /// The card over the counter in a customer's dialog, as its pixels at the frame's own
+    /// resolution (its digits are a few pixels wide in work space).
+    #[derive(Clone, Debug, Default, PartialEq)]
+    pub struct CardCrop {
+        pub w: u32,
+        pub h: u32,
+        pub px: Vec<[u8; 3]>,
+        /// How far (pixels, either way) to look for the best overlay of two crops: a few
+        /// work-space pixels at the frame's resolution.
+        pub shift: i32,
+    }
 
-    /// [`Reading::sale_card`]: the average colour of each cell inside the card, where the dialog
-    /// puts it (work space, the same at either HUD size). Only the card: it is opaque, while
-    /// the "wants to buy" line above it shows the shop through.
-    fn sale_card(c: &Canvas) -> [[u8; 3]; SALE_CARD_CELLS] {
+    impl CardCrop {
+        fn get(&self, x: i32, y: i32) -> Option<[u8; 3]> {
+            (x >= 0 && y >= 0 && (x as u32) < self.w && (y as u32) < self.h)
+                .then(|| self.px[(y as u32 * self.w + x as u32) as usize])
+        }
+    }
+
+    /// The cream face of the card over the counter in a customer's dialog.
+    fn card_cream([r, g, b]: [u8; 3]) -> bool {
+        r >= 225 && g >= 212 && b >= 175 && r >= g && g >= b && (8..=70).contains(&(r - b))
+    }
+
+    /// Where the card over the counter is in a customer's dialog: the tallest band of rows in
+    /// the upper middle of the screen that are cream enough, and its columns cream over a
+    /// third of that band at least. It sits over the counter, wherever the camera puts it;
+    /// none at all (`None`) if nothing card-sized is cream there (a customer's bubble is
+    /// smaller; a gift's card is yellow).
+    pub fn card_box(c: &Canvas) -> Option<Rect> {
         let (w, h) = c.size();
-        let area = Rect::new(250, 60, 100, 40).clamp(w, h);
         let img = c.image();
-        let rows = SALE_CARD_CELLS as u32 / SALE_CARD_COLS;
-        let mut card = [[0u8; 3]; SALE_CARD_CELLS];
-        for (i, cell) in card.iter_mut().enumerate() {
-            let (col, row) = (i as u32 % SALE_CARD_COLS, i as u32 / SALE_CARD_COLS);
-            let (x0, x1) = (
-                area.x + col * area.w / SALE_CARD_COLS,
-                area.x + (col + 1) * area.w / SALE_CARD_COLS,
-            );
-            let (y0, y1) = (
-                area.y + row * area.h / rows,
-                area.y + (row + 1) * area.h / rows,
-            );
-            let mut sum = [0u32; 3];
-            let mut n = 0;
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    let p = img.get(x, y);
-                    (0..3).for_each(|k| sum[k] += u32::from(p[k]));
-                    n += 1;
+        let (x0, x1, y1) = (w / 5, 4 * w / 5, h / 2);
+        let need = (w / 25).max(1);
+        let mut best = (0, 0);
+        let (mut start, mut last, mut gap) = (None::<u32>, 0, 0);
+        for y in 0..y1 {
+            let n = (x0..x1).filter(|&x| card_cream(img.get(x, y))).count() as u32;
+            if n >= need {
+                start.get_or_insert(y);
+                last = y;
+                gap = 0;
+            } else if let Some(s) = start {
+                gap += 1;
+                // (A row of text or the icon may leave a line or two short.)
+                if gap > 2 {
+                    if last + 1 - s > best.1 - best.0 {
+                        best = (s, last + 1);
+                    }
+                    start = None;
                 }
             }
-            if n > 0 {
-                *cell = sum.map(|s| (s / n) as u8);
-            }
         }
-        card
+        if let Some(s) = start
+            && last + 1 - s > best.1 - best.0
+        {
+            best = (s, last + 1);
+        }
+        let (top, bottom) = best;
+        let tall = bottom - top;
+        if tall < h / 9 {
+            return None;
+        }
+        let cols: Vec<u32> = (x0..x1)
+            .filter(|&x| {
+                (top..bottom).filter(|&y| card_cream(img.get(x, y))).count() as u32 * 3 >= tall
+            })
+            .collect();
+        let (&left, &right) = (cols.first()?, cols.last()?);
+        let wide = right + 1 - left;
+        (wide >= w / 7 && wide <= 3 * w / 5).then(|| Rect::new(left, top, wide, tall))
     }
 
-    /// Whether two [`Reading::sale_card`]s show different customers: enough of their cells
-    /// differ (another item, or another price).
-    pub fn other_card(a: &[[u8; 3]; SALE_CARD_CELLS], b: &[[u8; 3]; SALE_CARD_CELLS]) -> bool {
-        a.iter()
-            .zip(b)
-            .filter(|(p, q)| (0..3).any(|k| p[k].abs_diff(q[k]) > 40))
-            .count()
-            >= 3
+    /// [`Reading::sale_card`] of the screen: the card over the counter, if one shows.
+    pub fn sale_card(c: &Canvas) -> Option<CardCrop> {
+        let r = c.to_orig(card_box(c)?).clamp(c.orig.w, c.orig.h);
+        let px = (r.y..r.y + r.h)
+            .flat_map(|y| (r.x..r.x + r.w).map(move |x| (x, y)))
+            .map(|(x, y)| c.orig.get(x, y))
+            .collect();
+        let scale = c.orig.w as f32 / c.work.w.max(1) as f32;
+        Some(CardCrop {
+            w: r.w,
+            h: r.h,
+            px,
+            shift: (CARD_SHIFT as f32 * scale).ceil() as i32,
+        })
     }
+
+    /// How many pixels of card `a` (inside a margin) find nothing like them in card `b`, laid
+    /// over each other as well as they go (shifted up to [`CARD_SHIFT`] either way): a pixel
+    /// finds its like within a pixel of where it lands, close in every channel. So the same
+    /// card a little off (the dialog read a pixel or two elsewhere, scaled from another
+    /// window position) misses next to nothing, while another item, price or stock count
+    /// misses where they differ.
+    pub fn card_misses(a: &CardCrop, b: &CardCrop) -> u32 {
+        const MARGIN: i32 = 5;
+        let like = |p: [u8; 3], q: [u8; 3]| (0..3).all(|k| p[k].abs_diff(q[k]) <= 50);
+        let mut best = u32::MAX;
+        for dy in -CARD_SHIFT..=CARD_SHIFT {
+            for dx in -CARD_SHIFT..=CARD_SHIFT {
+                let mut misses = 0;
+                'px: for y in MARGIN..a.h as i32 - MARGIN {
+                    for x in MARGIN..a.w as i32 - MARGIN {
+                        let p = a.px[(y as u32 * a.w + x as u32) as usize];
+                        let found = (-1..=1).any(|ny| {
+                            (-1..=1).any(|nx| {
+                                b.get(x + dx + nx, y + dy + ny).is_some_and(|q| like(p, q))
+                            })
+                        });
+                        if !found {
+                            misses += 1;
+                            if misses >= best {
+                                break 'px;
+                            }
+                        }
+                    }
+                }
+                best = best.min(misses);
+            }
+        }
+        best
+    }
+
+    /// [`card_misses`]'s shift either way, in work-space pixels.
+    const CARD_SHIFT: i32 = 4;
+
+    /// Whether two [`Reading::sale_card`]s are different customers' cards: another item, stock
+    /// count or price. A card far from the other's size is another (a card is the same size
+    /// for as long as the window is).
+    pub fn other_card(a: &CardCrop, b: &CardCrop) -> bool {
+        a.w.abs_diff(b.w) > 2 * CARD_SHIFT as u32
+            || a.h.abs_diff(b.h) > 2 * CARD_SHIFT as u32
+            || card_misses(a, b).max(card_misses(b, a)) >= CARD_MISSES
+    }
+
+    /// [`other_card`]'s threshold: pixels of one card found nowhere near in the other. The same
+    /// card, read again (moved whole pixels, or the light changed), misses none; one more or
+    /// fewer in stock, or another digit in the price, a hundred or so (a frame 960 wide).
+    const CARD_MISSES: u32 = 30;
 
     /// A red "!" badge where Craft's count goes (see [`Reading::craft_notice`]): a blob of
     /// badge red, badge-sized, round about (the red of the button's own art is not there).

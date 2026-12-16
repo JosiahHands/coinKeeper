@@ -2765,31 +2765,107 @@ mod bot {
         );
     }
 
+    /// `img` moved `dx`, `dy` whole pixels (the edge it leaves repeated).
+    fn moved(img: &Image, dx: i32, dy: i32) -> Image {
+        let mut o = img.clone();
+        for y in 0..img.h as i32 {
+            for x in 0..img.w as i32 {
+                let (sx, sy) = (
+                    (x - dx).clamp(0, img.w as i32 - 1),
+                    (y - dy).clamp(0, img.h as i32 - 1),
+                );
+                o.px[(y as u32 * img.w + x as u32) as usize] =
+                    img.px[(sy as u32 * img.w + sx as u32) as usize];
+            }
+        }
+        o
+    }
+
+    /// The Gambeson card of `sell_gambeson_big_hud_960x540` as the next customer wanting one
+    /// too would show it: one fewer in stock (its stock count's digit gone dark like its
+    /// ring), or another price (its "290" made "292").
+    fn gambeson_for_the_next_customer(price: bool) -> Image {
+        let mut img = fixture("sell_gambeson_big_hud_960x540");
+        let at = |x: u32, y: u32| (y * 960 + x) as usize;
+        for y in 126..156 {
+            for x in 0..15 {
+                if price {
+                    img.px[at(541 + x, y)] = img.px[at(510 + x, y)];
+                }
+            }
+        }
+        if !price {
+            let ring = img.px[at(400, 100)];
+            for y in 102..115 {
+                for x in 406..416 {
+                    img.px[at(x, y)] = ring;
+                }
+            }
+        }
+        img
+    }
+
     #[test]
     fn tells_one_customers_dialog_from_the_next_ones() {
         // The card over the counter (the item, how many in stock, its price) is each
-        // customer's own.
-        let hero = read("sell_hero_960x540.png");
-        let knife = read("sell_1280x673.png");
-        let gambeson = big("sell_gambeson_big_hud_960x540");
-        let cards: Vec<_> = [&hero, &knife, &gambeson]
-            .iter()
-            .map(|r| r.sale_card.expect("a card"))
-            .collect();
+        // customer's own. Found on its cream face wherever the counter is, at either HUD size.
+        let large = |img: Image| vision::sale_card(&Canvas::with_hud(img, vision::HUD_SIZES[1]));
+        let gambeson_img = fixture("sell_gambeson_big_hud_960x540");
+        let gambeson = large(gambeson_img.clone()).expect("a card");
+        let cards = [
+            read("sell_1280x673.png").sale_card,
+            read("sell_discounted_1280x673.png").sale_card,
+            read("sell_out_of_stock_1280x673.png").sale_card,
+            Some(gambeson.clone()),
+            big("sell_arrows_big_hud_960x540").sale_card,
+        ]
+        .map(|c| c.expect("a card"));
+        for c in &cards {
+            let cream =
+                c.px.iter()
+                    .filter(|p| p[0] >= 225 && p[1] >= 212 && p[2] >= 175)
+                    .count();
+            assert!(cream * 2 >= c.px.len(), "{}x{}: {cream} cream", c.w, c.h);
+        }
+        // Another item, or the same knife at another price (Discount): another card.
         for (i, a) in cards.iter().enumerate() {
             assert!(!vision::other_card(a, a), "{i}");
             for (j, b) in cards.iter().enumerate().skip(i + 1) {
                 assert!(vision::other_card(a, b), "{i} {j}");
             }
         }
-        // The same card a little lighter or darker (the shop's light changing): the same.
-        for card in &cards {
-            let lighter = card.map(|p| p.map(|c| c.saturating_add(15)));
-            let darker = card.map(|p| p.map(|c| c.saturating_sub(15)));
-            assert!(!vision::other_card(card, &lighter));
-            assert!(!vision::other_card(card, &darker));
+        // The same card read again: a few whole pixels off, in another light, or with the shop
+        // behind the dialog changed (here painted over outside the card): the same customer.
+        let mut painted = gambeson_img.clone();
+        for y in 0..540 {
+            for x in 0..960 {
+                if !(380..580).contains(&x) || !(85..180).contains(&y) {
+                    painted.px[(y * 960 + x) as usize] = [90, 60, 40];
+                }
+            }
         }
-        // No dialog, no card.
+        let mut lighter = gambeson_img.clone();
+        lighter
+            .px
+            .iter_mut()
+            .for_each(|p| *p = p.map(|c| c.saturating_add(12)));
+        for (what, img) in [
+            ("moved", moved(&gambeson_img, 3, -2)),
+            ("moved back", moved(&gambeson_img, -5, 4)),
+            ("lighter", lighter),
+            ("painted", painted),
+        ] {
+            let again = large(img).expect(what);
+            assert!(!vision::other_card(&gambeson, &again), "{what}");
+        }
+        // The next customer wanting a Gambeson too: one fewer in stock, or another price.
+        for price in [false, true] {
+            let next = large(gambeson_for_the_next_customer(price)).expect("a card");
+            assert!(vision::other_card(&gambeson, &next), "price {price}");
+        }
+        // A gift's card is yellow (its dialog is judged as before), and no dialog has none.
+        assert!(read("gift_960x540.png").sale_card.is_none());
+        assert!(big("gift_offer_big_hud_960x540").sale_card.is_none());
         assert!(big("craft_slots_free_big_hud_960x540").sale_card.is_none());
     }
 
@@ -2798,20 +2874,25 @@ mod bot {
         // Live (v0.4.5, gold at 36M): each sale's dialog made way straight for the next
         // customer's, at the asking price (no price button greyed out) and the gold as shown
         // the same (36.87M). Three such sales in a row passed for Sell not working, and the
-        // next customer was turned away. The card over the counter tells the customers apart.
-        let mut first = big("sell_gambeson_big_hud_960x540");
-        // (Its price buttons greyed out, as after a price change or at low energy.)
-        first
-            .buttons
-            .retain(|(k, _)| matches!(k, Button::Sell | Button::Refuse));
-        let mut second = first.clone();
-        second.sale_card = read("sell_1280x673.png").sale_card;
+        // next customer was turned away. The card over the counter tells the customers apart,
+        // even ones wanting the same item: one fewer is in stock, or it is priced otherwise.
+        let asking = |img: Image| {
+            let mut r = Library::get().read(&Canvas::with_hud(img, vision::HUD_SIZES[1]));
+            // (Its price buttons greyed out, as after a price change or at low energy.)
+            r.buttons
+                .retain(|(k, _)| matches!(k, Button::Sell | Button::Refuse));
+            r
+        };
+        let queue = [
+            asking(fixture("sell_gambeson_big_hud_960x540")),
+            asking(gambeson_for_the_next_customer(false)),
+            asking(gambeson_for_the_next_customer(true)),
+        ];
         let mut b = real_brain(Settings::default());
         let t0 = Instant::now();
         for n in 0..6u64 {
             let now = t0 + Duration::from_secs(2 * n);
-            let dialog = if n % 2 == 0 { &first } else { &second };
-            let (_, intent) = act(&mut b, dialog, now);
+            let (_, intent) = act(&mut b, &queue[n as usize % 3], now);
             assert_eq!(intent, Intent::Sell, "customer {n}");
             if n > 0 {
                 assert_eq!(b.take_done(), Some(Intent::Sell), "customer {n}");
@@ -2820,12 +2901,13 @@ mod bot {
         assert!(b.take_notes().is_empty(), "{:?}", b.take_notes());
         // The same customer's dialog after Sell (nothing changed on it) still counts as Sell
         // not working.
+        let first = &queue[0];
         let mut b = real_brain(Settings::default());
         let intents: Vec<_> = (0..4u64)
             .map(|n| {
                 let now = t0 + Duration::from_secs(6 * n);
-                let intent = act(&mut b, &first, now).1;
-                b.decide(&first, now + Duration::from_secs(1));
+                let intent = act(&mut b, first, now).1;
+                b.decide(first, now + Duration::from_secs(1));
                 intent
             })
             .collect();
