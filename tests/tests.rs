@@ -2781,6 +2781,43 @@ mod bot {
         o
     }
 
+    /// `img` half a pixel off: each pixel the mean of itself and the one `dx`, `dy` before it.
+    fn half_off(img: &Image, dx: i32, dy: i32) -> Image {
+        let before = moved(img, dx, dy);
+        let mut o = img.clone();
+        for (p, q) in o.px.iter_mut().zip(&before.px) {
+            *p = [0, 1, 2].map(|k| ((u16::from(p[k]) + u16::from(q[k])) / 2) as u8);
+        }
+        o
+    }
+
+    /// `img` at half its size (each pixel the mean of four).
+    fn halved(img: &Image) -> Image {
+        let (w, h) = (img.w / 2, img.h / 2);
+        let px = (0..h)
+            .flat_map(|y| (0..w).map(move |x| (x, y)))
+            .map(|(x, y)| {
+                let p = |dx: u32, dy: u32| img.px[((2 * y + dy) * img.w + 2 * x + dx) as usize];
+                [0, 1, 2].map(|k| {
+                    let sum: u16 = [p(0, 0), p(1, 0), p(0, 1), p(1, 1)]
+                        .iter()
+                        .map(|q| u16::from(q[k]))
+                        .sum();
+                    (sum / 4) as u8
+                })
+            })
+            .collect();
+        Image { w, h, px }
+    }
+
+    /// `img` (960x540) in a 4:3 window: the same picture with 90 rows more above and below.
+    fn four_by_three(img: &Image) -> Image {
+        let mut px = vec![[40, 30, 20]; 960 * 90];
+        px.extend_from_slice(&img.px);
+        px.extend(std::iter::repeat_n([40, 30, 20], 960 * 90));
+        Image { w: 960, h: 720, px }
+    }
+
     /// The Gambeson card of `sell_gambeson_big_hud_960x540` as the next customer wanting one
     /// too would show it: one fewer in stock (its stock count's digit gone dark like its
     /// ring), or another price (its "290" made "292").
@@ -2850,6 +2887,7 @@ mod bot {
             .iter_mut()
             .for_each(|p| *p = p.map(|c| c.saturating_add(12)));
         for (what, img) in [
+            ("half a pixel off", half_off(&gambeson_img, 1, 1)),
             ("moved", moved(&gambeson_img, 3, -2)),
             ("moved back", moved(&gambeson_img, -5, 4)),
             ("lighter", lighter),
@@ -2862,6 +2900,17 @@ mod bot {
         for price in [false, true] {
             let next = large(gambeson_for_the_next_customer(price)).expect("a card");
             assert!(vision::other_card(&gambeson, &next), "price {price}");
+        }
+        // The same in a 4:3 window, and in a window half the size.
+        for (what, resize) in [
+            ("4:3", four_by_three as fn(&Image) -> Image),
+            ("half the size", halved),
+        ] {
+            let same = large(resize(&gambeson_img)).expect(what);
+            let again = large(resize(&half_off(&gambeson_img, 1, 0))).expect(what);
+            assert!(!vision::other_card(&same, &again), "{what}");
+            let next = large(resize(&gambeson_for_the_next_customer(false))).expect(what);
+            assert!(vision::other_card(&same, &next), "{what}");
         }
         // A gift's card is yellow (its dialog is judged as before), and no dialog has none.
         assert!(read("gift_960x540.png").sale_card.is_none());
@@ -2892,7 +2941,14 @@ mod bot {
         let t0 = Instant::now();
         for n in 0..6u64 {
             let now = t0 + Duration::from_secs(2 * n);
-            let (_, intent) = act(&mut b, &queue[n as usize % 3], now);
+            let dialog = &queue[n as usize % 3];
+            if n > 0 {
+                // (A look at the next customer's dialog before: a card that changed counts once
+                // it shows the same twice running.)
+                let look = b.decide(dialog, now - Duration::from_millis(500));
+                assert!(matches!(look, Action::Wait(_)), "{n}: {look:?}");
+            }
+            let (_, intent) = act(&mut b, dialog, now);
             assert_eq!(intent, Intent::Sell, "customer {n}");
             if n > 0 {
                 assert_eq!(b.take_done(), Some(Intent::Sell), "customer {n}");
@@ -2915,6 +2971,20 @@ mod bot {
             intents,
             [Intent::Sell, Intent::Sell, Intent::Sell, Intent::Refuse]
         );
+        // A card that changes at every look (still moving) isn't taken for the next customer.
+        let mut b = real_brain(Settings::default());
+        act(&mut b, first, t0);
+        for k in 1..=6u64 {
+            let look = b.decide(
+                &queue[1 + k as usize % 2],
+                t0 + Duration::from_millis(500 * k),
+            );
+            assert!(
+                matches!(look, Action::Wait(ref w) if w.contains("sale")),
+                "{k}: {look:?}"
+            );
+        }
+        assert_eq!(b.take_done(), None);
     }
 
     #[test]

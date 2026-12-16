@@ -2954,6 +2954,9 @@ pub struct Brain {
     /// The card over the counter when the last Sell was decided on (see
     /// [`Reading::sale_card`]).
     sell_card: Option<vision::CardCrop>,
+    /// The card the screen showed last time it was judged (see [`Brain::judge`]): a card
+    /// that changed counts once it shows the same twice running (not while it moves).
+    card_last: Option<vision::CardCrop>,
     /// Surcharge or Discount didn't change the open dialog's price: just Sell.
     plain_price: bool,
     /// Building (see [`Brain::build`]): the look under way, not before these, spots on the
@@ -3134,6 +3137,7 @@ impl Brain {
             unsellable: false,
             sale_tries: 0,
             sell_card: None,
+            card_last: None,
             plain_price: false,
             build: None,
             upgrade_next: None,
@@ -3919,9 +3923,12 @@ impl Brain {
     /// sale often doesn't change it as shown, and a sale at the asking price greys out no
     /// price button: live, three sales to a queue in a row passed for Sell not working, and
     /// the next customer was turned away.
-    fn other_customer(&self, a: &Try, r: &Reading) -> bool {
-        a.intent == Intent::Sell
-            && matches!((&self.sell_card, &r.sale_card), (Some(x), Some(y)) if vision::other_card(x, y))
+    /// Only once the card shows the same as at the last look (`last`): not while it moves.
+    fn other_customer(&self, a: &Try, r: &Reading, last: Option<&vision::CardCrop>) -> bool {
+        let (Some(sold), Some(now), Some(last)) = (&self.sell_card, &r.sale_card, last) else {
+            return false;
+        };
+        a.intent == Intent::Sell && vision::other_card(sold, now) && !vision::other_card(last, now)
     }
 
     /// Look at the screen after a click meant to get something done (see [`Intent::finishes`]):
@@ -3933,12 +3940,13 @@ impl Brain {
             // Back in the shop: whoever couldn't be sold to has left.
             self.next_customer();
         }
+        let card_last = std::mem::replace(&mut self.card_last, r.sale_card.clone());
         let Some(mut a) = self.attempt.take() else {
             return;
         };
         let since = *a.since.get_or_insert(now);
         let late = now.duration_since(since) >= OUTCOME_WAIT;
-        if !r.selling() || a.paid(r) || self.other_customer(&a, r) {
+        if !r.selling() || a.paid(r) || self.other_customer(&a, r, card_last.as_ref()) {
             // The dialog went away (a sale, or a popup over it), the gold went up, or the
             // dialog is the next customer's. It may open right after, without the shop in
             // between.
@@ -10090,7 +10098,8 @@ pub mod vision {
         }
         let (top, bottom) = best;
         let tall = bottom - top;
-        if tall < h / 9 {
+        // (By the width: the card is drawn as big in a 4:3 window as in a 16:9 one.)
+        if tall < w / 22 {
             return None;
         }
         let cols: Vec<u32> = (x0..x1)
@@ -10103,12 +10112,25 @@ pub mod vision {
         (wide >= w / 7 && wide <= 3 * w / 5).then(|| Rect::new(left, top, wide, tall))
     }
 
-    /// [`Reading::sale_card`] of the screen: the card over the counter, if one shows.
+    /// [`Reading::sale_card`] of the screen: the card over the counter, if one shows, softened
+    /// (each pixel the average of the 3x3 round it) so that the same card drawn half a pixel
+    /// off reads the same.
     pub fn sale_card(c: &Canvas) -> Option<CardCrop> {
         let r = c.to_orig(card_box(c)?).clamp(c.orig.w, c.orig.h);
-        let px = (r.y..r.y + r.h)
-            .flat_map(|y| (r.x..r.x + r.w).map(move |x| (x, y)))
-            .map(|(x, y)| c.orig.get(x, y))
+        let (w, h) = (r.w as i32, r.h as i32);
+        let px = (0..h)
+            .flat_map(|y| (0..w).map(move |x| (x, y)))
+            .map(|(x, y)| {
+                let (mut sum, mut n) = ([0u32; 3], 0);
+                for ny in (y - 1).max(0)..=(y + 1).min(h - 1) {
+                    for nx in (x - 1).max(0)..=(x + 1).min(w - 1) {
+                        let p = c.orig.get(r.x + nx as u32, r.y + ny as u32);
+                        (0..3).for_each(|k| sum[k] += u32::from(p[k]));
+                        n += 1;
+                    }
+                }
+                sum.map(|s| (s / n) as u8)
+            })
             .collect();
         let scale = c.orig.w as f32 / c.work.w.max(1) as f32;
         Some(CardCrop {
@@ -10119,39 +10141,60 @@ pub mod vision {
         })
     }
 
-    /// How many pixels of card `a` (inside a margin) find nothing like them in card `b`, laid
-    /// over each other as well as they go (shifted up to [`CARD_SHIFT`] either way): a pixel
-    /// finds its like within a pixel of where it lands, close in every channel. So the same
-    /// card a little off (the dialog read a pixel or two elsewhere, scaled from another
-    /// window position) misses next to nothing, while another item, price or stock count
-    /// misses where they differ.
-    pub fn card_misses(a: &CardCrop, b: &CardCrop) -> u32 {
-        const MARGIN: i32 = 5;
-        let like = |p: [u8; 3], q: [u8; 3]| (0..3).all(|k| p[k].abs_diff(q[k]) <= 50);
-        let mut best = u32::MAX;
-        for dy in -CARD_SHIFT..=CARD_SHIFT {
-            for dx in -CARD_SHIFT..=CARD_SHIFT {
-                let mut misses = 0;
-                'px: for y in MARGIN..a.h as i32 - MARGIN {
-                    for x in MARGIN..a.w as i32 - MARGIN {
-                        let p = a.px[(y as u32 * a.w + x as u32) as usize];
-                        let found = (-1..=1).any(|ny| {
-                            (-1..=1).any(|nx| {
-                                b.get(x + dx + nx, y + dy + ny).is_some_and(|q| like(p, q))
-                            })
-                        });
-                        if !found {
-                            misses += 1;
-                            if misses >= best {
-                                break 'px;
-                            }
-                        }
+    /// Pixels of card `a` (inside a margin) that find nothing like them in card `b` overlaid
+    /// at (`dx`, `dy`), every `step`th pixel each way: a pixel finds its like within a pixel
+    /// of where it lands, close in every channel. Stops counting at `cap`.
+    fn card_misses_at(
+        a: &CardCrop,
+        b: &CardCrop,
+        (dx, dy): (i32, i32),
+        step: usize,
+        cap: u32,
+    ) -> u32 {
+        let like = |p: [u8; 3], q: [u8; 3]| (0..3).all(|k| p[k].abs_diff(q[k]) <= 40);
+        let margin = a.shift.max(b.shift) + 1;
+        let mut misses = 0;
+        for y in (margin..a.h as i32 - margin).step_by(step) {
+            for x in (margin..a.w as i32 - margin).step_by(step) {
+                let p = a.px[(y as u32 * a.w + x as u32) as usize];
+                let found = (-1..=1).any(|ny| {
+                    (-1..=1).any(|nx| b.get(x + dx + nx, y + dy + ny).is_some_and(|q| like(p, q)))
+                });
+                if !found {
+                    misses += 1;
+                    if misses >= cap {
+                        return misses;
                     }
                 }
-                best = best.min(misses);
             }
         }
-        best
+        misses
+    }
+
+    /// How many pixels of card `a` find nothing like them in card `b`, laid over each other
+    /// as well as they go (shifted up to a few work-space pixels either way, see
+    /// [`CardCrop::shift`]): found on every third pixel first, then counted in full round the
+    /// best. So the same card a little off (the dialog read a pixel or two elsewhere) misses
+    /// next to nothing, while another item, price or stock count misses where they differ.
+    pub fn card_misses(a: &CardCrop, b: &CardCrop) -> u32 {
+        let s = a.shift.max(b.shift);
+        let mut best = ((0, 0), u32::MAX);
+        for dy in -s..=s {
+            for dx in -s..=s {
+                let m = card_misses_at(a, b, (dx, dy), 3, best.1);
+                if m < best.1 {
+                    best = ((dx, dy), m);
+                }
+            }
+        }
+        let ((bx, by), _) = best;
+        let mut least = u32::MAX;
+        for dy in by - 1..=by + 1 {
+            for dx in bx - 1..=bx + 1 {
+                least = least.min(card_misses_at(a, b, (dx, dy), 1, least));
+            }
+        }
+        least
     }
 
     /// [`card_misses`]'s shift either way, in work-space pixels.
@@ -10161,15 +10204,19 @@ pub mod vision {
     /// count or price. A card far from the other's size is another (a card is the same size
     /// for as long as the window is).
     pub fn other_card(a: &CardCrop, b: &CardCrop) -> bool {
-        a.w.abs_diff(b.w) > 2 * CARD_SHIFT as u32
-            || a.h.abs_diff(b.h) > 2 * CARD_SHIFT as u32
-            || card_misses(a, b).max(card_misses(b, a)) >= CARD_MISSES
+        let s = 2 * a.shift.max(b.shift) as u32;
+        a.w.abs_diff(b.w) > s
+            || a.h.abs_diff(b.h) > s
+            || card_misses(a, b).max(card_misses(b, a)) >= card_miss_limit(a)
     }
 
-    /// [`other_card`]'s threshold: pixels of one card found nowhere near in the other. The same
-    /// card, read again (moved whole pixels, or the light changed), misses none; one more or
-    /// fewer in stock, or another digit in the price, a hundred or so (a frame 960 wide).
-    const CARD_MISSES: u32 = 30;
+    /// [`other_card`]'s threshold, by the card's size (pixels of one card found nowhere near in
+    /// the other). The same card, read again (moved, half a pixel off, in another light),
+    /// misses none; one more or fewer in stock, or another digit in the price, a hundred or so
+    /// on a card 180x72 (a frame 960 wide), and a few dozen on one 90x36.
+    fn card_miss_limit(a: &CardCrop) -> u32 {
+        (a.w * a.h / 400).max(6)
+    }
 
     /// A red "!" badge where Craft's count goes (see [`Reading::craft_notice`]): a blob of
     /// badge red, badge-sized, round about (the red of the button's own art is not there).
