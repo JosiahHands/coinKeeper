@@ -743,7 +743,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
             .map_or(0x9e37_79b9, |d| d.as_nanos() as u64),
     );
     let mut stuck = Stuck::new(&settings);
-    let mut idle = NoClicks::new(Instant::now());
+    let mut idle = NoProgress::new(Instant::now());
     let mut capture_errors = 0;
     let mut last: Option<(Thumb, Reading)> = None;
     // When the buttons on screen last moved or changed, and since when they have kept doing so
@@ -930,39 +930,46 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
         let circling = circles.going(seen_at, &settings, brain.routine_clicks());
         let stuck_now = stuck.frozen(&thumb, seen_at) || brain.wants_restart(seen_at);
         let idling = idle.due(seen_at, &settings, last.as_ref().map(|(_, r)| r));
-        let due = circling || stuck_now || idling;
-        let restart = due
-            && match restarts.allow(&thumb, seen_at) {
-                Ok(()) => true,
-                Err(Some(hold)) => {
-                    ctl.log(format!(
-                        "Restarting the game got nothing done; restarting again in {} min \
-                         (meanwhile looking for a way out)",
-                        hold.as_secs() / 60
-                    ));
-                    ctl.record_screen(&frame, "stuck-again");
-                    false
+        // Nothing done for that long: restart whatever the hold after fruitless restarts says
+        // (so at least every `IDLE_RESTART_AFTER` while nothing gets done). It still counts as
+        // a fruitless restart for the other reasons to restart.
+        let restart = if idling {
+            restarts.note(&thumb);
+            true
+        } else {
+            (circling || stuck_now)
+                && match restarts.allow(&thumb, seen_at) {
+                    Ok(()) => true,
+                    Err(Some(hold)) => {
+                        ctl.log(format!(
+                            "Restarting the game got nothing done; restarting again in {} min \
+                             (meanwhile looking for a way out)",
+                            hold.min(idle.left(seen_at)).as_secs().div_ceil(60)
+                        ));
+                        ctl.record_screen(&frame, "stuck-again");
+                        false
+                    }
+                    Err(None) => false,
                 }
-                Err(None) => false,
-            };
+        };
         if restart {
             // Nothing on screen has moved (or made sense) for a long time, or the bot keeps
-            // clicking without getting anywhere, or hasn't clicked at all for a long time:
+            // clicking without getting anywhere, or nothing has got done for a long time:
             // close the game and start it again (connect() relaunches it once it's gone).
             ctl.set(BotStatus::Running("Restarting the game".into()));
-            if circling {
+            if idling {
+                ctl.log(format!(
+                    "Nothing got done in {} min; restarting the game",
+                    IDLE_RESTART_AFTER.as_secs() / 60
+                ));
+                ctl.record_screen(&frame, "idle");
+            } else if circling {
                 ctl.log(format!(
                     "{} clicks in {} min without getting anything done; restarting the game",
                     circles.clicks,
                     seen_at.duration_since(circles.since).as_secs() / 60
                 ));
                 ctl.record_screen(&frame, "circles");
-            } else if !stuck_now {
-                ctl.log(format!(
-                    "No click in {} min (the bot only waited); restarting the game",
-                    IDLE_RESTART_AFTER.as_secs() / 60
-                ));
-                ctl.record_screen(&frame, "idle");
             } else {
                 ctl.log("The game looks stuck; restarting it");
                 ctl.record_screen(&frame, "stuck");
@@ -1001,6 +1008,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                     if counts(p.intent) {
                         circles.progress();
                         restarts = Restarts::default();
+                        idle.reset(seen_at);
                     }
                 }
                 pending = None;
@@ -1122,6 +1130,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
             if counts(intent) {
                 circles.progress();
                 restarts = Restarts::default();
+                idle.reset(seen_at);
             }
         }
         let took = seen_at.elapsed();
@@ -1208,7 +1217,6 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                         ctl.stats(|s| s.clicks += 1);
                         circles.clicks += 1;
                         last_click = Some(now);
-                        idle.reset(now);
                         let at_frac = (
                             x as f32 / frame.width.max(1) as f32,
                             y as f32 / frame.height.max(1) as f32,
@@ -1379,15 +1387,18 @@ impl Circles {
     }
 }
 
-/// How long since the bot last sent a click. Past [`IDLE_RESTART_AFTER`] without one, the
-/// game is restarted (only when the "restart the game" setting is on), as for a frozen game:
-/// a game that animates (so isn't frozen) and shows something the bot only waits on would
-/// otherwise keep it idle for good. Time the bot can't click doesn't count: paused while the
-/// user has the PC, a Steam window up (the caller starts over then), a game setting only the
-/// player can change, or the bot not looking at all for [`IDLE_LOOK_GAP`] (the PC asleep).
-pub struct NoClicks {
+/// How long since the bot last got anything done (see [`counts`]: a sale, a craft, a
+/// collect...). Past [`IDLE_RESTART_AFTER`] without, the game is restarted (only when the
+/// "restart the game" setting is on), whatever the bot did meanwhile: waited on a game that
+/// animates (so isn't frozen), or kept tapping at a screen it can't get past. It is restarted
+/// again each time that long goes by with nothing done, past the hold after fruitless restarts
+/// ([`Restarts`]). Time the bot can't play doesn't count: paused while the user has the PC, a
+/// click waiting on the user's mouse or refused (Windows locked), a Steam window up (the
+/// caller starts over then), a game setting only the player can change, or the bot not
+/// looking at all for [`IDLE_LOOK_GAP`] (the PC asleep).
+pub struct NoProgress {
     since: Instant,
-    /// The last look at the game (see [`NoClicks::due`]).
+    /// The last look at the game (see [`NoProgress::due`]).
     looked: Option<Instant>,
 }
 
@@ -1395,7 +1406,7 @@ pub const IDLE_RESTART_AFTER: Duration = Duration::from_secs(10 * 60);
 /// Looks at the game this far apart mean the bot wasn't running in between.
 pub const IDLE_LOOK_GAP: Duration = Duration::from_secs(60);
 
-impl NoClicks {
+impl NoProgress {
     pub fn new(now: Instant) -> Self {
         Self {
             since: now,
@@ -1403,13 +1414,18 @@ impl NoClicks {
         }
     }
 
-    /// A click was sent, or the bot couldn't click: count from `now`.
+    /// Something got done, or the bot couldn't play: count from `now`.
     pub fn reset(&mut self, now: Instant) {
         self.since = now;
     }
 
-    /// The bot looks at the game at `now`, last having read `last` (if anything): idle long
-    /// enough for a restart?
+    /// How long until a restart is due, if nothing gets done meanwhile.
+    pub fn left(&self, now: Instant) -> Duration {
+        IDLE_RESTART_AFTER.saturating_sub(now.saturating_duration_since(self.since))
+    }
+
+    /// The bot looks at the game at `now`, last having read `last` (if anything): nothing done
+    /// for long enough to restart?
     pub fn due(&mut self, now: Instant, settings: &Settings, last: Option<&Reading>) -> bool {
         let away = self
             .looked
@@ -1475,6 +1491,17 @@ impl Restarts {
         self.fruitless += 1;
         self.last = Some(screen.clone());
         Ok(())
+    }
+
+    /// The game was restarted without asking [`Restarts::allow`] (nothing done for
+    /// [`IDLE_RESTART_AFTER`]): counted like a restart it allowed, so a screen the restart
+    /// doesn't get past still holds off the other reasons to restart.
+    pub fn note(&mut self, screen: &Thumb) {
+        self.fruitless += 1;
+        self.last = Some(screen.clone());
+        // A hold under way was meant to space restarts from the last one: the next reason to
+        // restart starts one afresh, from this restart.
+        self.until = None;
     }
 }
 
