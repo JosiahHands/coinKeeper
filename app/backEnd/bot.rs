@@ -27,6 +27,7 @@ use crate::game;
 use crate::game::screen::{self, Frame, Screen};
 use crate::types::{
     BotStats, BotStatus, BuildTask, Furniture, MARKUP_MAX_PCT, PlayMode, Preview, Settings,
+    TradeMode,
 };
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -466,7 +467,7 @@ impl Ctl {
             meanwhile();
             let now = Instant::now();
             if now < due {
-                std::thread::sleep((due - now).min(Duration::from_millis(20)));
+                std::thread::sleep((due - now).min(Duration::from_millis(4)));
             }
         }
     }
@@ -513,7 +514,8 @@ pub trait GameWindow {
         x: u32,
         y: u32,
         cancel: &dyn Fn() -> bool,
-        still_valid: &mut dyn FnMut(&Frame) -> bool,
+        still_valid: &mut dyn FnMut(&Frame, &mut dyn FnMut()) -> bool,
+        view: &mut dyn screen::View,
     ) -> Result<(), String>;
 }
 
@@ -566,9 +568,10 @@ impl GameWindow for Screen {
         x: u32,
         y: u32,
         cancel: &dyn Fn() -> bool,
-        still_valid: &mut dyn FnMut(&Frame) -> bool,
+        still_valid: &mut dyn FnMut(&Frame, &mut dyn FnMut()) -> bool,
+        view: &mut dyn screen::View,
     ) -> Result<(), String> {
-        Screen::click_checked(self, x, y, cancel, still_valid)
+        Screen::click_viewed(self, x, y, cancel, still_valid, view)
     }
 }
 
@@ -730,6 +733,10 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
     ctl.log("Watching Shop Titans");
     let lib = vision::Library::get();
     let mut brain = Brain::new(settings.clone(), |b| lib.knows(b));
+    // What trading saw and bought in earlier sessions.
+    if let Some(dir) = &ctl.shared.record {
+        brain.trader = trade::Trader::load(dir);
+    }
     // The last look for furniture, in an earlier session: the next waits out its interval.
     if let Some(dir) = &ctl.shared.record
         && let Some(at) = Memory::load(dir).upgrade_look
@@ -881,6 +888,8 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
             memory_noted = seen_at;
             ctl.note_memory();
         }
+        // (Straight to the live view, if a picture is due.)
+        live.offer(ctl, &frame);
         let thumb = Thumb::new(&frame);
         // A Steam purchase window (real money) over the game: never tap anything on it. Close
         // the game at once, whatever the restart limits (Steam's window goes with it). If it
@@ -1089,8 +1098,12 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
         let restless = moving_since.is_some_and(|t| seen_at.duration_since(t) >= MAX_UNSTABLE);
         if !settled && !restless {
             // Buttons just appeared or still moving (a dialog sliding in): look again before
-            // acting.
-            ctl.sleep(Duration::from_millis(10));
+            // acting (the live view moving meanwhile).
+            let until = Instant::now() + Duration::from_millis(10);
+            while Instant::now() < until && !ctl.stopped() {
+                live.refresh(ctl, &mut screen);
+                std::thread::sleep(Duration::from_millis(2));
+            }
             continue;
         }
         moving_since = None;
@@ -1116,6 +1129,30 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                 upgrade_look: Some(unix_secs()),
             }
             .save(dir);
+        }
+        for b in brain.take_bought() {
+            let unit = if b.gems { "gems" } else { "gold" };
+            ctl.log(format!(
+                "Bought {} on the market for {} {unit}",
+                b.key, b.price
+            ));
+            ctl.stats(|s| {
+                s.trades_bought += 1;
+                if b.gems {
+                    s.trade_gems_spent += b.price;
+                } else {
+                    s.trade_gold_spent += b.price;
+                }
+                s.trade_value_bought += b.key.value;
+            });
+            circles.progress();
+            restarts = Restarts::default();
+            idle.reset(seen_at);
+        }
+        if brain.take_trades_changed()
+            && let Some(dir) = &ctl.shared.record
+        {
+            brain.trader.save(dir);
         }
         while let Some(intent) = brain.take_done() {
             report(ctl, intent, "");
@@ -1184,12 +1221,19 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                 // A build is paid for only if the settings, as they are at the press (they may
                 // have changed during the wait), still want it, and a fresh frame reads the same.
                 let spend = brain.spending();
-                let recheck = Recheck::new(&frame, &reading, hud, at).spending(spend);
-                let still_wanted = || match spend {
-                    Some(sp) if !ctl.settings().1.build_wants(sp.task, sp.price, sp.gold) => {
-                        Err("the building settings changed".to_string())
+                let pay = brain.buying();
+                let recheck = Recheck::new(&frame, &reading, hud, at)
+                    .spending(spend)
+                    .buying(pay);
+                let still_wanted = || {
+                    let now = ctl.settings().1;
+                    match (spend, pay) {
+                        (Some(sp), _) if !now.build_wants(sp.task, sp.price, sp.gold) => {
+                            Err("the building settings changed".to_string())
+                        }
+                        (_, Some(_)) => brain.still_buys(&now),
+                        _ => Ok(()),
                     }
-                    _ => Ok(()),
                 };
                 match press(&mut screen, ctl, (x, y), &recheck, &still_wanted, &mut live) {
                     Err(Press::Stopped) => break,
@@ -1203,7 +1247,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                         // Something else is at the spot now: read the screen again, leave the
                         // spot alone for a moment and drop any errand that led here. (Routine
                         // while the screen animates; only gems there are worth a log line.)
-                        if e == COSTLY_HELD || spend.is_some() {
+                        if e == COSTLY_HELD || spend.is_some() || pay.is_some() {
                             brain.held(at, Instant::now());
                             ctl.log(format!("Held back a click ({why}): {e}"));
                         } else {
@@ -1214,6 +1258,12 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                     Ok(()) => {
                         let now = Instant::now();
                         brain.clicked(at, now);
+                        // (A buy's charge is saved at once: a stop right after keeps it.)
+                        if brain.take_trades_changed()
+                            && let Some(dir) = &ctl.shared.record
+                        {
+                            brain.trader.save(dir);
+                        }
                         ctl.stats(|s| s.clicks += 1);
                         circles.clicks += 1;
                         last_click = Some(now);
@@ -1245,6 +1295,13 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                         ctl.set(BotStatus::Running(e));
                     }
                     Err(Press::Failed(e)) => {
+                        // (A buy's click may have gone through before it failed.)
+                        brain.buy_maybe_sent();
+                        if brain.take_trades_changed()
+                            && let Some(dir) = &ctl.shared.record
+                        {
+                            brain.trader.save(dir);
+                        }
                         brain.click_failed();
                         // E.g. Windows is locked or showing a secure prompt (moving the cursor
                         // is then refused): keep watching, try again a little later.
@@ -1333,17 +1390,18 @@ fn press<W: GameWindow>(
     let mode = screen.mode();
     let cancel = || ctl.stopped() || ctl.mode_changed(mode);
     let mut held = None;
-    let mut check = |fresh: &Frame| {
-        live.offer(ctl, fresh);
-        match still_wanted().and_then(|()| recheck.check(fresh)) {
-            Ok(()) => true,
-            Err(why) => {
-                held = Some(why);
-                false
-            }
+    // (The live view is shown the frame checked, and pictures while the click runs.)
+    let mut check = |fresh: &Frame, meanwhile: &mut dyn FnMut()| match still_wanted()
+        .and_then(|()| recheck.check_while(fresh, meanwhile))
+    {
+        Ok(()) => true,
+        Err(why) => {
+            held = Some(why);
+            false
         }
     };
-    let res = screen.click_checked(xy.0, xy.1, &cancel, &mut check);
+    let mut view = LiveView { live, ctl };
+    let res = screen.click_checked(xy.0, xy.1, &cancel, &mut check, &mut view);
     match res {
         Ok(()) => Ok(()),
         Err(_) if ctl.stopped() => Err(Press::Stopped),
@@ -1553,6 +1611,8 @@ fn counts(intent: Intent) -> bool {
             | Intent::Expand
             | Intent::BuySlot
             | Intent::FillRequest
+            | Intent::MarketBuy
+            | Intent::Relist
     )
 }
 
@@ -1576,6 +1636,7 @@ fn report(ctl: &Ctl, intent: Intent, why: &str) {
         Intent::Expand => s.shop_expansions += 1,
         Intent::BuySlot => s.slots_bought += 1,
         Intent::FillRequest => s.requests_filled += 1,
+        Intent::Relist => s.offers_relisted += 1,
         _ => {}
     });
     let line = match intent {
@@ -1597,6 +1658,7 @@ fn report(ctl: &Ctl, intent: Intent, why: &str) {
         Intent::Expand => "Started expanding the shop".to_string(),
         Intent::BuySlot => "Bought a market trade slot".to_string(),
         Intent::FillRequest => "Filled a buyer's request on the market".to_string(),
+        Intent::Relist => "Put an expired offer up again".to_string(),
         Intent::Customer | Intent::Navigate | Intent::Read | Intent::Refuse => return,
         _ => why.to_string(),
     };
@@ -1654,8 +1716,8 @@ fn preview_boxes(
         .collect()
 }
 
-/// A new live-view picture this often (20 a second).
-pub const PREVIEW_EVERY: Duration = Duration::from_millis(50);
+/// A new live-view picture this often (30 a second).
+pub const PREVIEW_EVERY: Duration = Duration::from_nanos(1_000_000_000 / 30);
 
 /// The live view, on the bot thread. Every captured frame is offered (while a click waits for
 /// the game, while a dialog slides in, between looks), so the picture moves with the game
@@ -1699,27 +1761,7 @@ impl Live {
         screen: &mut impl GameWindow,
         work: impl FnOnce() -> T + Send,
     ) -> T {
-        /// Marks the work finished even if it panics (the scope then passes the panic on).
-        struct Done<'a>(&'a AtomicBool);
-        impl Drop for Done<'_> {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::Release);
-            }
-        }
-        let done = AtomicBool::new(false);
-        let mut out = None;
-        vision::pool().in_place_scope(|s| {
-            let (done, out) = (&done, &mut out);
-            s.spawn(move |_| {
-                let _done = Done(done);
-                *out = Some(work());
-            });
-            while !done.load(Ordering::Acquire) {
-                self.refresh(ctl, screen);
-                std::thread::sleep(Duration::from_millis(4));
-            }
-        });
-        out.expect("the work ran to the end")
+        busy_while(work, &mut || self.refresh(ctl, screen))
     }
 
     /// Time for another picture.
@@ -1741,6 +1783,61 @@ impl Live {
         });
         self.id += 1;
         publish_preview(ctl, frame_preview(self.id, frame, &self.seen, self.size));
+    }
+}
+
+/// Run `work` on the reading threads ([`vision::pool`]), calling `meanwhile` every few ms
+/// on this one until it's done.
+fn busy_while<T: Send>(work: impl FnOnce() -> T + Send, meanwhile: &mut dyn FnMut()) -> T {
+    /// Marks the work finished even if it panics (the scope then passes the panic on).
+    struct Done<'a>(&'a AtomicBool);
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let done = AtomicBool::new(false);
+    let mut out = None;
+    vision::pool().in_place_scope(|s| {
+        let (done, out) = (&done, &mut out);
+        s.spawn(move |_| {
+            let _done = Done(done);
+            *out = Some(work());
+        });
+        while !done.load(Ordering::Acquire) {
+            meanwhile();
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    });
+    out.expect("the work ran to the end")
+}
+
+/// The live view as a click shows it pictures (see [`screen::View`]).
+struct LiveView<'a> {
+    live: &'a mut Live,
+    ctl: &'a Ctl,
+}
+
+/// While a click runs, a picture goes out up to this much early: its chances to take one (the
+/// click's own waits) are few and short.
+const CLICK_VIEW_EARLY: Duration = Duration::from_millis(23);
+
+impl screen::View for LiveView<'_> {
+    fn due(&self) -> bool {
+        !self.live.capture_failed
+            && self
+                .live
+                .sent
+                .is_none_or(|t| t.elapsed() + CLICK_VIEW_EARLY >= PREVIEW_EVERY)
+    }
+
+    fn show(&mut self, frame: &Frame) {
+        if self.due() {
+            self.live.sent = Some(Instant::now());
+            self.live.id += 1;
+            let p = frame_preview(self.live.id, frame, &self.live.seen, self.live.size);
+            publish_preview(self.ctl, p);
+        }
     }
 }
 
@@ -1895,6 +1992,8 @@ pub struct Recheck {
     patch: vision::Image,
     /// A build being paid for: the fresh frame must show the same price, and gold that agrees.
     spend: Option<Spend>,
+    /// A market buy being paid for: likewise, on "Buy From Market" (see [`Recheck::buying`]).
+    buy: Option<MarketPay>,
 }
 
 impl Recheck {
@@ -1903,6 +2002,14 @@ impl Recheck {
     /// both, so a misread on the frame decided on is never paid for).
     pub fn spending(self, spend: Option<Spend>) -> Self {
         Self { spend, ..self }
+    }
+
+    /// The click buys on the market for `pay` (see [`Brain::buying`]): also held back unless
+    /// the fresh frame shows "Buy From Market" with the same price on the button paid with,
+    /// and about the same gold or gems on hand. A gem buy is the one click allowed with
+    /// something priced in gems at its spot, and only with all of that holding.
+    pub fn buying(self, buy: Option<MarketPay>) -> Self {
+        Self { buy, ..self }
     }
 
     /// `at` in the work space of `frame`, the frame the click was decided on, as `reading`
@@ -1922,6 +2029,7 @@ impl Recheck {
             target,
             patch: work_crop(frame, size, Self::area(at, RECHECK_HALF)),
             spend: None,
+            buy: None,
         }
     }
 
@@ -1933,15 +2041,55 @@ impl Recheck {
     /// `Ok` if the target still looks the same in `frame` and nothing costly is there, else
     /// why not.
     pub fn check(&self, frame: &Frame) -> Result<(), String> {
+        self.check_while(frame, &mut || {})
+    }
+
+    /// [`Recheck::check`], calling `meanwhile` every few ms while the fresh frame is read
+    /// (tens of ms, on the reading threads): the live view keeps moving.
+    pub fn check_while(&self, frame: &Frame, meanwhile: &mut dyn FnMut()) -> Result<(), String> {
         let around = Self::area(self.at, vision::COSTLY_REACH);
         let piece = work_crop(frame, self.size, around);
-        if vision::costly_at(&piece, (self.at.0 - around.x, self.at.1 - around.y)) {
+        let costly = vision::costly_at(&piece, (self.at.0 - around.x, self.at.1 - around.y));
+        if costly && !self.buy.is_some_and(|b| b.gems) {
             return Err(COSTLY_HELD.into());
         }
-        let fresh = (self.target.is_some() || self.spend.is_some())
-            .then(|| vision::Library::get().read(&Canvas::from_frame_hud(frame, self.hud)));
+        let fresh =
+            (self.target.is_some() || self.spend.is_some() || self.buy.is_some()).then(|| {
+                let hud = self.hud;
+                busy_while(
+                    || vision::Library::get().read(&Canvas::from_frame_hud(frame, hud)),
+                    meanwhile,
+                )
+            });
         if fresh.as_ref().is_some_and(|r| r.size != self.size) {
             return Err("the window changed size".into());
+        }
+        if let Some(pay) = self.buy {
+            let r = fresh.as_ref().ok_or("the screen didn't read")?;
+            let (shown, have, unit, button) = match r.buy {
+                Some(b) if pay.gems => (b.gems, r.gems, "gems", vision::Button::BuyGems),
+                Some(b) => (b.gold, r.gold, "gold", vision::Button::BuyGold),
+                None => return Err("the item on the market is no longer open".into()),
+            };
+            let item = r.buy.map(|b| (b.value, b.stock));
+            if item != Some((Some(pay.value), Some(pay.stock))) {
+                return Err("the item on the market no longer reads the same".into());
+            }
+            if shown != Some(pay.price) {
+                return Err(format!("the price no longer reads {} {unit}", pay.price));
+            }
+            if !have.is_some_and(|g| gold_agrees(g, pay.on_hand)) {
+                return Err(format!("the {unit} on hand no longer reads the same"));
+            }
+            // The press lands on the button paid with, and nothing else.
+            let on = r.button(button).is_some_and(|b| {
+                b.0.abs_diff(self.at.0) <= RECHECK_MOVE && b.1.abs_diff(self.at.1) <= RECHECK_MOVE
+            });
+            if !on {
+                return Err(format!(
+                    "the {unit} price button is no longer at the click spot"
+                ));
+            }
         }
         if let (Some(spend), Some(r)) = (self.spend, &fresh) {
             let price = r
@@ -2246,6 +2394,10 @@ pub enum Intent {
     BuySlot,
     /// Fill a buyer's request on the market from stock, for gold (see [`Brain::in_requests`]).
     FillRequest,
+    /// Buy one of an item on the market, to sell for more (see [`Brain::in_offers`]).
+    MarketBuy,
+    /// Put an expired offer up again (see [`Brain::in_market`]).
+    Relist,
 }
 
 impl Intent {
@@ -2267,6 +2419,7 @@ impl Intent {
                     | Intent::Expand
                     | Intent::BuySlot
                     | Intent::FillRequest
+                    | Intent::Relist
             )
     }
 
@@ -2303,6 +2456,13 @@ const ERRAND_STEP_TIMEOUT: Duration = Duration::from_secs(12);
 /// menu had nothing that could be crafted, wait this long before looking again.
 const CRAFT_RETRY: Duration = Duration::from_secs(8);
 const NOTHING_TO_CRAFT_WAIT: Duration = Duration::from_secs(10 * 60);
+/// A look through the market's offers is given up this long after it began.
+const TRADE_LOOK_MAX: Duration = Duration::from_secs(3 * 60);
+/// A market buy shows ("In Inventory" reads one more) within this long, or it wasn't made...
+const TRADE_BUY_WAIT: Duration = Duration::from_secs(4);
+/// ...and nothing is bought for this long (the game says so in floating text: "Your
+/// inventory is full.").
+const TRADE_PAUSE: Duration = Duration::from_secs(30 * 60);
 /// How often to visit the market.
 const MARKET_EVERY: Duration = Duration::from_secs(15 * 60);
 /// Buyers' requests opened per look at them (the tab shows six), and the longest a look lasts.
@@ -2353,8 +2513,8 @@ const OUTCOME_WAIT: Duration = Duration::from_secs(5);
 /// popup. Leave the spot alone this long.
 const LOOP_WITHIN: Duration = Duration::from_secs(60);
 const BLOCKED_FOR: Duration = Duration::from_secs(5 * 60);
-/// Turn a customer away once this many Sell (or Accept) presses the game reacted to haven't
-/// closed their dialog (whatever came up instead).
+/// Turn a customer away once this many Sell (or Accept) presses haven't closed their dialog
+/// (whatever came up instead, or nothing at all).
 const SALE_TRIES: u32 = 3;
 /// Where the tutorial text box sits (work space, from the top middle); clicking it shows
 /// the next line.
@@ -2684,7 +2844,10 @@ const COMPLETE_TRIES_ANYWHERE: usize = 6;
 const COMPLETE_HOLD: Duration = Duration::from_secs(30 * 60);
 /// A "COMPLETE" left alone is gone (the player made room and finished it) once no shop view
 /// has shown one for this long. Meanwhile no new furniture upgrade is started: the game only
-/// answers "... is ready to upgrade. Finish it before starting a new one."
+/// answers "... is ready to upgrade. Finish it before starting a new one." Each time it was
+/// only out of view (tried again with no "UPGRADE FINISHED!" since), the wait doubles, up to
+/// [`COMPLETE_HOLD`] (live, v0.5.0 dev: tried again every 2 to 5 min while the camera stayed
+/// on the counter, three taps into design mode and out each time).
 const COMPLETE_GONE_AFTER: Duration = Duration::from_secs(2 * 60);
 /// ...or, whatever the stock, once this long has passed (a card that didn't read, one out of
 /// view: something the bot couldn't count).
@@ -3135,6 +3298,9 @@ pub struct Brain {
     complete_any: Vec<Instant>,
     complete_held_all: Option<Instant>,
     complete_seen: Option<Instant>,
+    /// How many times a "COMPLETE" left alone was tried again for not showing, with no
+    /// "UPGRADE FINISHED!" since (each doubles the wait: see [`Brain::see_completes`]).
+    complete_retried: u32,
     /// Where the "COMPLETE" tap just decided on goes (counted once sent).
     complete_at: Option<(u32, u32)>,
     /// When the game last said a finished furniture upgrade must be completed before another
@@ -3161,6 +3327,65 @@ pub struct Brain {
     slots_last: Option<u32>,
     slots_agreed: Option<u32>,
     slots_waited: bool,
+    /// Trading (see [`Brain::in_offers`]): the prices seen and what was bought (kept in
+    /// `trades.json`; changed since last saved), the next look at the market's offers and the
+    /// look under way, a buy decided on or sent, and the end of a pause after the game
+    /// didn't sell one.
+    pub trader: trade::Trader,
+    trader_changed: bool,
+    trade_next: Option<Instant>,
+    trade_look: Option<TradeLook>,
+    trade_buy: Option<PendingBuy>,
+    /// The buy the click just decided on pays (see [`Brain::buying`]).
+    trade_pay: Option<MarketPay>,
+    trade_paused: Option<Instant>,
+    /// Buys that went through since last asked ([`Brain::take_bought`]).
+    bought: Vec<trade::Bought>,
+    /// Expired offers put up again on this visit to the market, at most.
+    relists_left: u32,
+}
+
+/// A look through the market's Offers tab (see [`Brain::in_offers`]): when it started, the
+/// cards opened (each click sent: one held back is tried again), and the item open now (how
+/// many of it this look bought and the gold they cost; its price went in the
+/// [`trade::PriceBook`] when it opened).
+#[derive(Clone, Debug)]
+struct TradeLook {
+    since: Instant,
+    opened: Vec<(u32, u32)>,
+    asked: Option<(u32, u32)>,
+    item: Option<(trade::ItemKey, u64, u64)>,
+    unread: Option<Instant>,
+}
+
+/// A buy on "Buy From Market": one of `key` for `price` (gold, or gems), decided on with the
+/// shop holding `stock` of it, and when the click was sent. It went through once "In
+/// Inventory" reads more ([`TRADE_BUY_WAIT`]). Also what it was judged on (the whole offer,
+/// the gold and gems on hand, and when, in Unix seconds), to judge it again right before the
+/// press ([`Brain::still_buys`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingBuy {
+    key: trade::ItemKey,
+    price: u64,
+    gems: bool,
+    stock: u64,
+    sent: Option<Instant>,
+    offer: trade::Offer,
+    gold: u64,
+    gems_on_hand: u64,
+    at: u64,
+}
+
+/// What a market buy pays, checked again on a fresh frame right before the press (see
+/// [`Recheck::buying`]): the item (its base value, and how many the shop has), the price on
+/// its button, in gold or gems, and the gold or gems on hand when it was decided on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MarketPay {
+    pub value: u64,
+    pub stock: u64,
+    pub gems: bool,
+    pub price: u64,
+    pub on_hand: u64,
 }
 
 /// A look through the market's requests: when it started, the cards opened so far.
@@ -3268,6 +3493,7 @@ impl Brain {
             complete_any: Vec::new(),
             complete_held_all: None,
             complete_seen: None,
+            complete_retried: 0,
             complete_at: None,
             finish_first: None,
             slot_trip: None,
@@ -3282,6 +3508,71 @@ impl Brain {
             slots_last: None,
             slots_agreed: None,
             slots_waited: false,
+            trader: trade::Trader::default(),
+            trader_changed: false,
+            trade_next: None,
+            trade_look: None,
+            trade_buy: None,
+            trade_pay: None,
+            trade_paused: None,
+            bought: Vec::new(),
+            relists_left: LISTINGS_PER_VISIT,
+        }
+    }
+
+    /// Buys that went through since last asked. Taken once.
+    pub fn take_bought(&mut self) -> Vec<trade::Bought> {
+        std::mem::take(&mut self.bought)
+    }
+
+    /// The trading record changed since last asked (to be saved). Taken once.
+    pub fn take_trades_changed(&mut self) -> bool {
+        std::mem::take(&mut self.trader_changed)
+    }
+
+    /// The market buy the click just decided on is to pay for: right before pressing, the
+    /// caller checks the settings still allow it and that a fresh frame shows the same price
+    /// and about the same gold or gems ([`Recheck::buying`]).
+    pub fn buying(&self) -> Option<MarketPay> {
+        self.trade_pay
+    }
+
+    /// A market buy's click failed partway: it may have gone through, so its price is charged
+    /// to the day's budget anyway (never counted as bought).
+    pub fn buy_maybe_sent(&mut self) {
+        if let (Some(pay), Some(b)) = (self.trade_pay, self.trade_buy) {
+            self.trader.ledger.charge(pay.price, pay.gems, b.at, b.gold);
+            self.trader_changed = true;
+        }
+    }
+
+    /// Would the market buy decided on ([`Brain::buying`]) still be made under `settings`
+    /// (the user's, read again right before the press)? Judged again from scratch: trading
+    /// and gems still on, every limit, the day's budget and gem cap.
+    pub fn still_buys(&self, settings: &Settings) -> Result<(), String> {
+        let pay = self.trade_pay.ok_or("no market buy")?;
+        let buy = self.trade_buy.ok_or("no market buy")?;
+        if !trade::may_pay(settings, pay.gems) {
+            return Err("the trading settings changed".into());
+        }
+        let here = self
+            .trade_look
+            .as_ref()
+            .and_then(|l| l.item)
+            .filter(|i| i.0 == buy.key)
+            .map_or(0, |i| i.2);
+        // (The same offer and balances it was decided on: gold still comes first.)
+        match self.trader.judge(
+            settings,
+            &buy.offer,
+            buy.gold,
+            buy.gems_on_hand,
+            here,
+            unix_secs(),
+        ) {
+            Ok(b) if b.gems == pay.gems && b.price == pay.price => Ok(()),
+            Ok(_) => Err("the trading settings changed".into()),
+            Err(why) => Err(format!("the trading settings changed: {why}")),
         }
     }
 
@@ -3511,6 +3802,23 @@ impl Brain {
         {
             p.sent = Some(now);
         }
+        // A card on the market's Offers tab: opened (only now).
+        if let Some(look) = self.trade_look.as_mut()
+            && look.asked == Some(at)
+        {
+            look.asked = None;
+            look.opened.push(at);
+        }
+        // A market buy: sent (whether it went through shows in "In Inventory"). Its price is
+        // charged to the day's budget now: one that can't be confirmed still counts.
+        if let Some(pay) = self.trade_pay.take()
+            && let Some(b) = self.trade_buy.as_mut()
+            && b.sent.is_none()
+        {
+            b.sent = Some(now);
+            self.trader.ledger.charge(pay.price, pay.gems, b.at, b.gold);
+            self.trader_changed = true;
+        }
         // A buyer's request card: opened (only now; one held back is tried again).
         if let Some(look) = self.requests.as_mut()
             && look.asked == Some(at)
@@ -3535,6 +3843,22 @@ impl Brain {
     /// bubble that never reacts (the shopkeeper's own, over the counter) is left alone after
     /// [`DEAD_BUBBLE_AFTER`] such taps in a row, so the bot moves on to the others.
     pub fn no_reaction(&mut self, at: (u32, u32), now: Instant) {
+        // Sell or Accept that did nothing at all counts as a try too (live, v0.5.0 dev: a
+        // gift's Accept with the inventory full, "Your inventory is full." over the dialog,
+        // pressed every 6 s for minutes).
+        if self
+            .decided
+            .is_some_and(|d| d.at == at && matches!(d.intent, Intent::Sell | Intent::Gift))
+        {
+            self.sale_tries += 1;
+            if self.sale_tries >= SALE_TRIES && !self.unsellable {
+                self.unsellable = true;
+                self.give_up(format!(
+                    "Pressed Sell or Accept {SALE_TRIES} times and nothing happened (the \
+                     inventory may be full); turning the customer away"
+                ));
+            }
+        }
         if !self.tapped_bubble.is_some_and(|(p, _)| p == at) {
             return;
         }
@@ -3941,10 +4265,14 @@ impl Brain {
             self.complete_taps.clear();
             self.complete_any.clear();
             self.finish_first = None;
+            self.complete_retried = 0;
         }
         if !r.shop {
             return;
         }
+        let gone_after = COMPLETE_GONE_AFTER
+            .saturating_mul(1 << self.complete_retried.min(8))
+            .min(COMPLETE_HOLD);
         if r.button(Button::FurnitureComplete).is_some() {
             self.complete_seen = Some(now);
         } else if (!self.complete_held.is_empty() || self.finish_first.is_some())
@@ -3952,8 +4280,9 @@ impl Brain {
             && self
                 .complete_seen
                 .max(self.finish_first)
-                .is_none_or(|t| now.saturating_duration_since(t) >= COMPLETE_GONE_AFTER)
+                .is_none_or(|t| now.saturating_duration_since(t) >= gone_after)
         {
+            self.complete_retried += 1;
             self.complete_held.clear();
             self.complete_held_all = None;
             self.finish_first = None;
@@ -4300,6 +4629,13 @@ impl Brain {
     fn unask_request(&mut self) {
         if let Some(look) = self.requests.as_mut() {
             look.asked = None;
+        }
+        if let Some(look) = self.trade_look.as_mut() {
+            look.asked = None;
+        }
+        // A buy decided on and not sent wasn't made.
+        if self.trade_pay.take().is_some() {
+            self.trade_buy = None;
         }
     }
 
@@ -4666,7 +5002,11 @@ impl Brain {
         if let Some(a) = self.in_market(r, now) {
             return a;
         }
-        // 7c'. Then buyers' requests the shop can fill, for gold.
+        // 7c'. Then trading: what the market offers for well under its value...
+        if let Some(a) = self.in_offers(r, now) {
+            return a;
+        }
+        // 7c''. ...and buyers' requests the shop can fill, for gold.
         if let Some(a) = self.in_requests(r, now) {
             return a;
         }
@@ -4804,6 +5144,7 @@ impl Brain {
             self.arm(Timer::Market, Some(now));
             self.start("Checking the market", VISIT_MARKET, now);
             self.listings_left = LISTINGS_PER_VISIT;
+            self.relists_left = LISTINGS_PER_VISIT;
             if let Some(a) = self.errand_step(r, now) {
                 return Some(a);
             }
@@ -4859,8 +5200,33 @@ impl Brain {
             }
             return None;
         }
+        // An expired offer's dialog: put it up again as it was (free; its trade slot was held
+        // by it either way). The dialog is then closed like any other.
+        if let Some(at) = r.button(Button::Relist)
+            && self.market_allowed(r)
+            && !self.cooling(at, now)
+        {
+            return click(
+                at,
+                "Putting an expired offer up again (same price, 12 hours)".into(),
+                Intent::Relist,
+            );
+        }
         if !r.market {
             return None;
+        }
+        // An offer that didn't sell in time holds its slot until it is put up again.
+        if let Some(at) = r.button(Button::Expired)
+            && self.relists_left > 0
+            && self.market_allowed(r)
+            && !self.cooling(at, now)
+        {
+            self.relists_left -= 1;
+            return click(
+                at,
+                "Opening an offer that expired unsold".into(),
+                Intent::Navigate,
+            );
         }
         if let Some(at) = r.button(Button::MarketSlot) {
             let due = self.offer_next.is_none_or(|t| now >= t);
@@ -5429,6 +5795,7 @@ impl Brain {
         // The market on another tab, with nothing else to do there: its Requests tab.
         if due
             && r.market
+            && self.trade_look.is_none()
             && self.errand.is_none()
             && r.button(Button::CollectMarket).is_none()
             && let Some(tab) = r.button(Button::RequestsTab)
@@ -5443,6 +5810,256 @@ impl Brain {
             );
         }
         None
+    }
+
+    /// Trading (see [`trade`]), once per [`MARKET_EVERY`] with trading on: the Offers tab
+    /// (once nothing else is left to do on the market), then each of its item cards, opened
+    /// in turn. On "Buy From Market" the bot reads the item's base value, how many the shop
+    /// has and its prices, keeps the prices ([`trade::PriceBook`]), and buys one at a time
+    /// while [`trade::Trader::judge`] says it pays, each buy seen through ("In Inventory"
+    /// reads one more) before the next. A buy the game didn't make (its inventory full) pauses
+    /// trading for [`TRADE_PAUSE`].
+    ///
+    /// Gold always; "Gems Price" only as the gem settings allow, checked again right before
+    /// the press ([`Recheck::buying`]). A dialog the bot didn't open is closed.
+    fn in_offers(&mut self, r: &Reading, now: Instant) -> Option<Action> {
+        let click = |at, why: String, intent| Some(Action::Click { at, why, intent });
+        if self
+            .trade_look
+            .as_ref()
+            .is_some_and(|l| now.duration_since(l.since) >= TRADE_LOOK_MAX)
+        {
+            self.trade_look = None;
+            self.trade_buy = None;
+        }
+        let trading = self.settings.trade_mode != TradeMode::Off && self.market_allowed(r);
+        if let Some(deal) = r.buy {
+            let close = r.button(Button::Close)?;
+            let wait = |why: &str| Some(Action::Wait(why.into()));
+            if self.trade_look.is_none() || !trading {
+                self.trade_buy = None;
+                if self.cooling(close, now) {
+                    return wait("Waiting for the market");
+                }
+                return click(close, "Closing an item on the market".into(), Intent::Close);
+            }
+            // A buy sent: it went through once "In Inventory" reads more.
+            if let Some(b) = self.trade_buy
+                && let Some(sent) = b.sent
+            {
+                if let Some(stock) = deal.stock
+                    && stock > b.stock
+                {
+                    self.trade_buy = None;
+                    let at = unix_secs();
+                    self.trader.ledger.record(b.key, b.price, b.gems, at);
+                    self.trader_changed = true;
+                    self.bought.push(trade::Bought {
+                        key: b.key,
+                        at,
+                        price: b.price,
+                        gems: b.gems,
+                    });
+                    if let Some(look) = self.trade_look.as_mut()
+                        && let Some((key, n, spent)) = look.item.as_mut()
+                        && *key == b.key
+                    {
+                        *n += 1;
+                        if !b.gems {
+                            *spent += b.price;
+                        }
+                    }
+                } else if now.duration_since(sent) < TRADE_BUY_WAIT {
+                    return wait("Waiting for the purchase to show");
+                } else {
+                    self.trade_buy = None;
+                    self.trade_paused = Some(now + TRADE_PAUSE);
+                    self.trade_look = None;
+                    self.notes.push(format!(
+                        "The market didn't sell {} (the inventory may be full, or someone bought it first); not buying for {} minutes",
+                        b.key,
+                        TRADE_PAUSE.as_secs() / 60
+                    ));
+                    return click(close, "Closing an item on the market".into(), Intent::Close);
+                }
+            }
+            let (Some(value), Some(stock)) = (deal.value, deal.stock) else {
+                let look = self.trade_look.as_mut()?;
+                let since = *look.unread.get_or_insert(now);
+                if now.duration_since(since) < REQUEST_READ_MAX {
+                    return wait("Reading the item on the market");
+                }
+                look.unread = None;
+                return click(
+                    close,
+                    "Not buying that item: its numbers can't be read".into(),
+                    Intent::Close,
+                );
+            };
+            let key = trade::ItemKey { value };
+            let look = self.trade_look.as_mut()?;
+            look.unread = None;
+            let (bought_here, here) = match look.item {
+                Some((k, n, spent)) if k == key => (n, spent),
+                _ => {
+                    look.item = Some((key, 0, 0));
+                    self.trader.book.see(
+                        key,
+                        trade::Quote {
+                            at: unix_secs(),
+                            gold: deal.gold,
+                            gems: deal.gems,
+                        },
+                    );
+                    self.trader_changed = true;
+                    (0, 0)
+                }
+            };
+            let paused = self.trade_paused.is_some_and(|t| now < t);
+            let gold = self.gold_on_hand(r);
+            let (offer, decided) = (
+                trade::Offer {
+                    value,
+                    stock,
+                    gold: deal.gold,
+                    gems: deal.gems,
+                },
+                unix_secs(),
+            );
+            let verdict = match gold {
+                _ if paused => Err("trading is paused for a while".to_string()),
+                None => Err("the gold on hand doesn't read".to_string()),
+                Some(gold) => {
+                    self.trader.ledger.roll(decided, gold);
+                    self.trader.judge(
+                        &self.settings,
+                        &offer,
+                        gold,
+                        r.gems.unwrap_or(0),
+                        here,
+                        decided,
+                    )
+                }
+            };
+            match verdict {
+                Ok(buy) => {
+                    let (button, on_hand, unit) = if buy.gems {
+                        (Button::BuyGems, r.gems.unwrap_or(0), "gems")
+                    } else {
+                        (Button::BuyGold, gold.unwrap_or(0), "gold")
+                    };
+                    let at = r.button(button)?;
+                    if self.cooling(at, now) {
+                        return wait("Waiting for the market");
+                    }
+                    self.trade_buy = Some(PendingBuy {
+                        key,
+                        price: buy.price,
+                        gems: buy.gems,
+                        stock,
+                        sent: None,
+                        offer,
+                        gold: gold.unwrap_or(0),
+                        gems_on_hand: r.gems.unwrap_or(0),
+                        at: decided,
+                    });
+                    self.trade_pay = Some(MarketPay {
+                        value,
+                        stock,
+                        gems: buy.gems,
+                        price: buy.price,
+                        on_hand,
+                    });
+                    click(
+                        at,
+                        format!(
+                            "Buying {key} for {} {unit} (customers pay {value}: {} gold more)",
+                            buy.price, buy.gain
+                        ),
+                        Intent::MarketBuy,
+                    )
+                }
+                Err(why) => {
+                    if self.cooling(close, now) {
+                        return wait("Waiting for the market");
+                    }
+                    let why = if bought_here > 0 {
+                        format!("Done buying {key} ({why})")
+                    } else {
+                        format!("Not buying {key}: {why}")
+                    };
+                    click(close, why, Intent::Close)
+                }
+            }
+        } else {
+            if let Some(look) = self.trade_look.as_mut() {
+                look.item = None;
+                look.unread = None;
+            }
+            // (A dialog that closed by itself after a buy: whether it went through can't be
+            // told, so it isn't counted as bought; its price still counts against the day.)
+            if self.trade_buy.take().is_some_and(|b| b.sent.is_some()) {
+                self.notes.push(
+                    "The item's dialog closed after a buy; not counting it as bought, as it can't \
+                     be told whether it went through (its price still counts against the day)"
+                        .into(),
+                );
+            }
+            if r.offers_tab {
+                let Some(look) = self.trade_look.as_ref().filter(|_| trading) else {
+                    return self.back_to_listings(r, now);
+                };
+                let next = r
+                    .offer_items
+                    .iter()
+                    .copied()
+                    .find(|&c| !look.opened.iter().any(|&o| near(o, c)));
+                if let Some(at) = next
+                    && !self.trade_paused.is_some_and(|t| now < t)
+                {
+                    if self.cooling(at, now) {
+                        return Some(Action::Wait("Waiting for the market".into()));
+                    }
+                    if let Some(look) = self.trade_look.as_mut() {
+                        look.asked = Some(at);
+                    }
+                    return click(
+                        at,
+                        "Looking at an item the market offers".into(),
+                        Intent::Navigate,
+                    );
+                }
+                self.trade_look = None;
+                return self.back_to_listings(r, now);
+            }
+            let due = self.trade_next.is_none_or(|t| now >= t)
+                && !self.trade_paused.is_some_and(|t| now < t);
+            if trading
+                && due
+                && r.market
+                && self.requests.is_none()
+                && self.errand.is_none()
+                && r.button(Button::CollectMarket).is_none()
+                && (r.button(Button::Expired).is_none() || self.relists_left == 0)
+                && let Some(tab) = r.button(Button::OffersTab)
+                && !self.cooling(tab, now)
+            {
+                self.trade_next = Some(now + MARKET_EVERY);
+                self.trade_look = Some(TradeLook {
+                    since: now,
+                    opened: Vec::new(),
+                    asked: None,
+                    item: None,
+                    unread: None,
+                });
+                return click(
+                    tab,
+                    "Looking at what the market offers (trading)".into(),
+                    Intent::Navigate,
+                );
+            }
+            None
+        }
     }
 
     /// On the market's Requests tab with nothing (more) to do there: its Your Listings tab.
@@ -7501,6 +8118,19 @@ pub mod vision {
         /// gold). Only reported under that title; "Gems Gain" beside it is never pressed, nor
         /// anything on "Buy From Market" (same layout, a gem price beside).
         FillRequest,
+        /// The market's Offers tab (its green arrow), while another of its tabs is showing.
+        /// Only reported under the market's title.
+        OffersTab,
+        /// "Buy From Market"'s gold "Gold Price" (buys one at the price under it), and its
+        /// "Gems Price" (one for the gems under it: only ever pressed by a trade the gem
+        /// settings allow, see [`Brain::in_offers`]). Only reported under that title.
+        BuyGold,
+        BuyGems,
+        /// "Expired" on one of the market's listings: an offer that didn't sell in time. Only
+        /// reported under the market's title.
+        Expired,
+        /// "Relist Item" on an expired offer's dialog: puts it up again as it was (free).
+        Relist,
 
         // ---- Building (see `Brain::build`) ----
         /// A selected piece of furniture's "Upgrade" (green arrow, in the bar along the
@@ -7611,6 +8241,11 @@ pub mod vision {
         pub request_cards: Vec<(u32, u32)>,
         /// "Fulfill From Inventory" is open: what it reads.
         pub request: Option<RequestDeal>,
+        /// The market on its Offers tab, and where to tap each of the item cards it shows.
+        pub offers_tab: bool,
+        pub offer_items: Vec<(u32, u32)>,
+        /// "Buy From Market" is open: what it reads.
+        pub buy: Option<MarketBuy>,
         /// The gold on the finished trade that [`Button::CollectMarket`] collects ("x378",
         /// "x18k"), when it pays gold and reads clearly.
         pub trade_gold: Option<u64>,
@@ -7677,6 +8312,17 @@ pub mod vision {
         pub gain: Option<u64>,
         pub value: Option<u64>,
         pub stock: Option<u64>,
+    }
+
+    /// An item as "Buy From Market" shows it: its base value, how many the shop has ("In
+    /// Inventory"), and the lowest offer for it in gold and in gems (the prices on "Gold
+    /// Price" and "Gems Price"; a "-" there, no offer, reads as none). None where unread.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct MarketBuy {
+        pub value: Option<u64>,
+        pub stock: Option<u64>,
+        pub gold: Option<u64>,
+        pub gems: Option<u64>,
     }
 
     impl Reading {
@@ -7899,6 +8545,16 @@ pub mod vision {
         // The Collection Book's "PAGE UNLOCKED" (large HUD): its title and its green OK.
         ("page_title", 0, 1313, 174, 27),
         ("page_ok", 175, 1313, 106, 26),
+        // Trading (large HUD): the market's Offers tab (its green arrow) and that tab
+        // selected; "Buy From Market" and its "Gold Price" and "Gems Price" labels; an expired
+        // offer's "Expired" and its dialog's "Relist Item".
+        ("market_offers_tab", 0, 1340, 21, 18),
+        ("market_offers_on", 0, 1358, 49, 16),
+        ("buy_title", 0, 1374, 64, 19),
+        ("buy_gold", 0, 1393, 54, 17),
+        ("buy_gems", 0, 1410, 54, 17),
+        ("listing_expired", 0, 1427, 33, 14),
+        ("listing_relist", 0, 1441, 57, 17),
     ];
 
     /// Text templates and what they say: the characters the text reader knows.
@@ -8091,6 +8747,9 @@ pub mod vision {
         market_title: Ui,
         requests_on: Ui,
         fulfill_title: Ui,
+        /// The market's Offers tab selected, and "Buy From Market".
+        offers_on: Ui,
+        buy_title: Ui,
         glyphs: Glyphs,
         /// [`Self::glyphs`] plus the "x" and "k" of a finished trade's amount ("x18k").
         trade_glyphs: Glyphs,
@@ -8491,6 +9150,28 @@ pub mod vision {
                         Button::FillRequest,
                         Ui::new(&["fulfill_gold"], false, Zone::Center, 0.85).aim(0, 9),
                     ),
+                    // Trading. In colour: the Offers tab is a green arrow (Requests' is cyan),
+                    // "Gold Price" is on yellow and "Gems Price" on blue, "Expired" is red.
+                    (
+                        Button::OffersTab,
+                        Ui::new(&["market_offers_tab"], false, Zone::Center, 0.85),
+                    ),
+                    (
+                        Button::BuyGold,
+                        Ui::new(&["buy_gold"], false, Zone::Center, 0.85).aim(0, 9),
+                    ),
+                    (
+                        Button::BuyGems,
+                        Ui::new(&["buy_gems"], false, Zone::Center, 0.85).aim(0, 9),
+                    ),
+                    (
+                        Button::Expired,
+                        Ui::new(&["listing_expired"], false, Zone::Center, 0.85),
+                    ),
+                    (
+                        Button::Relist,
+                        Ui::new(&["listing_relist"], true, Zone::Center, 0.85),
+                    ),
                 ],
                 tutorial_box: Ui::new(&["tutorial_box"], true, Zone::TopMiddleRight, 0.85),
                 more: Ui::new(&["dialog_more"], false, Zone::Bottom, 0.9),
@@ -8526,6 +9207,8 @@ pub mod vision {
                 market_title: Ui::new(&["market_title"], true, Zone::Center, 0.85),
                 requests_on: Ui::new(&["market_requests_on"], false, Zone::Center, 0.85),
                 fulfill_title: Ui::new(&["fulfill_title"], true, Zone::Center, 0.85),
+                offers_on: Ui::new(&["market_offers_on"], false, Zone::Center, 0.85),
+                buy_title: Ui::new(&["buy_title"], true, Zone::Center, 0.85),
                 glyphs: Glyphs::build(TEXT_STRIPS),
                 trade_glyphs: Glyphs::build(
                     &[
@@ -8629,6 +9312,7 @@ pub mod vision {
             let (gold, gems) = (OnceLock::new(), OnceLock::new());
             let (market, requests_on, fulfill) =
                 (OnceLock::new(), OnceLock::new(), OnceLock::new());
+            let (offers_on, buy_title) = (OnceLock::new(), OnceLock::new());
             let mut jobs: Vec<Box<dyn Fn() + Sync + '_>> = Vec::new();
             // First the gray and colour pyramids, side by side (the searches wait for them),
             // and the world's copy.
@@ -8678,6 +9362,8 @@ pub mod vision {
                 (&self.market_title, &market),
                 (&self.requests_on, &requests_on),
                 (&self.fulfill_title, &fulfill),
+                (&self.offers_on, &offers_on),
+                (&self.buy_title, &buy_title),
             ] {
                 jobs.push(Box::new(move || {
                     let _ = slot.set(ui.find(c).map(|m| m.rect));
@@ -8773,6 +9459,13 @@ pub mod vision {
                 || has(Button::RequestsTab);
             let requests_on = requests_on.filter(|_| market.is_some());
             let fulfill: Option<Rect> = fulfill.into_inner().flatten();
+            // Trading: the Offers tab only under the market's title (and not once selected),
+            // the buy buttons only under "Buy From Market".
+            let offers_on = offers_on
+                .into_inner()
+                .flatten()
+                .filter(|_| market.is_some());
+            let buy_title: Option<Rect> = buy_title.into_inner().flatten();
             // The pet's screen: its Back counts wherever it sits, and its arrows aren't the
             // tutorial's (see below).
             r.pet = pet.into_inner().unwrap_or(false) && has(Button::Back);
@@ -8800,6 +9493,11 @@ pub mod vision {
                         || (*b == Button::RequestsTab
                             && (market.is_none() || requests_on.is_some()))
                         || (*b == Button::ListingsTab && market.is_none())
+                        || (*b == Button::OffersTab
+                            && (market.is_none() || offers_on.is_some()))
+                        || (*b == Button::Expired && market.is_none())
+                        || (matches!(b, Button::BuyGold | Button::BuyGems)
+                            && buy_title.is_none())
                         || (*b == Button::FillRequest && fulfill.is_none())
                         || (warning && covered(*b))
                     {
@@ -8992,6 +9690,7 @@ pub mod vision {
             };
             let (fill_label, collect_label) =
                 (label(Button::FillRequest), label(Button::CollectMarket));
+            let (buy_gold, buy_gems) = (label(Button::BuyGold), label(Button::BuyGems));
             r.market = market.is_some();
             if let Some(tab) = requests_on {
                 r.requests_tab = true;
@@ -8999,6 +9698,18 @@ pub mod vision {
                     r.request_cards.push(card.center());
                     r.seen.push(("Request".into(), card));
                 }
+            }
+            if let Some(tab) = offers_on {
+                r.offers_tab = true;
+                for card in offer_items(c, tab) {
+                    r.offer_items.push(card.center());
+                    r.seen.push(("Offer".into(), card));
+                }
+            }
+            if buy_title.is_some()
+                && let Some(l) = buy_gold
+            {
+                r.buy = Some(self.market_buy(c, l, buy_gems));
             }
             if fulfill.is_some() {
                 r.request =
@@ -9450,6 +10161,26 @@ pub mod vision {
             self.glyphs.read(&c.orig, price)
         }
 
+        /// The gem price in row `r` (work space): its characters from the first one that isn't
+        /// part of the gem before it (whose light facets read as text: a run with gem-blue in it).
+        fn gem_price_text(&self, c: &Canvas, r: Rect) -> String {
+            let row = c.to_orig(r);
+            let img = &c.orig;
+            let gem = |p: &Rect| {
+                let blue = (p.y..p.y + p.h)
+                    .flat_map(|y| (p.x..p.x + p.w).map(move |x| (x, y)))
+                    .filter(|&(x, y)| is_gem_blue(img.get(x, y)))
+                    .count();
+                blue * 10 >= (p.w * p.h) as usize
+            };
+            let parts = runs(img, row);
+            let Some(first) = parts.iter().find(|p| !gem(p)) else {
+                return String::new();
+            };
+            let price = Rect::new(first.x, row.y, row.x + row.w - first.x, row.h);
+            self.glyphs.read(img, price)
+        }
+
         /// Like [`Library::text`], with a space where a gap between characters is a word's
         /// ("12 Hours"), for [`parse_number`].
         fn words(&self, c: &Canvas, r: Rect) -> String {
@@ -9515,6 +10246,42 @@ pub mod vision {
                 gain: read(at(-16.0, 16.0, 83.0, 24.0)),
                 value: read(at(133.0, -78.0, 50.0, 18.0)),
                 stock: read(at(133.0, -57.0, 50.0, 18.0)),
+            }
+        }
+
+        /// "Buy From Market"'s numbers, placed from its "Gold Price" label (`gold`, as matched)
+        /// and "Gems Price" (`gems`): the base value and "In Inventory" up and right of them
+        /// (printed flush right, after a coin and a crate), and each price under its label
+        /// (after its coin or gem).
+        fn market_buy(&self, c: &Canvas, gold: Rect, gems: Option<Rect>) -> MarketBuy {
+            let k = gold.w as f32 / 54.0;
+            let at = |from: Rect, dx: f32, dy: f32, w: f32, h: f32| {
+                Rect::new(
+                    (from.x as f32 + dx * k).max(0.0) as u32,
+                    (from.y as f32 + dy * k).max(0.0) as u32,
+                    (w * k) as u32,
+                    (h * k) as u32,
+                )
+                .clamp(c.size().0, c.size().1)
+            };
+            // The last word of a row: its number, whatever the icon before it read as.
+            let row = |dy: f32| {
+                let words = self.words(c, at(gold, 120.0, dy, 66.0, 16.0));
+                parse_count(words.rsplit(' ').next().unwrap_or(""))
+            };
+            let price = |label: Rect| {
+                parse_count(&self.price_text(c, at(label, -30.0, 17.0, 115.0, 18.0)))
+                    .filter(|&p| p > 0)
+            };
+            let gem_price = |label: Rect| {
+                parse_count(&self.gem_price_text(c, at(label, -30.0, 17.0, 115.0, 18.0)))
+                    .filter(|&p| p > 0)
+            };
+            MarketBuy {
+                value: row(-77.0).filter(|&v| v > 0),
+                stock: row(-57.0),
+                gold: price(gold),
+                gems: gems.and_then(gem_price),
             }
         }
 
@@ -9764,6 +10531,39 @@ pub mod vision {
                     .filter(|&(x, y)| is_request_lit(img.get(x, y)))
                     .count();
                 lit * 5 >= (bg.w * bg.h) as usize * 3
+            })
+            .collect()
+    }
+
+    /// The market's Offers tab: its six item cards (three by two), their top-left corners from
+    /// the selected tab's match (work space, at the template's size), and their size.
+    const OFFER_ITEMS: [(i32, i32); 6] = [
+        (-78, 34),
+        (13, 34),
+        (103, 34),
+        (-78, 105),
+        (13, 105),
+        (103, 105),
+    ];
+    const OFFER_ITEM: (u32, u32) = (84, 68);
+
+    /// The Offers tab's item cards (all six: each opens "Buy From Market").
+    pub fn offer_items(c: &Canvas, tab: Rect) -> Vec<Rect> {
+        let k = tab.w as f32 / 49.0;
+        let s = |v: u32| (v as f32 * k).round() as u32;
+        let img = c.image();
+        OFFER_ITEMS
+            .iter()
+            .filter_map(|&(dx, dy)| {
+                let x = tab.x as i32 + (dx as f32 * k).round() as i32;
+                let y = tab.y as i32 + (dy as f32 * k).round() as i32;
+                let card = Rect::new(
+                    u32::try_from(x).ok()?,
+                    u32::try_from(y).ok()?,
+                    s(OFFER_ITEM.0),
+                    s(OFFER_ITEM.1),
+                );
+                (card.x + card.w <= img.w && card.y + card.h <= img.h).then_some(card)
             })
             .collect()
     }
@@ -11007,5 +11807,472 @@ pub mod vision {
         let cream = r > 200 && g > 190 && b > 150 && r - b >= 12 && r - b < 70;
         let yellow = r > 200 && g > 180 && b < 170 && r - b >= 70;
         cream || yellow
+    }
+}
+
+pub mod trade {
+    //! Trading on the market for profit: buying what the market offers for well under what the
+    //! shop sells it for, by the user's rules ([`TradeMode::Manual`]) or a risk level
+    //! ([`TradeMode::Auto`]). Pure bookkeeping and judgement: what "Buy From Market" shows
+    //! comes in as numbers, and what the bot bought goes in the [`Ledger`].
+    //!
+    //! How it makes gold (from how players do it, and what the screens show):
+    //! - "Buy From Market" shows an item's base value: what a customer pays for it in the shop,
+    //!   with no tax (more with a surcharge). Players sell for less than that on the market all
+    //!   the time (live, 2026-12-19: a Squire Sword worth 90 offered for 25). An item bought
+    //!   well under its base value sells to the next customer who wants it, or through the
+    //!   bot's own offers (priced over the base value), at a profit.
+    //! - Each buy must pay enough to be worth a place in the inventory (a least profit in %
+    //!   and in gold), the shop mustn't hold many already (they sell one at a time), and the
+    //!   gold spent is capped per item and per day. Higher risk: thinner margins, more of the
+    //!   gold, more stock that may sit unsold.
+    //! - Every price seen is kept ([`PriceBook`]): the market's history, per item.
+    //!
+    //! Gems are spent only with [`Settings::trade_gems`] on, from gems already owned, within
+    //! [`Settings::trade_gem_cap`] a day, and only on an item whose base value brings at least
+    //! [`Limits::gold_per_gem`] for each gem. Nothing here ever buys anything with real money.
+
+    use crate::types::{Risk, Settings, TradeMode};
+    use serde::{Deserialize, Serialize};
+    use std::collections::BTreeMap;
+
+    /// The market's tax on a 12-hour offer, in % of the price (what the game's offer summary
+    /// shows coming in).
+    pub const TAX_PCT: u64 = 10;
+    /// Prices older than this are forgotten.
+    pub const HISTORY_SECS: u64 = 7 * 24 * 60 * 60;
+    /// At most this many prices kept per item.
+    pub const QUOTES_KEPT: usize = 200;
+    /// A price seen again this soon after the last one, unchanged, isn't stored again.
+    pub const SAME_QUOTE_SECS: u64 = 10 * 60;
+    /// At most this many items' prices kept (the ones seen longest ago go first).
+    pub const ITEMS_KEPT: usize = 2_000;
+
+    /// An item as the bot tells items apart on the market: by its base value (an item's
+    /// quality changes it too). The market's names aren't read.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+    pub struct ItemKey {
+        pub value: u64,
+    }
+
+    impl std::fmt::Display for ItemKey {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "an item worth {}", self.value)
+        }
+    }
+
+    /// What the market showed for an item at one look (Unix seconds `at`): the lowest offer
+    /// for it in gold and in gems (`None`: no offer).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Quote {
+        pub at: u64,
+        pub gold: Option<u64>,
+        pub gems: Option<u64>,
+    }
+
+    /// The prices the bot has seen on the market, per item. Kept between sessions (see
+    /// [`Trader::save`]).
+    #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+    pub struct PriceBook {
+        quotes: BTreeMap<u64, Vec<Quote>>,
+    }
+
+    impl PriceBook {
+        /// Remember `q` for `key`. Prices older than [`HISTORY_SECS`] are dropped, and one
+        /// seen again unchanged within [`SAME_QUOTE_SECS`] isn't stored twice.
+        pub fn see(&mut self, key: ItemKey, q: Quote) {
+            let list = self.quotes.entry(key.value).or_default();
+            if let Some(last) = list.last()
+                && last.gold == q.gold
+                && last.gems == q.gems
+                && q.at.saturating_sub(last.at) < SAME_QUOTE_SECS
+            {
+                return;
+            }
+            list.push(q);
+            list.retain(|x| q.at.saturating_sub(x.at) < HISTORY_SECS);
+            if list.len() > QUOTES_KEPT {
+                list.drain(..list.len() - QUOTES_KEPT);
+            }
+            if self.quotes.len() > ITEMS_KEPT {
+                let oldest = self
+                    .quotes
+                    .iter()
+                    .min_by_key(|(_, l)| l.last().map_or(0, |q| q.at))
+                    .map(|(&k, _)| k);
+                if let Some(k) = oldest {
+                    self.quotes.remove(&k);
+                }
+            }
+        }
+
+        pub fn quotes(&self, key: ItemKey) -> &[Quote] {
+            self.quotes.get(&key.value).map_or(&[], Vec::as_slice)
+        }
+
+        /// The item's usual lowest gold price over the last two days before `now` (the
+        /// median), and how many prices it was taken from.
+        pub fn usual_gold(&self, key: ItemKey, now: u64) -> Option<(u64, usize)> {
+            let mut asks: Vec<u64> = self
+                .quotes(key)
+                .iter()
+                .filter(|q| q.at <= now && now - q.at < 2 * 24 * 60 * 60)
+                .filter_map(|q| q.gold)
+                .collect();
+            if asks.is_empty() {
+                return None;
+            }
+            asks.sort_unstable();
+            Some((asks[asks.len() / 2], asks.len()))
+        }
+
+        /// How many items have prices kept.
+        pub fn len(&self) -> usize {
+            self.quotes.len()
+        }
+
+        pub fn is_empty(&self) -> bool {
+            self.quotes.is_empty()
+        }
+    }
+
+    /// The limits a buy is judged by: the user's rules, or those of a risk level.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Limits {
+        /// Least profit, in % of the price, selling at the base value.
+        pub min_profit_pct: u64,
+        /// Least profit on each item, in gold (a place in the inventory is worth something).
+        pub min_gain: u64,
+        /// Most of the gold on hand spent on one item (each look at it), and spent on trades
+        /// in a day (of the day's first gold), in %.
+        pub per_item_pct: u64,
+        pub daily_pct: u64,
+        /// Buy none of an item the shop already has this many of.
+        pub max_stock: u64,
+        /// Least base value per gem spent, in gold (gem buys).
+        pub gold_per_gem: u64,
+        /// Most to pay for one, in gold (0 = no limit).
+        pub max_price: u64,
+    }
+
+    impl Limits {
+        /// The limits `settings` trade by, or `None` with trading off.
+        pub fn of(settings: &Settings) -> Option<Self> {
+            match settings.trade_mode {
+                TradeMode::Off => None,
+                TradeMode::Manual => {
+                    let r = &settings.trade_rules;
+                    Some(Self {
+                        min_profit_pct: r.min_profit_pct.into(),
+                        min_gain: r.min_gain,
+                        per_item_pct: r.per_item_pct.min(100).into(),
+                        daily_pct: r.daily_pct.min(100).into(),
+                        max_stock: r.max_stock.into(),
+                        gold_per_gem: r.gold_per_gem,
+                        max_price: r.max_price,
+                    })
+                }
+                TradeMode::Auto => Some(Self::risk(settings.trade_risk)),
+            }
+        }
+
+        /// The limits of a risk level. Higher risk: thinner margins, more of the gold spent,
+        /// more stock held (which may sit unsold), gems spent for less.
+        pub fn risk(risk: Risk) -> Self {
+            let (profit, gain, per, daily, stock, gem) = match risk {
+                Risk::Low => (60, 2_000, 1, 3, 2, 50_000),
+                Risk::Medium => (35, 500, 2, 8, 5, 20_000),
+                Risk::High => (15, 100, 5, 20, 10, 8_000),
+            };
+            Self {
+                min_profit_pct: profit,
+                min_gain: gain,
+                per_item_pct: per,
+                daily_pct: daily,
+                max_stock: stock,
+                gold_per_gem: gem,
+                max_price: 0,
+            }
+        }
+    }
+
+    /// One buy the bot made.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Bought {
+        pub key: ItemKey,
+        pub at: u64,
+        /// What it cost, in gold or (`gems`) in gems.
+        pub price: u64,
+        pub gems: bool,
+    }
+
+    /// How many buys are kept in the [`Ledger`]'s list (the totals count every one).
+    pub const BUYS_KEPT: usize = 500;
+
+    /// What the bot's trades have bought: kept between sessions.
+    #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+    pub struct Ledger {
+        /// The latest buys, oldest first.
+        pub buys: Vec<Bought>,
+        /// The day (Unix days) the counts below are for, the gold it began with, and the gold
+        /// and gems spent on trades that day.
+        pub day: u64,
+        pub day_gold: u64,
+        pub day_spent: u64,
+        pub day_gems: u64,
+        /// In all: items bought, gold and gems spent, and the base value of what was bought
+        /// (what customers pay for it).
+        pub items: u64,
+        pub spent: u64,
+        pub gems_spent: u64,
+        pub value: u64,
+    }
+
+    impl Ledger {
+        /// Start a new day's counts if `now` is on a later day than the last (`gold`: on hand
+        /// now, the day's budget is taken from it: the first gold seen that day, 0 unknown).
+        pub fn roll(&mut self, now: u64, gold: u64) {
+            let day = now / 86_400;
+            if day > self.day {
+                self.day = day;
+                self.day_gold = 0;
+                self.day_spent = 0;
+                self.day_gems = 0;
+            }
+            if self.day_gold == 0 {
+                self.day_gold = gold;
+            }
+        }
+
+        /// A buy for `price` (gold, or gems) sent at `now` (`gold` on hand): charged to that
+        /// day's budget at once, so one that can't be confirmed still counts against it.
+        /// (A charge for a day already over goes on the current one.)
+        pub fn charge(&mut self, price: u64, gems: bool, now: u64, gold: u64) {
+            self.roll(now, gold);
+            if gems {
+                self.day_gems = self.day_gems.saturating_add(price);
+            } else {
+                self.day_spent = self.day_spent.saturating_add(price);
+            }
+        }
+
+        /// One of `key` bought for `price` (gold, or gems) at `now`: charged, and counted.
+        pub fn bought(&mut self, key: ItemKey, price: u64, gems: bool, now: u64) {
+            self.charge(price, gems, now, 0);
+            self.record(key, price, gems, now);
+        }
+
+        /// One of `key` that showed up in the inventory after a buy for `price` (already
+        /// [`Ledger::charge`]d when it was sent): counted in the totals.
+        pub fn record(&mut self, key: ItemKey, price: u64, gems: bool, now: u64) {
+            if gems {
+                self.gems_spent = self.gems_spent.saturating_add(price);
+            } else {
+                self.spent = self.spent.saturating_add(price);
+            }
+            self.items += 1;
+            self.value = self.value.saturating_add(key.value);
+            self.buys.push(Bought {
+                key,
+                at: now,
+                price,
+                gems,
+            });
+            if self.buys.len() > BUYS_KEPT {
+                self.buys.drain(..self.buys.len() - BUYS_KEPT);
+            }
+        }
+    }
+
+    /// A buy worth making: one of `key` for `price` gold, or gems with `gems`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Buy {
+        pub key: ItemKey,
+        pub price: u64,
+        pub gems: bool,
+        /// The gold it should bring over its price, sold at its base value (for gems: the
+        /// whole base value).
+        pub gain: u64,
+    }
+
+    /// May a market buy (in gems with `gems`) still be paid for under `settings`?
+    pub fn may_pay(settings: &Settings, gems: bool) -> bool {
+        settings.trade_mode != TradeMode::Off
+            && settings.use_market
+            && (!gems || (settings.trade_gems && settings.trade_gem_cap > 0))
+    }
+
+    /// What one sale on the market at `price` brings after its tax.
+    pub fn after_tax(price: u64) -> u64 {
+        price.saturating_mul(100 - TAX_PCT) / 100
+    }
+
+    /// What "Buy From Market" shows for an item: its base value, how many the shop has, and
+    /// the lowest offers for it in gold and in gems.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Offer {
+        pub value: u64,
+        pub stock: u64,
+        pub gold: Option<u64>,
+        pub gems: Option<u64>,
+    }
+
+    /// The bot's trading: the prices it has seen and what it bought.
+    #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+    #[serde(default)]
+    pub struct Trader {
+        pub book: PriceBook,
+        pub ledger: Ledger,
+    }
+
+    impl Trader {
+        fn path(dir: &std::path::Path) -> std::path::PathBuf {
+            dir.join("trades.json")
+        }
+
+        /// What was kept in `dir` (nothing if there is no file or it doesn't read).
+        pub fn load(dir: &std::path::Path) -> Self {
+            std::fs::read_to_string(Self::path(dir))
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default()
+        }
+
+        pub fn save(&self, dir: &std::path::Path) {
+            if let Ok(text) = serde_json::to_string(self) {
+                let _ = std::fs::create_dir_all(dir);
+                let tmp = dir.join("trades.json.tmp");
+                if std::fs::write(&tmp, text).is_ok() {
+                    let _ = std::fs::rename(&tmp, Self::path(dir));
+                }
+            }
+        }
+
+        /// Should the bot buy one of what `offer` shows, with `gold` and `gems` on hand, having
+        /// spent `here` gold on it on this look already, at `now`? Gold first; gems only when
+        /// the settings allow them and gold won't do. `Err` says why not (gold's reason).
+        pub fn judge(
+            &self,
+            settings: &Settings,
+            offer: &Offer,
+            gold: u64,
+            gems: u64,
+            here: u64,
+            now: u64,
+        ) -> Result<Buy, String> {
+            let limits = Limits::of(settings).ok_or("trading is off")?;
+            if offer.value == 0 {
+                return Err("its base value didn't read".into());
+            }
+            if offer.stock >= limits.max_stock {
+                return Err(format!(
+                    "the shop has {} of it already ({} at most)",
+                    offer.stock, limits.max_stock
+                ));
+            }
+            self.judge_gold(&limits, offer, gold, here, now)
+                .or_else(|why| {
+                    self.judge_gems(settings, &limits, offer, gems, now)
+                        .map_err(|_| why)
+                })
+        }
+
+        fn judge_gold(
+            &self,
+            limits: &Limits,
+            offer: &Offer,
+            gold: u64,
+            here: u64,
+            now: u64,
+        ) -> Result<Buy, String> {
+            let key = ItemKey { value: offer.value };
+            let price = offer.gold.ok_or("nobody offers it for gold")?;
+            if limits.max_price > 0 && price > limits.max_price {
+                return Err(format!(
+                    "{price} gold is over the {} limit",
+                    limits.max_price
+                ));
+            }
+            if price >= offer.value {
+                return Err(format!(
+                    "{price} gold is no less than its base value ({})",
+                    offer.value
+                ));
+            }
+            let gain = offer.value.saturating_sub(price);
+            let pct = gain * 100 / price.max(1);
+            if gain == 0 || pct < limits.min_profit_pct {
+                return Err(format!(
+                    "{price} gold for it would bring {pct}% at its base value, under the {}% wanted",
+                    limits.min_profit_pct
+                ));
+            }
+            if gain < limits.min_gain {
+                return Err(format!(
+                    "it would make {gain} gold, under the {} wanted on one item",
+                    limits.min_gain
+                ));
+            }
+            if price > gold {
+                return Err(format!("{price} gold is more than the gold on hand"));
+            }
+            let per_item = gold.saturating_mul(limits.per_item_pct) / 100;
+            if here.saturating_add(price) > per_item {
+                return Err(format!(
+                    "another at {price} gold is over the {}% of the gold allowed on one item",
+                    limits.per_item_pct
+                ));
+            }
+            let mut ledger = self.ledger.clone();
+            ledger.roll(now, gold);
+            let daily = ledger.day_gold.saturating_mul(limits.daily_pct) / 100;
+            if ledger.day_spent.saturating_add(price) > daily {
+                return Err(format!(
+                    "today's trades spent their {}% of the gold already",
+                    limits.daily_pct
+                ));
+            }
+            Ok(Buy {
+                key,
+                price,
+                gems: false,
+                gain,
+            })
+        }
+
+        fn judge_gems(
+            &self,
+            settings: &Settings,
+            limits: &Limits,
+            offer: &Offer,
+            gems: u64,
+            now: u64,
+        ) -> Result<Buy, String> {
+            if !settings.trade_gems || settings.trade_gem_cap == 0 {
+                return Err("trading with gems is off".into());
+            }
+            let price = offer
+                .gems
+                .filter(|&p| p > 0)
+                .ok_or("nobody offers it for gems")?;
+            if offer.value / price < limits.gold_per_gem {
+                return Err(format!(
+                    "{price} gems for {} gold of base value is under {} gold a gem",
+                    offer.value, limits.gold_per_gem
+                ));
+            }
+            let mut ledger = self.ledger.clone();
+            ledger.roll(now, 0);
+            let left = u64::from(settings.trade_gem_cap).saturating_sub(ledger.day_gems);
+            if price > left.min(gems) {
+                return Err("today's gems for trading are spent".into());
+            }
+            Ok(Buy {
+                key: ItemKey { value: offer.value },
+                price,
+                gems: true,
+                gain: offer.value,
+            })
+        }
     }
 }

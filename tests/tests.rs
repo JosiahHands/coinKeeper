@@ -1315,7 +1315,18 @@ mod bot {
     //! - fulfill_lowball_big_hud_960x540: the same for a Mintyleaf Herb: value 270, none in
     //!   inventory, Gold Gain 92.
     //! - buy_offer_gems_big_hud_960x540: "Buy From Market" (an offer): Gold Price 1,200 and
-    //!   Gems Price 2 (never pressed, nor anything else on it).
+    //!   Gems Price 2 (pressed only by a trade that opened it).
+    //!
+    //! Trading (v0.5.0, level-33 shop, 37.28M gold, 580 gems), in the same pieces:
+    //! - market_offers_big_hud_960x540: the Offers tab, six item cards.
+    //! - buy_cheap_big_hud_960x540: "Buy From Market" for a Squire Sword: base value 90, none
+    //!   in inventory, 25 gold or 2 gems.
+    //! - buy_dear_big_hud_960x540: the same for a Glow Shroom: value 120, 1,020 gold or 2 gems.
+    //! - buy_full_big_hud_960x540: a Tailwind (820, for 955 gold) after Gold Price, "Your
+    //!   inventory is full." over its title.
+    //! - market_expired_big_hud_960x540: Your Listings with three offers "Expired" and the "+".
+    //! - offer_expired_big_hud_960x540: an expired offer's dialog: Cancel, Relist Item.
+    //! - offer_relisted_big_hud_960x540: the same after Relist Item ("Expiring In 11h 59m").
     //!
     //! The market at the large HUD size, kept in pieces the same way (level-31 shop, gold
     //! 30.36M, December 2026):
@@ -1631,6 +1642,28 @@ mod bot {
         ("craft_notice_big_hud_960x540", 46325, 0, 420, 100, 120),
         // Live in v0.4.3: the shop's bottom bar with four finished crafts.
         ("crafts_ready_big_hud_960x540", 53395, 0, 400, 960, 140),
+        // Trading (v0.5.0), live at the large HUD: see the list at the top.
+        ("market_offers_big_hud_960x540", 59955, 0, 0, 110, 62),
+        ("market_offers_big_hud_960x540", 60017, 520, 0, 440, 62),
+        ("market_offers_big_hud_960x540", 60079, 243, 54, 477, 450),
+        ("buy_cheap_big_hud_960x540", 60529, 0, 0, 110, 62),
+        ("buy_cheap_big_hud_960x540", 60591, 520, 0, 440, 62),
+        ("buy_cheap_big_hud_960x540", 60653, 243, 54, 477, 450),
+        ("buy_dear_big_hud_960x540", 61103, 0, 0, 110, 62),
+        ("buy_dear_big_hud_960x540", 61165, 520, 0, 440, 62),
+        ("buy_dear_big_hud_960x540", 61227, 243, 54, 477, 450),
+        ("market_expired_big_hud_960x540", 61677, 0, 0, 110, 62),
+        ("market_expired_big_hud_960x540", 61739, 520, 0, 440, 62),
+        ("market_expired_big_hud_960x540", 61801, 243, 54, 477, 450),
+        ("offer_expired_big_hud_960x540", 62251, 0, 0, 110, 62),
+        ("offer_expired_big_hud_960x540", 62313, 520, 0, 440, 62),
+        ("offer_expired_big_hud_960x540", 62375, 243, 54, 477, 450),
+        ("offer_relisted_big_hud_960x540", 62825, 0, 0, 110, 62),
+        ("offer_relisted_big_hud_960x540", 62887, 520, 0, 440, 62),
+        ("offer_relisted_big_hud_960x540", 62949, 243, 54, 477, 450),
+        ("buy_full_big_hud_960x540", 63399, 0, 0, 110, 62),
+        ("buy_full_big_hud_960x540", 63461, 520, 0, 440, 62),
+        ("buy_full_big_hud_960x540", 63523, 243, 54, 477, 450),
     ];
 
     pub(super) fn fixture(name: &str) -> Image {
@@ -3405,6 +3438,63 @@ mod bot {
     }
 
     #[test]
+    fn a_complete_that_keeps_not_fitting_is_tried_again_less_and_less_often() {
+        // Live (v0.5.0 dev): left alone, the "COMPLETE" went out of view while the camera
+        // stayed on the counter; after 2 min it was tried again (three taps into design mode and
+        // out), didn't fit, and so on every 2 to 5 min. Each time, the wait doubles.
+        let shop = |complete: bool| Reading {
+            size: (600, 338),
+            shop: true,
+            buttons: [(Button::City, (29, 305)), (Button::Craft, (542, 306))]
+                .into_iter()
+                .chain(complete.then_some((Button::FurnitureComplete, (303, 119))))
+                .collect(),
+            ..Reading::default()
+        };
+        let design = Reading {
+            size: (600, 338),
+            buttons: vec![
+                (Button::EditShop, (566, 313)),
+                (Button::DesignDone, (301, 304)),
+            ],
+            ..Reading::default()
+        };
+        let mut b = brain_with(no_build(), ALL);
+        let t0 = Instant::now();
+        // Three taps that don't go in, from `from` s: left alone (the last "COMPLETE" seen
+        // 72 s on).
+        let fail = |b: &mut Brain, from: u64| {
+            for n in 0..20u64 {
+                let now = t0 + Duration::from_secs(from + n * 4);
+                let r = if n % 2 == 0 {
+                    shop(true)
+                } else {
+                    design.clone()
+                };
+                if let Action::Click { at, .. } = b.decide(&r, now) {
+                    b.clicked(at, now);
+                    b.reacted(at);
+                }
+            }
+            assert!(b.take_notes().iter().any(|n| n.contains("won't go in")));
+        };
+        // Out of view until `secs` s: tried again then?
+        let retried = |b: &mut Brain, secs: u64| {
+            b.decide(&shop(false), t0 + Duration::from_secs(secs));
+            b.take_notes().iter().any(|n| n.contains("no longer shows"))
+        };
+        fail(&mut b, 0);
+        assert!(!retried(&mut b, 72 + 110));
+        assert!(retried(&mut b, 72 + 125));
+        fail(&mut b, 400);
+        assert!(!retried(&mut b, 472 + 230), "4 min the second time");
+        assert!(retried(&mut b, 472 + 245));
+        fail(&mut b, 1_000);
+        assert!(!retried(&mut b, 1_072 + 470), "8 min the third");
+        assert!(retried(&mut b, 1_072 + 485));
+    }
+
+    #[test]
     fn two_finished_upgrades_close_together_are_both_finished() {
         // Each "COMPLETE" counts its own taps: two pieces finishing about the same time (each
         // tapped again while the camera moves) are no reason to leave either alone. (In v0.4.3
@@ -3620,6 +3710,36 @@ mod bot {
                 assert!(read(name).button(Button::Accept).is_none(), "{name}");
             }
         }
+    }
+
+    #[test]
+    fn a_gift_that_cant_be_taken_is_turned_away() {
+        // Live (v0.5.0 dev): with the inventory full, Accept does nothing ("Your inventory is
+        // full." over the dialog). After three presses with no reaction, Refuse.
+        let r = read("gift_960x540.png");
+        let mut b = real_brain(Settings::default());
+        let t0 = Instant::now();
+        for n in 0..3u64 {
+            let now = t0 + Duration::from_secs(n * 6);
+            match b.decide(&r, now) {
+                Action::Click { at, intent, .. } => {
+                    assert_eq!((Some(at), intent), (r.button(Button::Accept), Intent::Gift));
+                    b.clicked(at, now);
+                    b.no_reaction(at, now + Duration::from_secs(2));
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        let (at, intent) = click_of(b.decide(&r, t0 + Duration::from_secs(20)));
+        assert_eq!(
+            (Some(at), intent),
+            (r.button(Button::Refuse), Intent::Refuse)
+        );
+        assert!(
+            b.take_notes()
+                .iter()
+                .any(|n| n.contains("nothing happened"))
+        );
     }
 
     #[test]
@@ -5661,7 +5781,9 @@ mod bot {
             for hud in vision::HUD_SIZES {
                 let c = Canvas::with_hud(fixture(name), hud);
                 let r = Library::get().read(&c);
-                for (b, at) in &r.buttons {
+                // (Buy From Market's gem price is read, but only ever pressed when the gem
+                // settings allow it: see trades_only_by_its_settings.)
+                for (b, at) in r.buttons.iter().filter(|(b, _)| *b != Button::BuyGems) {
                     assert!(!vision::costly_at(c.image(), *at), "{name} {hud}: {b:?}");
                 }
                 for mut b in brains() {
@@ -6563,11 +6685,12 @@ missing_requirements_960x540 1.6 |
             // HUD size: they were captured at the larger one).
             (
                 "market_1280x673 1",
-                "AddSlot@383,248 Close@613,150 MarketSlot@383,329 RequestsTab@530,185",
+                "AddSlot@383,248 Close@613,150 MarketSlot@383,329 OffersTab@469,185 RequestsTab@530,185",
             ),
             (
                 "market_trade_done_960x540 1",
-                "AddSlot@380,264 Close@609,167 CollectMarket@455,289 RequestsTab@526,202",
+                "AddSlot@380,264 Close@609,167 CollectMarket@455,289 OffersTab@465,202 \
+                 RequestsTab@526,202",
             ),
             // v0.4.0: offers and trade slots: the quantity step's arrows (placed from its Next),
             // and Trade Slot Purchase's gold button (never the gem one).
@@ -6581,7 +6704,10 @@ missing_requirements_960x540 1.6 |
             ),
         ];
         let new_screens = [
-            ("buy_offer_gems_big_hud_960x540 1.6", "Close@432,67"),
+            (
+                "buy_offer_gems_big_hud_960x540 1.6",
+                "BuyGems@364,278 BuyGold@237,278 Close@432,67",
+            ),
             (
                 "fulfill_lowball_big_hud_960x540 1.6",
                 "Close@432,67 FillRequest@237,278",
@@ -6592,16 +6718,17 @@ missing_requirements_960x540 1.6 |
             ),
             (
                 "market_collect_big_hud_960x540 1.6",
-                "AddSlot@200,163 Close@429,66 CollectMarket@202,270 RequestsTab@346,101",
+                "AddSlot@200,163 Close@429,66 CollectMarket@202,270 OffersTab@285,101 \
+                 RequestsTab@346,101",
             ),
             // (With the Your Listings tab the bot goes back to before leaving.)
             (
                 "market_requests_again_big_hud_960x540 1.6",
-                "Close@429,66 ListingsTab@193,101",
+                "Close@429,66 ListingsTab@193,101 OffersTab@253,100",
             ),
             (
                 "market_requests_big_hud_960x540 1.6",
-                "Close@429,66 ListingsTab@193,101",
+                "Close@429,66 ListingsTab@193,101 OffersTab@253,100",
             ),
             // (M1: offers and trade slots.)
             (
@@ -6610,7 +6737,8 @@ missing_requirements_960x540 1.6 |
             ),
             (
                 "market_listings_big_hud_960x540 1.6",
-                "AddSlot@200,163 Close@429,66 CollectMarket@202,270 MarketSlot@273,162 RequestsTab@346,101",
+                "AddSlot@200,163 Close@429,66 CollectMarket@202,270 MarketSlot@273,162 \
+                 OffersTab@285,101 RequestsTab@346,101",
             ),
             (
                 "offer_duration_48h_big_hud_960x540 1.6",
@@ -6774,6 +6902,34 @@ missing_requirements_960x540 1.6 |
                 "City@29,305 CollectCraft@480,309 Craft@542,306 Design@250,312 \
                  FurnitureComplete@215,33 Goals@141,310",
             ),
+            // v0.5.0: the market's Offers tab (also beside the other two, from v0.4.0's
+            // screens on), its Buy From Market dialog (both prices, the gem one pressed only
+            // when the gem settings allow it), and expired offers put up again.
+            (
+                "market_offers_big_hud_960x540 1.6",
+                "Close@429,66 ListingsTab@193,101 RequestsTab@346,101",
+            ),
+            (
+                "buy_cheap_big_hud_960x540 1.6",
+                "BuyGems@364,278 BuyGold@237,278 Close@432,67",
+            ),
+            (
+                "buy_dear_big_hud_960x540 1.6",
+                "BuyGems@364,278 BuyGold@237,278 Close@432,67",
+            ),
+            (
+                "buy_full_big_hud_960x540 1.6",
+                "BuyGems@364,278 BuyGold@237,278 Close@432,67",
+            ),
+            (
+                "market_expired_big_hud_960x540 1.6",
+                "AddSlot@200,163 Close@429,66 Expired@272,188 OffersTab@285,101 RequestsTab@346,101",
+            ),
+            (
+                "offer_expired_big_hud_960x540 1.6",
+                "Close@430,76 Relist@363,268",
+            ),
+            ("offer_relisted_big_hud_960x540 1.6", "Close@430,76"),
         ];
         let mut want: std::collections::BTreeMap<String, String> = V030_BUTTONS
             .lines()
@@ -9359,6 +9515,409 @@ missing_requirements_960x540 1.6 |
         assert!(why.contains("Surcharg") || why.contains("Sell"), "{why}");
         assert!(at.0 > 1000, "{at:?} {why}");
     }
+    // ---- Trading (v0.5.0) ----
+
+    #[test]
+    fn reads_the_markets_offers_tab_and_buy_dialog() {
+        let r = at_big("market_offers_big_hud_960x540");
+        assert!(r.market && r.offers_tab && !r.requests_tab, "{:?}", r.seen);
+        assert_eq!(r.button(Button::OffersTab), None);
+        assert!(r.button(Button::RequestsTab).is_some() && r.button(Button::ListingsTab).is_some());
+        let got: Vec<_> = r.offer_items.iter().map(|&p| px_of(&r, p)).collect();
+        let want = [
+            (560, 434),
+            (802, 434),
+            (1042, 434),
+            (560, 623),
+            (802, 623),
+            (1042, 623),
+        ];
+        assert_eq!(got.len(), 6, "{got:?}");
+        for (g, w) in got.iter().zip(want) {
+            assert!(near(*g, w, 25), "{got:?}");
+        }
+        // "Buy From Market": base value, In Inventory, and both prices.
+        for (name, want) in [
+            ("buy_cheap_big_hud_960x540", (90, 0, 25, 2)),
+            ("buy_dear_big_hud_960x540", (120, 0, 1_020, 2)),
+            ("buy_full_big_hud_960x540", (820, 0, 955, 2)),
+        ] {
+            let r = at_big(name);
+            let b = r.buy.unwrap_or_else(|| panic!("{name}: {:?}", r.seen));
+            assert_eq!(
+                (b.value, b.stock, b.gold, b.gems),
+                (Some(want.0), Some(want.1), Some(want.2), Some(want.3)),
+                "{name}"
+            );
+            assert!(!r.market && !r.offers_tab && r.request.is_none(), "{name}");
+            let gold = r.button(Button::BuyGold).expect("Gold Price");
+            let gems = r.button(Button::BuyGems).expect("Gems Price");
+            assert!(
+                near(px_of(&r, gold), (632, 740), 25),
+                "{:?}",
+                px_of(&r, gold)
+            );
+            assert!(
+                near(px_of(&r, gems), (970, 740), 25),
+                "{:?}",
+                px_of(&r, gems)
+            );
+        }
+        // Your Listings with offers that expired: the first "Expired", and the Offers tab.
+        let r = at_big("market_expired_big_hud_960x540");
+        let exp = r.button(Button::Expired).expect("Expired");
+        assert!(near(px_of(&r, exp), (727, 501), 25), "{:?}", px_of(&r, exp));
+        let tab = r.button(Button::OffersTab).expect("Offers tab");
+        assert!(near(px_of(&r, tab), (762, 270), 20), "{:?}", px_of(&r, tab));
+        let r = at_big("offer_expired_big_hud_960x540");
+        let relist = r.button(Button::Relist).expect("Relist Item");
+        assert!(
+            near(px_of(&r, relist), (967, 714), 25),
+            "{:?}",
+            px_of(&r, relist)
+        );
+        assert_eq!(
+            at_big("offer_relisted_big_hud_960x540").button(Button::Relist),
+            None
+        );
+        // None of it anywhere else.
+        let names = SCREENS
+            .iter()
+            .map(|s| s.0)
+            .chain(PIECES.iter().map(|p| p.0));
+        for name in
+            names.filter(|n| !n.contains("market") && !n.contains("offer") && !n.contains("buy_"))
+        {
+            for hud in vision::HUD_SIZES {
+                let r = Library::get().read(&Canvas::with_hud(fixture(name), hud));
+                assert!(
+                    !r.offers_tab && r.offer_items.is_empty() && r.buy.is_none(),
+                    "{name} at {hud}"
+                );
+                for b in [
+                    Button::OffersTab,
+                    Button::BuyGold,
+                    Button::BuyGems,
+                    Button::Expired,
+                    Button::Relist,
+                ] {
+                    assert_eq!(r.button(b), None, "{name} at {hud}: {b:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn puts_expired_offers_up_again() {
+        let t0 = Instant::now();
+        let t = |s| t0 + Duration::from_secs(s);
+        let list = at_big("market_expired_big_hud_960x540");
+        let dialog = at_big("offer_expired_big_hud_960x540");
+        let done = at_big("offer_relisted_big_hud_960x540");
+        let mut b = real_brain(Settings::default());
+        let (at, intent, why) = press(&mut b, &list, t(0));
+        assert_eq!(
+            (Some(at), intent),
+            (list.button(Button::Expired), Intent::Navigate),
+            "{why}"
+        );
+        let (at, intent, why) = press(&mut b, &dialog, t(2));
+        assert_eq!(
+            (Some(at), intent),
+            (dialog.button(Button::Relist), Intent::Relist),
+            "{why}"
+        );
+        // Relisted: its dialog is closed.
+        let (at, intent, why) = press(&mut b, &done, t(4));
+        assert_eq!(
+            (Some(at), intent),
+            (done.button(Button::Close), Intent::Close),
+            "{why}"
+        );
+        // With the market off, neither is pressed.
+        let off = Settings {
+            use_market: false,
+            ..Settings::default()
+        };
+        for r in [&list, &dialog] {
+            if let Action::Click { at, .. } = real_brain(off.clone()).decide(r, t(0)) {
+                assert!(
+                    Some(at) != r.button(Button::Expired) && Some(at) != r.button(Button::Relist)
+                );
+            }
+        }
+    }
+
+    /// Manual trading rules that buy the Squire Sword (worth 90) for 25 gold.
+    fn cheap_rules() -> Settings {
+        Settings {
+            trade_mode: coinkeeper::types::TradeMode::Manual,
+            trade_rules: coinkeeper::types::TradeRules {
+                min_profit_pct: 50,
+                min_gain: 10,
+                ..Default::default()
+            },
+            ..Settings::default()
+        }
+    }
+
+    /// Your Listings with nothing else to do there (the expired offers left out).
+    fn quiet_listings() -> Reading {
+        let mut r = at_big("market_expired_big_hud_960x540");
+        r.buttons.retain(|(b, _)| *b != Button::Expired);
+        r
+    }
+
+    #[test]
+    fn buys_what_the_market_offers_well_under_its_value() {
+        let t0 = Instant::now();
+        let t = |ms: u64| t0 + Duration::from_millis(ms);
+        let list = quiet_listings();
+        let offers = at_big("market_offers_big_hud_960x540");
+        let cheap = at_big("buy_cheap_big_hud_960x540");
+        let mut b = real_brain(cheap_rules());
+        // Your Listings: the Offers tab; there, the first card.
+        let (at, intent, why) = press(&mut b, &list, t(0));
+        assert_eq!(
+            (Some(at), intent),
+            (list.button(Button::OffersTab), Intent::Navigate),
+            "{why}"
+        );
+        let (at, intent, why) = press(&mut b, &offers, t(2_000));
+        assert_eq!(
+            (at, intent),
+            (offers.offer_items[0], Intent::Navigate),
+            "{why}"
+        );
+        // The sword: bought for gold, the price and gold checked again before the press
+        // (the gold counter trusted once two frames agree, as every frame is observed).
+        b.observe(&cheap);
+        b.observe(&cheap);
+        let (at, intent, why) = match b.decide(&cheap, t(4_000)) {
+            Action::Click { at, intent, why } => (at, intent, why),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            (Some(at), intent),
+            (cheap.button(Button::BuyGold), Intent::MarketBuy),
+            "{why}"
+        );
+        assert!(why.contains("25 gold"), "{why}");
+        let pay = b.buying().expect("a market buy");
+        assert_eq!((pay.gems, pay.price, pay.on_hand), (false, 25, 37_280_000));
+        b.clicked(at, t(4_000));
+        b.reacted(at);
+        assert_eq!(b.buying(), None);
+        // Until "In Inventory" reads one more, it waits...
+        assert!(matches!(b.decide(&cheap, t(5_000)), Action::Wait(_)));
+        assert!(b.take_bought().is_empty());
+        // ...then counts it, and buys another.
+        let mut one = cheap.clone();
+        one.buy.as_mut().unwrap().stock = Some(1);
+        let (at, intent, why) = press(&mut b, &one, t(6_000));
+        assert_eq!(
+            (Some(at), intent),
+            (one.button(Button::BuyGold), Intent::MarketBuy),
+            "{why}"
+        );
+        let bought = b.take_bought();
+        assert_eq!(bought.len(), 1);
+        assert_eq!(
+            (bought[0].key.value, bought[0].price, bought[0].gems),
+            (90, 25, false)
+        );
+        assert_eq!(b.trader.ledger.items, 1);
+        assert!(b.take_trades_changed());
+        // That one never shows: the game didn't sell it (live: "Your inventory is full.").
+        // The dialog is closed, and nothing more is bought for a while.
+        assert!(matches!(b.decide(&one, t(8_000)), Action::Wait(_)));
+        let (at, intent, why) = press(&mut b, &one, t(11_000));
+        assert_eq!(
+            (Some(at), intent),
+            (one.button(Button::Close), Intent::Close),
+            "{why}"
+        );
+        assert!(b.take_notes().iter().any(|n| n.contains("didn't sell")));
+        assert!(b.take_bought().is_empty());
+        if let Action::Click { at, .. } = b.decide(&list, t(20_000)) {
+            assert_ne!(Some(at), list.button(Button::OffersTab));
+        }
+    }
+
+    #[test]
+    fn trades_only_by_its_settings() {
+        let t0 = Instant::now();
+        let t = |s: u64| t0 + Duration::from_secs(s);
+        let list = quiet_listings();
+        let dear = at_big("buy_dear_big_hud_960x540");
+        let cheap = at_big("buy_cheap_big_hud_960x540");
+        let offers = at_big("market_offers_big_hud_960x540");
+        // Trading off (the default): no look at the offers, and their dialogs are closed.
+        let mut b = real_brain(Settings::default());
+        if let Action::Click { at, .. } = b.decide(&list, t(0)) {
+            assert_ne!(Some(at), list.button(Button::OffersTab));
+        }
+        let (at, intent) = click_of(real_brain(Settings::default()).decide(&cheap, t(0)));
+        assert_eq!(
+            (Some(at), intent),
+            (cheap.button(Button::Close), Intent::Close)
+        );
+        // A dialog the bot didn't open is closed even with trading on.
+        let (at, intent) = click_of(real_brain(cheap_rules()).decide(&cheap, t(0)));
+        assert_eq!(
+            (Some(at), intent),
+            (cheap.button(Button::Close), Intent::Close)
+        );
+        // A look: the Glow Shroom (worth 120) at 1,020 gold isn't bought...
+        let open = |s: Settings| {
+            let mut b = real_brain(s);
+            press(&mut b, &list, t(0));
+            press(&mut b, &offers, t(2));
+            b.observe(&dear);
+            b.observe(&dear);
+            b
+        };
+        let mut b = open(cheap_rules());
+        let (at, intent, why) = press(&mut b, &dear, t(4));
+        assert_eq!(
+            (Some(at), intent),
+            (dear.button(Button::Close), Intent::Close),
+            "{why}"
+        );
+        assert!(why.contains("Not buying"), "{why}");
+        // ...nor for its 2 gems, with gems off...
+        let gems = |on: bool, cap: u32| Settings {
+            trade_gems: on,
+            trade_gem_cap: cap,
+            trade_rules: coinkeeper::types::TradeRules {
+                gold_per_gem: 50,
+                ..cheap_rules().trade_rules
+            },
+            ..cheap_rules()
+        };
+        for s in [gems(false, 10), gems(true, 0), gems(true, 1)] {
+            let mut b = open(s);
+            let (at, intent, why) = press(&mut b, &dear, t(4));
+            assert_eq!(
+                (Some(at), intent),
+                (dear.button(Button::Close), Intent::Close),
+                "{why}"
+            );
+        }
+        // ...but is with gems allowed (120 a gem, over the 50 wanted), within the day's cap.
+        let mut b = open(gems(true, 10));
+        let (at, intent, why) = match b.decide(&dear, t(4)) {
+            Action::Click { at, intent, why } => (at, intent, why),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            (Some(at), intent),
+            (dear.button(Button::BuyGems), Intent::MarketBuy),
+            "{why}"
+        );
+        assert_eq!(
+            b.buying().map(|p| (p.gems, p.price, p.on_hand)),
+            Some((true, 2, 580))
+        );
+        // Right before the press, the settings as they are then: still all for it, or not.
+        assert_eq!(b.still_buys(&gems(true, 10)), Ok(()));
+        for s in [gems(true, 1), gems(false, 10), Settings::default()] {
+            assert!(b.still_buys(&s).is_err());
+        }
+        // Sent: the 2 gems count against the day's cap at once, shown or not.
+        b.clicked(at, t(4));
+        assert_eq!(b.trader.ledger.day_gems, 2);
+        let deal = coinkeeper::bot::trade::Offer {
+            value: 120,
+            stock: 0,
+            gold: None,
+            gems: Some(2),
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!(
+            b.trader
+                .judge(&gems(true, 3), &deal, 0, 580, 0, now)
+                .is_err()
+        );
+        assert!(
+            b.trader
+                .judge(&gems(true, 4), &deal, 0, 580, 0, now)
+                .is_ok()
+        );
+        // A click that failed partway may still have bought it: charged all the same, never
+        // counted as bought.
+        let mut f = open(gems(true, 10));
+        click_of(f.decide(&dear, t(4)));
+        f.buy_maybe_sent();
+        f.click_failed();
+        assert_eq!((f.trader.ledger.day_gems, f.trader.ledger.items), (2, 0));
+        assert_eq!(f.buying(), None);
+    }
+
+    #[test]
+    fn a_market_buy_is_paid_only_if_a_fresh_frame_reads_the_same() {
+        use coinkeeper::bot::{MarketPay, Recheck};
+        let big = vision::HUD_SIZES[1];
+        let img = fixture("buy_dear_big_hud_960x540");
+        let r = Library::get().read(&Canvas::with_hud(img.clone(), big));
+        let frame = Frame {
+            width: img.w,
+            height: img.h,
+            rgba: img
+                .px
+                .iter()
+                .flat_map(|p| [p[0], p[1], p[2], 255])
+                .collect(),
+        };
+        let gold = r.button(Button::BuyGold).unwrap();
+        let gem = r.button(Button::BuyGems).unwrap();
+        let check = |at, pay| Recheck::new(&frame, &r, big, at).buying(pay).check(&frame);
+        // (The Glow Shroom: worth 120, none in the shop.)
+        let pay = |gems, price, on_hand| {
+            Some(MarketPay {
+                value: 120,
+                stock: 0,
+                gems,
+                price,
+                on_hand,
+            })
+        };
+        assert_eq!(check(gold, pay(false, 1_020, 37_280_000)), Ok(()));
+        assert!(
+            check(gold, pay(false, 1_000, 37_280_000))
+                .unwrap_err()
+                .contains("price")
+        );
+        assert!(
+            check(gold, pay(false, 1_020, 3_000_000))
+                .unwrap_err()
+                .contains("gold")
+        );
+        // The gem button: only as a gem buy, at its price, with the gems on hand.
+        assert_eq!(check(gem, pay(true, 2, 580)), Ok(()));
+        assert!(check(gem, pay(true, 3, 580)).unwrap_err().contains("price"));
+        assert!(check(gem, pay(true, 2, 100)).unwrap_err().contains("gems"));
+        assert!(check(gem, None).unwrap_err().contains("gems"));
+        assert!(
+            check(gem, pay(false, 1_020, 37_280_000))
+                .unwrap_err()
+                .contains("gems")
+        );
+        // A gem buy decided for the gold button's spot isn't pressed there.
+        assert!(check(gold, pay(true, 2, 580)).is_err());
+        // Nor is any buy decided for another item at the same price.
+        for (value, stock) in [(9_000, 0), (120, 3)] {
+            let other = MarketPay {
+                value,
+                stock,
+                ..pay(true, 2, 580).unwrap()
+            };
+            assert!(check(gem, Some(other)).unwrap_err().contains("item"));
+        }
+    }
 }
 
 mod live_settings {
@@ -9565,7 +10124,8 @@ mod live_settings {
             _x: u32,
             _y: u32,
             cancel: &dyn Fn() -> bool,
-            still_valid: &mut dyn FnMut(&Frame) -> bool,
+            still_valid: &mut dyn FnMut(&Frame, &mut dyn FnMut()) -> bool,
+            _view: &mut dyn screen::View,
         ) -> Result<(), String> {
             // Like Background mode waiting for the user's mouse to be still: a moment in which
             // the click can still be called off.
@@ -9577,7 +10137,7 @@ mod live_settings {
                 std::thread::sleep(Duration::from_millis(5));
             }
             let fresh = self.capture()?;
-            if !still_valid(&fresh) {
+            if !still_valid(&fresh, &mut || {}) {
                 return Err(screen::CLICK_STALE_ERR.into());
             }
             let fake = self.fake.clone();
@@ -9649,10 +10209,10 @@ mod live_settings {
     }
 
     #[test]
-    fn live_view_shows_twenty_pictures_a_second_while_the_bot_waits() {
+    fn live_view_shows_thirty_pictures_a_second_while_the_bot_waits() {
         // A screen the bot only waits on for now (nothing recognized, not yet time to tap past
-        // it), in a game that animates: a steady 20 pictures a second (it was 15 at most, and
-        // none at all during each wait).
+        // it), in a game that animates at 60 frames a second: a steady 30 pictures a second (it
+        // was 20, and before that 15 at most, and none at all during each wait).
         let fake = FakeGame::new(Frame {
             width: 1280,
             height: 673,
@@ -9671,7 +10231,7 @@ mod live_settings {
         // From the second picture on (the first look takes longer). The typical gap shows the
         // pace; the overall rate only that it never runs ahead of it (a busy CI machine may
         // stall a picture now and then).
-        assert!(times.len() >= 20, "only {} pictures in 4 s", times.len());
+        assert!(times.len() >= 30, "only {} pictures in 4 s", times.len());
         let times = &times[1..];
         let fps = (times.len() - 1) as f64 / (times[times.len() - 1] - times[0]).as_secs_f64();
         let mut gaps: Vec<u128> = times
@@ -9680,8 +10240,8 @@ mod live_settings {
             .collect();
         gaps.sort_unstable();
         let median = gaps[gaps.len() / 2];
-        assert!((40..=70).contains(&median), "median gap {median} ms");
-        assert!(fps <= 21.0, "{fps:.1} pictures/s");
+        assert!((25..=45).contains(&median), "median gap {median} ms");
+        assert!(fps <= 31.0, "{fps:.1} pictures/s");
     }
 
     #[test]
@@ -11568,5 +12128,341 @@ mod live_view {
                 "{label}: leaves the picture"
             );
         }
+    }
+}
+
+mod trade {
+    //! Trading on the market for profit (`bot::trade`): the limits of each mode and risk level,
+    //! what is worth buying, the record of buys and the prices seen.
+    use coinkeeper::bot::trade::{
+        BUYS_KEPT, HISTORY_SECS, ItemKey, Ledger, Limits, Offer, PriceBook, Quote, SAME_QUOTE_SECS,
+        TAX_PCT, Trader, after_tax, may_pay,
+    };
+    use coinkeeper::types::{Risk, Settings, TradeMode, TradeRules};
+
+    const T0: u64 = 1_800_000_000;
+    const GOLD: u64 = 10_000_000;
+
+    fn auto(risk: Risk) -> Settings {
+        Settings {
+            trade_mode: TradeMode::Auto,
+            trade_risk: risk,
+            ..Settings::default()
+        }
+    }
+
+    fn offer(value: u64, gold: Option<u64>, gems: Option<u64>) -> Offer {
+        Offer {
+            value,
+            stock: 0,
+            gold,
+            gems,
+        }
+    }
+
+    #[test]
+    fn trading_is_off_by_default_and_never_spends_gems_unasked() {
+        let s = Settings::default();
+        assert_eq!(s.trade_mode, TradeMode::Off);
+        assert!(!s.trade_gems && s.trade_gem_cap == 0);
+        assert_eq!(Limits::of(&s), None);
+        let t = Trader::default();
+        let deal = offer(100_000, Some(10_000), Some(1));
+        assert!(t.judge(&s, &deal, GOLD, 1_000, 0, T0).is_err());
+        assert!(!may_pay(&s, false) && !may_pay(&s, true));
+        let on = auto(Risk::High);
+        assert!(may_pay(&on, false) && !may_pay(&on, true));
+        let gems = Settings {
+            trade_gems: true,
+            trade_gem_cap: 5,
+            ..on.clone()
+        };
+        assert!(may_pay(&gems, true));
+        let no_market = Settings {
+            use_market: false,
+            ..gems
+        };
+        assert!(!may_pay(&no_market, false));
+    }
+
+    #[test]
+    fn higher_risk_takes_thinner_margins_and_more_gold() {
+        let (low, mid, high) = (
+            Limits::risk(Risk::Low),
+            Limits::risk(Risk::Medium),
+            Limits::risk(Risk::High),
+        );
+        assert!(
+            low.min_profit_pct > mid.min_profit_pct && mid.min_profit_pct > high.min_profit_pct
+        );
+        assert!(low.min_gain > mid.min_gain && mid.min_gain > high.min_gain);
+        assert!(low.per_item_pct < mid.per_item_pct && mid.per_item_pct < high.per_item_pct);
+        assert!(low.daily_pct < mid.daily_pct && mid.daily_pct < high.daily_pct);
+        assert!(low.max_stock < mid.max_stock && mid.max_stock < high.max_stock);
+        assert!(low.gold_per_gem > mid.gold_per_gem && mid.gold_per_gem > high.gold_per_gem);
+        assert_eq!(Limits::of(&auto(Risk::Low)), Some(low));
+        // The user's own rules, as set.
+        let m = Limits::of(&Settings {
+            trade_mode: TradeMode::Manual,
+            trade_rules: TradeRules {
+                min_profit_pct: 40,
+                min_gain: 900,
+                per_item_pct: 3,
+                daily_pct: 12,
+                max_stock: 4,
+                gold_per_gem: 30_000,
+                max_price: 55_000,
+            },
+            ..Settings::default()
+        })
+        .unwrap();
+        assert_eq!(
+            (
+                m.min_profit_pct,
+                m.min_gain,
+                m.per_item_pct,
+                m.daily_pct,
+                m.max_stock
+            ),
+            (40, 900, 3, 12, 4)
+        );
+        assert_eq!((m.gold_per_gem, m.max_price), (30_000, 55_000));
+    }
+
+    #[test]
+    fn buys_only_well_under_the_base_value() {
+        let t = Trader::default();
+        let s = auto(Risk::Medium);
+        // Worth 10,000 to a customer, offered for 6,000: 66% and 4,000 gold more.
+        let buy = t
+            .judge(&s, &offer(10_000, Some(6_000), Some(2)), GOLD, 1_000, 0, T0)
+            .unwrap();
+        assert_eq!(
+            (buy.key, buy.price, buy.gems, buy.gain),
+            (ItemKey { value: 10_000 }, 6_000, false, 4_000)
+        );
+        // Too little under it, in % or in gold, or at or over it: not bought.
+        for (value, price, why) in [
+            (10_000, 8_000, "25%"),
+            (1_000, 600, "400 gold"),
+            (10_000, 10_000, "no less than its base value"),
+            (10_000, 12_000, "no less than its base value"),
+        ] {
+            let e = t
+                .judge(&s, &offer(value, Some(price), None), GOLD, 0, 0, T0)
+                .unwrap_err();
+            assert!(e.contains(why), "{value} for {price}: {e}");
+        }
+        // No gold offer, the base value unread, or the shop holding enough of it already.
+        assert!(
+            t.judge(&s, &offer(10_000, None, None), GOLD, 0, 0, T0)
+                .unwrap_err()
+                .contains("gold")
+        );
+        assert!(
+            t.judge(&s, &offer(0, Some(1), None), GOLD, 0, 0, T0)
+                .is_err()
+        );
+        let stocked = Offer {
+            stock: 5,
+            ..offer(10_000, Some(6_000), None)
+        };
+        assert!(
+            t.judge(&s, &stocked, GOLD, 0, 0, T0)
+                .unwrap_err()
+                .contains("has 5")
+        );
+        // The user's most for one item.
+        let capped = Settings {
+            trade_mode: TradeMode::Manual,
+            trade_rules: TradeRules {
+                max_price: 5_000,
+                ..TradeRules::default()
+            },
+            ..Settings::default()
+        };
+        assert!(
+            t.judge(&capped, &offer(10_000, Some(6_000), None), GOLD, 0, 0, T0)
+                .unwrap_err()
+                .contains("limit")
+        );
+    }
+
+    #[test]
+    fn spends_within_the_gold_allowed_an_item_and_a_day() {
+        let s = auto(Risk::Medium);
+        let (per, daily) = (
+            Limits::risk(Risk::Medium).per_item_pct,
+            Limits::risk(Risk::Medium).daily_pct,
+        );
+        let deal = offer(100_000, Some(50_000), None);
+        let mut t = Trader::default();
+        // One item: as many as fit in its share of the gold.
+        let fit = GOLD * per / 100 / 50_000;
+        assert!(t.judge(&s, &deal, GOLD, 0, (fit - 1) * 50_000, T0).is_ok());
+        assert!(
+            t.judge(&s, &deal, GOLD, 0, fit * 50_000, T0)
+                .unwrap_err()
+                .contains("one item")
+        );
+        // What was spent on it counts, not the latest price: with 2% of 10,000 (200), one
+        // bought for 190 leaves no room for another at 90.
+        let manual = Settings {
+            trade_mode: coinkeeper::types::TradeMode::Manual,
+            trade_rules: coinkeeper::types::TradeRules {
+                min_profit_pct: 10,
+                min_gain: 1,
+                per_item_pct: 2,
+                daily_pct: 100,
+                ..Default::default()
+            },
+            ..Settings::default()
+        };
+        let cheap = offer(1_000, Some(90), None);
+        assert!(t.judge(&manual, &cheap, 10_000, 0, 0, T0).is_ok());
+        assert!(t.judge(&manual, &cheap, 10_000, 0, 190, T0).is_err());
+        // More than the gold on hand: never.
+        assert!(t.judge(&s, &deal, 40_000, 0, 0, T0).is_err());
+        // A day: once the day's share is spent, nothing until the next day.
+        t.ledger.roll(T0, GOLD);
+        for _ in 0..GOLD * daily / 100 / 50_000 {
+            t.ledger
+                .bought(ItemKey { value: 100_000 }, 50_000, false, T0);
+        }
+        assert!(
+            t.judge(&s, &deal, GOLD, 0, 0, T0)
+                .unwrap_err()
+                .contains("today")
+        );
+        assert!(t.judge(&s, &deal, GOLD, 0, 0, T0 + 86_400).is_ok());
+    }
+
+    #[test]
+    fn gems_buy_only_what_their_settings_allow() {
+        let t = Trader::default();
+        let gems = |on: bool, cap: u32| Settings {
+            trade_gems: on,
+            trade_gem_cap: cap,
+            ..auto(Risk::High)
+        };
+        let per_gem = Limits::risk(Risk::High).gold_per_gem;
+        // No gold offer worth it; 2 gems for an item worth 2x the least a gem must bring.
+        let deal = offer(per_gem * 2, Some(per_gem * 10), Some(2));
+        assert!(t.judge(&gems(false, 100), &deal, GOLD, 100, 0, T0).is_err());
+        assert!(t.judge(&gems(true, 0), &deal, GOLD, 100, 0, T0).is_err());
+        let buy = t.judge(&gems(true, 100), &deal, GOLD, 100, 0, T0).unwrap();
+        assert_eq!((buy.gems, buy.price), (true, 2));
+        // Not over the day's cap, nor the gems on hand, nor for too little a gem.
+        assert!(t.judge(&gems(true, 1), &deal, GOLD, 100, 0, T0).is_err());
+        assert!(t.judge(&gems(true, 100), &deal, GOLD, 1, 0, T0).is_err());
+        let thin = offer(per_gem, None, Some(2));
+        assert!(t.judge(&gems(true, 100), &thin, GOLD, 100, 0, T0).is_err());
+        let mut spent = Trader::default();
+        spent.ledger.roll(T0, GOLD);
+        spent.ledger.bought(ItemKey { value: 1 }, 99, true, T0);
+        assert!(
+            spent
+                .judge(&gems(true, 100), &deal, GOLD, 100, 0, T0)
+                .is_err()
+        );
+        assert!(
+            spent
+                .judge(&gems(true, 100), &deal, GOLD, 100, 0, T0 + 86_400)
+                .is_ok()
+        );
+        // Gold first, when gold will do.
+        let both = offer(per_gem * 2, Some(per_gem / 2), Some(2));
+        assert!(
+            !t.judge(&gems(true, 100), &both, GOLD, 100, 0, T0)
+                .unwrap()
+                .gems
+        );
+    }
+
+    #[test]
+    fn the_ledger_counts_every_buy_and_rolls_over_daily() {
+        let mut l = Ledger::default();
+        l.roll(T0, GOLD);
+        l.bought(ItemKey { value: 900 }, 300, false, T0);
+        l.bought(ItemKey { value: 5_000 }, 2, true, T0);
+        assert_eq!(
+            (l.items, l.spent, l.gems_spent, l.value),
+            (2, 300, 2, 5_900)
+        );
+        assert_eq!((l.day_spent, l.day_gems, l.day_gold), (300, 2, GOLD));
+        l.roll(T0 + 60, 1);
+        assert_eq!((l.day_spent, l.day_gold), (300, GOLD));
+        l.roll(T0 + 86_400, 7);
+        assert_eq!((l.day_spent, l.day_gems, l.day_gold), (0, 0, 7));
+        assert_eq!(l.items, 2);
+        // A buy sent is charged at once, and counted only once it shows; one decided on the
+        // day before (sent past midnight) goes on today, never back on the day that's over.
+        l.charge(5, false, T0 + 86_400, 0);
+        l.charge(3, true, T0, 0);
+        assert_eq!(
+            (l.day, l.day_spent, l.day_gems, l.items),
+            ((T0 + 86_400) / 86_400, 5, 3, 2)
+        );
+        l.record(ItemKey { value: 40 }, 5, false, T0 + 86_400);
+        assert_eq!((l.day_spent, l.items, l.spent), (5, 3, 305));
+        // A day whose first charge was in gems (its gold unknown) takes the next gold seen.
+        let mut g = Ledger::default();
+        g.charge(2, true, T0, 0);
+        g.roll(T0 + 5, GOLD);
+        assert_eq!((g.day_gold, g.day_gems), (GOLD, 2));
+        for _ in 0..BUYS_KEPT + 10 {
+            l.bought(ItemKey { value: 1 }, 1, false, T0);
+        }
+        assert_eq!(l.buys.len(), BUYS_KEPT);
+        assert_eq!(l.items as usize, BUYS_KEPT + 13);
+    }
+
+    #[test]
+    fn keeps_a_price_history_per_item() {
+        let mut b = PriceBook::default();
+        let key = ItemKey { value: 820 };
+        let q = |at, gold| Quote {
+            at,
+            gold: Some(gold),
+            gems: Some(2),
+        };
+        b.see(key, q(T0, 955));
+        // The same price again soon isn't kept twice; a new one, or later, is.
+        b.see(key, q(T0 + SAME_QUOTE_SECS - 1, 955));
+        assert_eq!(b.quotes(key).len(), 1);
+        b.see(key, q(T0 + 60, 900));
+        b.see(key, q(T0 + SAME_QUOTE_SECS + 60, 900));
+        assert_eq!(b.quotes(key).len(), 3);
+        assert_eq!(b.usual_gold(key, T0 + 3_600), Some((900, 3)));
+        assert_eq!(b.usual_gold(ItemKey { value: 1 }, T0), None);
+        // A week on, the old ones are gone.
+        b.see(key, q(T0 + HISTORY_SECS + 60, 1_000));
+        assert_eq!(b.quotes(key).len(), 2);
+        assert_eq!(b.len(), 1);
+        assert_eq!(after_tax(1_000), 1_000 * (100 - TAX_PCT) / 100);
+    }
+
+    #[test]
+    fn the_record_survives_a_restart() {
+        let dir = std::env::temp_dir().join(format!("ck-trades-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(Trader::load(&dir), Trader::default());
+        let mut t = Trader::default();
+        t.ledger.roll(T0, GOLD);
+        t.ledger.bought(ItemKey { value: 90 }, 25, false, T0);
+        t.book.see(
+            ItemKey { value: 90 },
+            Quote {
+                at: T0,
+                gold: Some(25),
+                gems: Some(2),
+            },
+        );
+        t.save(&dir);
+        assert_eq!(Trader::load(&dir), t);
+        // A broken file starts afresh rather than failing.
+        std::fs::write(dir.join("trades.json"), "{not json").unwrap();
+        assert_eq!(Trader::load(&dir), Trader::default());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -157,6 +157,103 @@ pub struct Settings {
     /// [`UPGRADE_EVERY_HOURS`]. A look taps the shop floor to find a piece, and each tap can
     /// select furniture or move the camera, time the counter isn't served: so only now and then.
     pub upgrade_every_hours: u32,
+
+    // ---- Trading (buying on the market to sell again; see `bot::trade`) ----
+    /// Whether, and by whose rules, the bot trades.
+    pub trade_mode: TradeMode,
+    /// [`TradeMode::Auto`]: how much risk to take (sets every limit).
+    pub trade_risk: Risk,
+    /// [`TradeMode::Manual`]: the user's own limits.
+    pub trade_rules: TradeRules,
+    /// Trades may be in gems as well as gold (gems already owned only: nothing is ever bought
+    /// with real money). Every mode.
+    pub trade_gems: bool,
+    /// With [`Self::trade_gems`] on: spend at most this many gems on trades a day (0 = none at
+    /// all).
+    pub trade_gem_cap: u32,
+}
+
+/// Whether, and by whose rules, the bot trades on the market for profit. Selling its own stock
+/// and filling requests (the Market settings) go on either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum TradeMode {
+    /// No trading.
+    #[default]
+    Off,
+    /// By [`Settings::trade_rules`].
+    Manual,
+    /// By [`Settings::trade_risk`]: the bot sets the limits itself.
+    Auto,
+}
+
+impl TradeMode {
+    pub const ALL: [TradeMode; 3] = [TradeMode::Off, TradeMode::Manual, TradeMode::Auto];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            TradeMode::Off => "Off",
+            TradeMode::Manual => "My rules",
+            TradeMode::Auto => "Auto (pick a risk level)",
+        }
+    }
+}
+
+/// How much risk [`TradeMode::Auto`] takes. Like trading stocks: higher risk aims at a higher
+/// return, with thinner margins, more of the gold spent and more stock held, which may sit
+/// unsold (or sell for less, with a discount), so it can lose more gold too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Risk {
+    Low,
+    #[default]
+    Medium,
+    High,
+}
+
+impl Risk {
+    pub const ALL: [Risk; 3] = [Risk::Low, Risk::Medium, Risk::High];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Risk::Low => "Low",
+            Risk::Medium => "Medium",
+            Risk::High => "High",
+        }
+    }
+}
+
+/// The user's trading limits ([`TradeMode::Manual`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TradeRules {
+    /// Buy only what sells at its base value (what a customer pays) for at least this % over
+    /// its price...
+    pub min_profit_pct: u16,
+    /// ...and at least this much gold more (a place in the inventory is worth something).
+    pub min_gain: u64,
+    /// Spend at most this % of the gold on hand on one item at a time, and this % of the
+    /// gold the day began with on trades in a day.
+    pub per_item_pct: u8,
+    pub daily_pct: u8,
+    /// Buy none of an item the shop already has this many of (they sell one at a time).
+    pub max_stock: u32,
+    /// With gems allowed: spend gems only on an item worth at least this much gold a gem.
+    pub gold_per_gem: u64,
+    /// Never pay more than this much gold for one item (0 = no limit).
+    pub max_price: u64,
+}
+
+impl Default for TradeRules {
+    fn default() -> Self {
+        Self {
+            min_profit_pct: 35,
+            min_gain: 500,
+            per_item_pct: 2,
+            daily_pct: 8,
+            max_stock: 5,
+            gold_per_gem: 20_000,
+            max_price: 0,
+        }
+    }
 }
 
 /// How the bot decides what to build. Whatever the mode, it pays in gold only (never gems)
@@ -442,6 +539,11 @@ impl Default for Settings {
             tuning: Tuning::Manual,
             auto_every_mins: 60,
             auto_scope: AutoScope::FULL,
+            trade_mode: TradeMode::Off,
+            trade_risk: Risk::Medium,
+            trade_rules: TradeRules::default(),
+            trade_gems: false,
+            trade_gem_cap: 0,
         }
     }
 }
@@ -572,6 +674,13 @@ pub struct BotStats {
     /// collected (as their cards read) plus requests filled. Also part of `gold_earned`.
     pub requests_filled: u32,
     pub market_gold: u64,
+    /// Trading: items bought, the gold and gems paid, and their base value in all (what
+    /// customers pay for them); expired offers put up again.
+    pub trades_bought: u32,
+    pub trade_gold_spent: u64,
+    pub trade_gems_spent: u64,
+    pub trade_value_bought: u64,
+    pub offers_relisted: u32,
     /// City buildings whose finished upgrade ("COMPLETE") was collected.
     pub buildings_completed: u32,
     /// Hero parties sent on quests, and finished quests collected.
