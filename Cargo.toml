@@ -5,6 +5,7 @@ edition = "2024"
 description = "Plays Shop Titans for you."
 license = "MIT"
 repository = "https://github.com/JosiahHands/coinKeeper"
+build = "app/frontEnd/build.rs"
 
 [lib]
 path = "app/lib.rs"
@@ -14,13 +15,14 @@ name = "coinkeeper"
 path = "app/frontEnd/gui.rs"
 
 [dependencies]
-eframe = "0.33"
-# Only for its "links" feature: without it, clicking a link in the app opens nothing.
-egui-winit = { version = "0.33", default-features = false, features = ["links"] }
+# The window: a web page (app/frontEnd/ui) in the system web view (WebView2, WKWebView,
+# WebKitGTK), its files built into the binary.
+tauri = { version = "2", default-features = false, features = ["wry", "common-controls-v6", "x11", "custom-protocol"] }
 serde = { version = "1", features = ["derive"] }
 toml = "0.9"
 dirs = "6"
-image = { version = "0.25", default-features = false, features = ["png"] }
+# png for the screen sheets, jpeg for the live view sent to the window.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 # Updater: GitHub Releases API + swapping in the new binary.
 ureq = "3"
 serde_json = "1"
@@ -80,6 +82,10 @@ identifier = "io.github.josiahhands.coinkeeper"
 publisher = "JosiahHands"
 category = "Game"
 
+[package.metadata.packager.deb]
+# The window is a web page in WebKitGTK.
+depends = ["libwebkit2gtk-4.1-0", "libgtk-3-0"]
+
 [package.metadata.packager.nsis]
 # Per-user install, so the in-app updater can replace the exe without admin rights.
 installer-mode = "currentUser"
@@ -95,6 +101,55 @@ opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
+
+# The window's libraries (Tauri, the web view, tokio...) are built for size. The bot (this
+# crate) and the crates it reads the screen with stay built for speed.
+[profile.release.package."*"]
+opt-level = "s"
+
+[profile.release.package.image]
+opt-level = 3
+
+[profile.release.package.png]
+opt-level = 3
+
+[profile.release.package.fdeflate]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
+[profile.release.package.simd-adler32]
+opt-level = 3
+
+[profile.release.package.crc32fast]
+opt-level = 3
+
+[profile.release.package.rayon]
+opt-level = 3
+
+[profile.release.package.rayon-core]
+opt-level = 3
+
+[profile.release.package.crossbeam-deque]
+opt-level = 3
+
+[profile.release.package.crossbeam-epoch]
+opt-level = 3
+
+[profile.release.package.crossbeam-utils]
+opt-level = 3
+
+[profile.release.package.zune-core]
+opt-level = 3
+
+[profile.release.package.zune-jpeg]
+opt-level = 3
+
+[build-dependencies]
+tauri-build = "2"
+image = { version = "0.25", default-features = false, features = ["png", "ico"] }
+serde_json = "1"
 
 [target.'cfg(not(windows))'.dependencies]
 self-replace = "1"

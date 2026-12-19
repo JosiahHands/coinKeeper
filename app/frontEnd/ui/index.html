@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>coinKeeper</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header id="top">
+    <div class="brand"><svg class="coin" viewBox="0 0 28 28"><use href="#coin"/></svg>coinKeeper</div>
+    <nav class="tabs" id="tabs">
+      <button data-tab="dashboard" class="on">Dashboard</button>
+      <button data-tab="stats">Stats</button>
+      <button data-tab="basic">Basic</button>
+      <button data-tab="advanced">Advanced</button>
+    </nav>
+    <div id="mini" title="Open the dashboard" hidden><span class="dot sm" id="mini-dot"></span><span id="mini-title"></span></div>
+  </header>
+
+  <main id="main">
+    <section id="page-dashboard">
+      <div id="setup" class="card" hidden></div>
+      <div id="dash">
+        <div>
+          <div class="card" id="control">
+            <div class="status-line">
+              <span id="status-dot" class="dot"></span>
+              <span class="status-title" id="status-title">Ready</span>
+              <span class="clock" id="clock" title="How long this session has run"></span>
+            </div>
+            <div class="muted" id="status-detail" style="margin-top:2px"></div>
+            <div id="needs"></div>
+            <a id="set-location" hidden>Set where Shop Titans is installed</a>
+            <button id="go">▶&nbsp; Start</button>
+            <div id="hotkey-line" class="small"></div>
+            <div id="notice" class="hint"></div>
+            <div class="chips" id="chips"></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><div class="grow"><div class="card-title">This session</div></div></div>
+            <div class="tiles" id="tiles"></div>
+            <div class="card-head" style="margin-top:14px"><div class="grow"><div class="card-title">In the game</div><div class="card-sub">Read off the screen</div></div></div>
+            <div class="tiles" id="hud"></div>
+            <div style="display:flex;margin-top:12px" class="small"><span class="muted" style="flex:1">Energy</span><b id="energy-val">—</b></div>
+            <div class="meter"><div id="energy" style="width:0"></div></div>
+            <div class="hint" id="foot" style="margin-top:8px"></div>
+          </div>
+        </div>
+        <div>
+          <div class="card">
+            <div class="card-head">
+              <div class="grow"><div class="card-title">Live view</div><div class="card-sub">What the bot sees and recognizes</div></div>
+              <label class="opt small" id="boxes-opt" hidden><input type="checkbox" id="boxes" checked>Boxes</label>
+            </div>
+            <div class="live-box">
+              <canvas id="live" hidden></canvas>
+              <div class="live-empty" id="live-empty"><svg class="coin" viewBox="0 0 28 28"><use href="#coin"/></svg>The game shows up here while the bot plays.</div>
+            </div>
+            <div class="hint" id="live-count" style="margin-top:4px"></div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <div class="grow"><div class="card-title">Activity</div><div class="card-sub">What the bot did, newest at the bottom</div></div>
+              <button class="btn sm" id="copy-log" hidden>Copy</button>
+              <button class="btn sm" id="open-record" title="The full activity log (activity.log), with times, and pictures of screens the bot didn't recognize (screens)">Open folder</button>
+            </div>
+            <div class="log selectable" id="log"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+    <section id="page-stats" hidden></section>
+    <section id="page-basic" hidden></section>
+    <section id="page-advanced" hidden></section>
+  </main>
+
+  <footer id="bar">
+    <span class="muted" id="version"></span><span class="muted">·</span>
+    <span id="update" style="display:flex;align-items:center;gap:8px"></span>
+    <label class="opt right" title="Off: you're told when an update is out and click to install it.&#10;On: updates install by themselves and the app restarts when the bot isn't playing."><input type="checkbox" id="auto-update">Install updates automatically</label>
+    <div id="save-error" class="small bad" hidden></div>
+  </footer>
+
+  <div class="modal" id="notes" hidden>
+    <div class="window">
+      <button class="close" id="notes-close" title="Close">✕</button>
+      <div class="card-title" id="notes-title"></div>
+      <div class="notes" id="notes-body"></div>
+      <div style="display:flex;align-items:center;gap:12px">
+        <button class="btn gold" id="notes-install">Install update</button>
+        <a id="notes-page">Open the release page</a>
+      </div>
+    </div>
+  </div>
+  <div id="tip" hidden></div>
+
+  <svg width="0" height="0" style="position:absolute">
+    <symbol id="coin" viewBox="0 0 28 28">
+      <circle cx="14" cy="14" r="14" fill="#f2b33d"/>
+      <circle cx="14" cy="14" r="10.1" fill="none" stroke="#c98a1c" stroke-width="1.7"/>
+      <circle cx="14" cy="14" r="4.2" fill="#ffd880"/>
+    </symbol>
+  </svg>
+  <script src="app.js"></script>
+</body>
+</html>

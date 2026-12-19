@@ -36,7 +36,7 @@ irm https://github.com/JosiahHands/coinKeeper/releases/latest/download/install.p
 
 ## Developers
 
-Rust stable. `app/frontEnd` is the GUI (egui), `app/backEnd` is the bot, `app/shared` holds types both use, `tests/` holds tests, and `tools/` is for AI dev tooling only.
+Rust stable. `app/frontEnd` is the window (Tauri 2: `gui.rs` behind a plain HTML/CSS/JS page in `ui/`, shown by the system web view: WebView2 on Windows, WebKit on macOS and Linux; on Linux, building needs `libwebkit2gtk-4.1-dev`), `app/backEnd` is the bot, `app/shared` holds types both use, `tests/` holds tests, and `tools/` is for AI dev tooling only.
 
 ```sh
 cargo run            # run the app

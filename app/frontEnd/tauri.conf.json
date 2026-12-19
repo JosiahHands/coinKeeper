@@ -1,0 +1,25 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "coinKeeper",
+  "identifier": "io.github.josiahhands.coinkeeper",
+  "build": {
+    "frontendDist": "ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "title": "coinKeeper",
+        "width": 1060,
+        "height": 760,
+        "minWidth": 560,
+        "minHeight": 480,
+        "backgroundColor": "#14161b",
+        "dragDropEnabled": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src ipc: http://ipc.localhost"
+    }
+  }
+}
