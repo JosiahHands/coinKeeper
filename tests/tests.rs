@@ -9732,6 +9732,34 @@ missing_requirements_960x540 1.6 |
             b.buying().map(|p| (p.gems, p.price, p.on_hand)),
             Some((true, 2, 580))
         );
+        // Right before the press, the settings as they are then: still all for it, or not.
+        assert_eq!(b.still_buys(&gems(true, 10)), Ok(()));
+        for s in [gems(true, 1), gems(false, 10), Settings::default()] {
+            assert!(b.still_buys(&s).is_err());
+        }
+        // Sent: the 2 gems count against the day's cap at once, shown or not.
+        b.clicked(at, t(4));
+        assert_eq!(b.trader.ledger.day_gems, 2);
+        let deal = coinkeeper::bot::trade::Offer {
+            value: 120,
+            stock: 0,
+            gold: None,
+            gems: Some(2),
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!(
+            b.trader
+                .judge(&gems(true, 3), &deal, 0, 580, 0, now)
+                .is_err()
+        );
+        assert!(
+            b.trader
+                .judge(&gems(true, 4), &deal, 0, 580, 0, now)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -9752,8 +9780,11 @@ missing_requirements_960x540 1.6 |
         let gold = r.button(Button::BuyGold).unwrap();
         let gem = r.button(Button::BuyGems).unwrap();
         let check = |at, pay| Recheck::new(&frame, &r, big, at).buying(pay).check(&frame);
+        // (The Glow Shroom: worth 120, none in the shop.)
         let pay = |gems, price, on_hand| {
             Some(MarketPay {
+                value: 120,
+                stock: 0,
                 gems,
                 price,
                 on_hand,
@@ -9782,6 +9813,15 @@ missing_requirements_960x540 1.6 |
         );
         // A gem buy decided for the gold button's spot isn't pressed there.
         assert!(check(gold, pay(true, 2, 580)).is_err());
+        // Nor is any buy decided for another item at the same price.
+        for (value, stock) in [(9_000, 0), (120, 3)] {
+            let other = MarketPay {
+                value,
+                stock,
+                ..pay(true, 2, 580).unwrap()
+            };
+            assert!(check(gem, Some(other)).unwrap_err().contains("item"));
+        }
     }
 }
 
@@ -12163,12 +12203,28 @@ mod trade {
         let mut t = Trader::default();
         // One item: as many as fit in its share of the gold.
         let fit = GOLD * per / 100 / 50_000;
-        assert!(t.judge(&s, &deal, GOLD, 0, fit - 1, T0).is_ok());
+        assert!(t.judge(&s, &deal, GOLD, 0, (fit - 1) * 50_000, T0).is_ok());
         assert!(
-            t.judge(&s, &deal, GOLD, 0, fit, T0)
+            t.judge(&s, &deal, GOLD, 0, fit * 50_000, T0)
                 .unwrap_err()
                 .contains("one item")
         );
+        // What was spent on it counts, not the latest price: with 2% of 10,000 (200), one
+        // bought for 190 leaves no room for another at 90.
+        let manual = Settings {
+            trade_mode: coinkeeper::types::TradeMode::Manual,
+            trade_rules: coinkeeper::types::TradeRules {
+                min_profit_pct: 10,
+                min_gain: 1,
+                per_item_pct: 2,
+                daily_pct: 100,
+                ..Default::default()
+            },
+            ..Settings::default()
+        };
+        let cheap = offer(1_000, Some(90), None);
+        assert!(t.judge(&manual, &cheap, 10_000, 0, 0, T0).is_ok());
+        assert!(t.judge(&manual, &cheap, 10_000, 0, 190, T0).is_err());
         // More than the gold on hand: never.
         assert!(t.judge(&s, &deal, 40_000, 0, 0, T0).is_err());
         // A day: once the day's share is spent, nothing until the next day.

@@ -227,7 +227,7 @@ impl Risk {
 pub struct TradeRules {
     /// Buy only what sells at its base value (what a customer pays) for at least this % over
     /// its price...
-    pub min_profit_pct: u8,
+    pub min_profit_pct: u16,
     /// ...and at least this much gold more (a place in the inventory is worth something).
     pub min_gain: u64,
     /// Spend at most this % of the gold on hand on one item at a time, and this % of the

@@ -1223,9 +1223,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                         (Some(sp), _) if !now.build_wants(sp.task, sp.price, sp.gold) => {
                             Err("the building settings changed".to_string())
                         }
-                        (_, Some(p)) if !trade::may_pay(&now, p.gems) => {
-                            Err("the trading settings changed".to_string())
-                        }
+                        (_, Some(_)) => brain.still_buys(&now),
                         _ => Ok(()),
                     }
                 };
@@ -2004,6 +2002,10 @@ impl Recheck {
                 Some(b) => (b.gold, r.gold, "gold", vision::Button::BuyGold),
                 None => return Err("the item on the market is no longer open".into()),
             };
+            let item = r.buy.map(|b| (b.value, b.stock));
+            if item != Some((Some(pay.value), Some(pay.stock))) {
+                return Err("the item on the market no longer reads the same".into());
+            }
             if shown != Some(pay.price) {
                 return Err(format!("the price no longer reads {} {unit}", pay.price));
             }
@@ -3270,13 +3272,14 @@ pub struct Brain {
 
 /// A look through the market's Offers tab (see [`Brain::in_offers`]): when it started, the
 /// cards opened (each click sent: one held back is tried again), and the item open now (how
-/// many of it this look bought, and whether its price went in the [`trade::PriceBook`]).
+/// many of it this look bought and the gold they cost; its price went in the
+/// [`trade::PriceBook`] when it opened).
 #[derive(Clone, Debug)]
 struct TradeLook {
     since: Instant,
     opened: Vec<(u32, u32)>,
     asked: Option<(u32, u32)>,
-    item: Option<(trade::ItemKey, u64)>,
+    item: Option<(trade::ItemKey, u64, u64)>,
     unread: Option<Instant>,
 }
 
@@ -3293,10 +3296,12 @@ struct PendingBuy {
 }
 
 /// What a market buy pays, checked again on a fresh frame right before the press (see
-/// [`Recheck::buying`]): the price on its button, in gold or gems, and the gold or gems on
-/// hand when it was decided on.
+/// [`Recheck::buying`]): the item (its base value, and how many the shop has), the price on
+/// its button, in gold or gems, and the gold or gems on hand when it was decided on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MarketPay {
+    pub value: u64,
+    pub stock: u64,
     pub gems: bool,
     pub price: u64,
     pub on_hand: u64,
@@ -3448,6 +3453,41 @@ impl Brain {
     /// and about the same gold or gems ([`Recheck::buying`]).
     pub fn buying(&self) -> Option<MarketPay> {
         self.trade_pay
+    }
+
+    /// Would the market buy decided on ([`Brain::buying`]) still be made under `settings`
+    /// (the user's, read again right before the press)? Judged again from scratch: trading
+    /// and gems still on, every limit, the day's budget and gem cap.
+    pub fn still_buys(&self, settings: &Settings) -> Result<(), String> {
+        let pay = self.trade_pay.ok_or("no market buy")?;
+        if !trade::may_pay(settings, pay.gems) {
+            return Err("the trading settings changed".into());
+        }
+        let here = self
+            .trade_look
+            .as_ref()
+            .and_then(|l| l.item)
+            .filter(|i| i.0.value == pay.value)
+            .map_or(0, |i| i.2);
+        let offer = trade::Offer {
+            value: pay.value,
+            stock: pay.stock,
+            gold: (!pay.gems).then_some(pay.price),
+            gems: pay.gems.then_some(pay.price),
+        };
+        let (gold, gems) = if pay.gems {
+            (0, pay.on_hand)
+        } else {
+            (pay.on_hand, 0)
+        };
+        match self
+            .trader
+            .judge(settings, &offer, gold, gems, here, unix_secs())
+        {
+            Ok(b) if b.gems == pay.gems && b.price == pay.price => Ok(()),
+            Ok(_) => Err("the trading settings changed".into()),
+            Err(why) => Err(format!("the trading settings changed: {why}")),
+        }
     }
 
     /// Gold a market click just brought in (a finished trade collected, a request filled), as
@@ -3683,12 +3723,18 @@ impl Brain {
             look.asked = None;
             look.opened.push(at);
         }
-        // A market buy: sent (whether it went through shows in "In Inventory").
-        if self.trade_pay.take().is_some()
+        // A market buy: sent (whether it went through shows in "In Inventory"). Its price is
+        // charged to the day's budget now: one that can't be confirmed still counts.
+        if let Some(pay) = self.trade_pay.take()
             && let Some(b) = self.trade_buy.as_mut()
             && b.sent.is_none()
         {
             b.sent = Some(now);
+            let gold = if pay.gems { 0 } else { pay.on_hand };
+            self.trader
+                .ledger
+                .charge(pay.price, pay.gems, unix_secs(), gold);
+            self.trader_changed = true;
         }
         // A buyer's request card: opened (only now; one held back is tried again).
         if let Some(look) = self.requests.as_mut()
@@ -5702,7 +5748,7 @@ impl Brain {
                 {
                     self.trade_buy = None;
                     let at = unix_secs();
-                    self.trader.ledger.bought(b.key, b.price, b.gems, at);
+                    self.trader.ledger.record(b.key, b.price, b.gems, at);
                     self.trader_changed = true;
                     self.bought.push(trade::Bought {
                         key: b.key,
@@ -5711,10 +5757,13 @@ impl Brain {
                         gems: b.gems,
                     });
                     if let Some(look) = self.trade_look.as_mut()
-                        && let Some((key, here)) = look.item.as_mut()
+                        && let Some((key, n, spent)) = look.item.as_mut()
                         && *key == b.key
                     {
-                        *here += 1;
+                        *n += 1;
+                        if !b.gems {
+                            *spent += b.price;
+                        }
                     }
                 } else if now.duration_since(sent) < TRADE_BUY_WAIT {
                     return wait("Waiting for the purchase to show");
@@ -5723,7 +5772,7 @@ impl Brain {
                     self.trade_paused = Some(now + TRADE_PAUSE);
                     self.trade_look = None;
                     self.notes.push(format!(
-                        "The market didn't sell {} (the inventory may be full, or someone                          bought it first); not buying for {} minutes",
+                        "The market didn't sell {} (the inventory may be full, or someone bought it first); not buying for {} minutes",
                         b.key,
                         TRADE_PAUSE.as_secs() / 60
                     ));
@@ -5746,10 +5795,10 @@ impl Brain {
             let key = trade::ItemKey { value };
             let look = self.trade_look.as_mut()?;
             look.unread = None;
-            let here = match look.item {
-                Some((k, n)) if k == key => n,
+            let (bought_here, here) = match look.item {
+                Some((k, n, spent)) if k == key => (n, spent),
                 _ => {
-                    look.item = Some((key, 0));
+                    look.item = Some((key, 0, 0));
                     self.trader.book.see(
                         key,
                         trade::Quote {
@@ -5759,7 +5808,7 @@ impl Brain {
                         },
                     );
                     self.trader_changed = true;
-                    0
+                    (0, 0)
                 }
             };
             let paused = self.trade_paused.is_some_and(|t| now < t);
@@ -5804,6 +5853,8 @@ impl Brain {
                         sent: None,
                     });
                     self.trade_pay = Some(MarketPay {
+                        value,
+                        stock,
                         gems: buy.gems,
                         price: buy.price,
                         on_hand,
@@ -5821,7 +5872,7 @@ impl Brain {
                     if self.cooling(close, now) {
                         return wait("Waiting for the market");
                     }
-                    let why = if here > 0 {
+                    let why = if bought_here > 0 {
                         format!("Done buying {key} ({why})")
                     } else {
                         format!("Not buying {key}: {why}")
@@ -5835,11 +5886,11 @@ impl Brain {
                 look.unread = None;
             }
             // (A dialog that closed by itself after a buy: whether it went through can't be
-            // told, so it isn't counted.)
+            // told, so it isn't counted as bought; its price still counts against the day.)
             if self.trade_buy.take().is_some_and(|b| b.sent.is_some()) {
                 self.notes.push(
-                    "The item's dialog closed after a buy; not counting it, as it can't be \
-                     told whether it went through"
+                    "The item's dialog closed after a buy; not counting it as bought, as it can't \
+                     be told whether it went through (its price still counts against the day)"
                         .into(),
                 );
             }
@@ -11868,28 +11919,47 @@ pub mod trade {
 
     impl Ledger {
         /// Start a new day's counts if `now` is on a later day than the last (`gold`: on hand
-        /// now, the day's budget is taken from it).
+        /// now, the day's budget is taken from it: the first gold seen that day, 0 unknown).
         pub fn roll(&mut self, now: u64, gold: u64) {
             let day = now / 86_400;
             if day != self.day {
                 self.day = day;
-                self.day_gold = gold;
+                self.day_gold = 0;
                 self.day_spent = 0;
                 self.day_gems = 0;
             }
+            if self.day_gold == 0 {
+                self.day_gold = gold;
+            }
         }
 
-        /// One of `key` bought for `price` (gold, or gems) at `now`.
-        pub fn bought(&mut self, key: ItemKey, price: u64, gems: bool, now: u64) {
+        /// A buy for `price` (gold, or gems) sent at `now` (`gold` on hand): charged to that
+        /// day's budget at once, so one that can't be confirmed still counts against it.
+        pub fn charge(&mut self, price: u64, gems: bool, now: u64, gold: u64) {
+            self.roll(now, gold);
             if gems {
-                self.day_gems += price;
-                self.gems_spent += price;
+                self.day_gems = self.day_gems.saturating_add(price);
             } else {
-                self.day_spent += price;
-                self.spent += price;
+                self.day_spent = self.day_spent.saturating_add(price);
+            }
+        }
+
+        /// One of `key` bought for `price` (gold, or gems) at `now`: charged, and counted.
+        pub fn bought(&mut self, key: ItemKey, price: u64, gems: bool, now: u64) {
+            self.charge(price, gems, now, 0);
+            self.record(key, price, gems, now);
+        }
+
+        /// One of `key` that showed up in the inventory after a buy for `price` (already
+        /// [`Ledger::charge`]d when it was sent): counted in the totals.
+        pub fn record(&mut self, key: ItemKey, price: u64, gems: bool, now: u64) {
+            if gems {
+                self.gems_spent = self.gems_spent.saturating_add(price);
+            } else {
+                self.spent = self.spent.saturating_add(price);
             }
             self.items += 1;
-            self.value += key.value;
+            self.value = self.value.saturating_add(key.value);
             self.buys.push(Bought {
                 key,
                 at: now,
@@ -11967,8 +12037,8 @@ pub mod trade {
         }
 
         /// Should the bot buy one of what `offer` shows, with `gold` and `gems` on hand, having
-        /// bought `here` of it on this look already, at `now`? Gold first; gems only when the
-        /// settings allow them and gold won't do. `Err` says why not (gold's reason).
+        /// spent `here` gold on it on this look already, at `now`? Gold first; gems only when
+        /// the settings allow them and gold won't do. `Err` says why not (gold's reason).
         pub fn judge(
             &self,
             settings: &Settings,
@@ -12029,7 +12099,7 @@ pub mod trade {
                 return Err(format!("{price} gold is more than the gold on hand"));
             }
             let per_item = gold.saturating_mul(limits.per_item_pct) / 100;
-            if price.saturating_mul(here + 1) > per_item {
+            if here.saturating_add(price) > per_item {
                 return Err(format!(
                     "another at {price} gold is over the {}% of the gold allowed on one item",
                     limits.per_item_pct
