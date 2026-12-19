@@ -171,9 +171,6 @@ pub struct Settings {
     /// With [`Self::trade_gems`] on: spend at most this many gems on trades a day (0 = none at
     /// all).
     pub trade_gem_cap: u32,
-    /// Use item data from outside the game (the official item spreadsheet: base values) to
-    /// judge prices, besides what the bot reads on the market itself.
-    pub trade_outside_data: bool,
 }
 
 /// Whether, and by whose rules, the bot trades on the market for profit. Selling its own stock
@@ -202,8 +199,8 @@ impl TradeMode {
 }
 
 /// How much risk [`TradeMode::Auto`] takes. Like trading stocks: higher risk aims at a higher
-/// return, with bigger trades, more of the gold tied up and losses taken sooner, so it can
-/// lose more gold too.
+/// return, with thinner margins, more of the gold spent and more stock held, which may sit
+/// unsold (or sell for less, with a discount), so it can lose more gold too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum Risk {
     Low,
@@ -228,35 +225,33 @@ impl Risk {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TradeRules {
-    /// At most this % of the gold on hand tied up in trades at once (bought and not yet sold).
-    pub budget_pct: u8,
-    /// At most this % of the gold on hand on one trade.
-    pub per_trade_pct: u8,
-    /// Buy only when selling at the price the market usually asks would bring at least this %
-    /// profit, after the market's tax.
+    /// Buy only what sells at its base value (what a customer pays) for at least this % over
+    /// its price...
     pub min_profit_pct: u8,
-    /// Never pay more than this for one item (0 = no limit).
-    pub max_unit_price: u64,
-    /// Only trade these items, by the name the market shows (empty = any).
-    pub items: Vec<String>,
-    /// Sell something bought at a loss once it has gone unsold this many hours (0 = never
-    /// sell under what it cost).
-    pub cut_loss_hours: u32,
-    /// Buy nothing more for the day once trades have lost this % of the gold the day began
-    /// with.
-    pub daily_loss_pct: u8,
+    /// ...and at least this much gold more (a place in the inventory is worth something).
+    pub min_gain: u64,
+    /// Spend at most this % of the gold on hand on one item at a time, and this % of the
+    /// gold the day began with on trades in a day.
+    pub per_item_pct: u8,
+    pub daily_pct: u8,
+    /// Buy none of an item the shop already has this many of (they sell one at a time).
+    pub max_stock: u32,
+    /// With gems allowed: spend gems only on an item worth at least this much gold a gem.
+    pub gold_per_gem: u64,
+    /// Never pay more than this much gold for one item (0 = no limit).
+    pub max_price: u64,
 }
 
 impl Default for TradeRules {
     fn default() -> Self {
         Self {
-            budget_pct: 35,
-            per_trade_pct: 5,
-            min_profit_pct: 20,
-            max_unit_price: 0,
-            items: Vec::new(),
-            cut_loss_hours: 24,
-            daily_loss_pct: 3,
+            min_profit_pct: 35,
+            min_gain: 500,
+            per_item_pct: 2,
+            daily_pct: 8,
+            max_stock: 5,
+            gold_per_gem: 20_000,
+            max_price: 0,
         }
     }
 }
@@ -549,7 +544,6 @@ impl Default for Settings {
             trade_rules: TradeRules::default(),
             trade_gems: false,
             trade_gem_cap: 0,
-            trade_outside_data: true,
         }
     }
 }
@@ -680,6 +674,13 @@ pub struct BotStats {
     /// collected (as their cards read) plus requests filled. Also part of `gold_earned`.
     pub requests_filled: u32,
     pub market_gold: u64,
+    /// Trading: items bought, the gold and gems paid, and their base value in all (what
+    /// customers pay for them); expired offers put up again.
+    pub trades_bought: u32,
+    pub trade_gold_spent: u64,
+    pub trade_gems_spent: u64,
+    pub trade_value_bought: u64,
+    pub offers_relisted: u32,
     /// City buildings whose finished upgrade ("COMPLETE") was collected.
     pub buildings_completed: u32,
     /// Hero parties sent on quests, and finished quests collected.

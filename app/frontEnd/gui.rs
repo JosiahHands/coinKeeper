@@ -491,6 +491,11 @@ impl App {
             ("Requests filled", compact(s.requests_filled.into())),
             ("Trade slots bought", compact(s.slots_bought.into())),
             ("Gold from market", compact(s.market_gold)),
+            ("Expired offers relisted", compact(s.offers_relisted.into())),
+            ("Items bought to resell", compact(s.trades_bought.into())),
+            ("Gold spent on them", compact(s.trade_gold_spent)),
+            ("Gems spent on them", compact(s.trade_gems_spent)),
+            ("Their base value", compact(s.trade_value_bought)),
             ("Buildings done", compact(s.buildings_completed.into())),
             ("Quests started", compact(s.quests_started.into())),
             ("Quests collected", compact(s.quests_collected.into())),
@@ -777,14 +782,16 @@ fn init_data() -> Value {
 
 /// A risk level's limits in a sentence, for its card on the Basic tab.
 fn describe_limits(l: &trade::Limits) -> String {
-    let cut = match l.cut_loss_secs {
-        None => "Never sells under what it paid.".to_string(),
-        Some(s) => format!("Sells at a loss after {} h unsold.", s / 3_600),
-    };
     format!(
-        "Buys at {}%+ profit after tax, up to {}% of your gold a trade and {}% in all. Trusts a \
-         price after {} sightings. {cut} Stops for the day after losing {}%.",
-        l.min_profit_pct, l.per_trade_pct, l.budget_pct, l.min_quotes, l.daily_loss_pct
+        "Buys at {}%+ under the base value and {}+ gold an item, up to {}% of your gold an item \
+         and {}% a day, skipping items you have {}+ of. Gems (if allowed) only for {} gold a \
+         gem or more.",
+        l.min_profit_pct,
+        compact(l.min_gain),
+        l.per_item_pct,
+        l.daily_pct,
+        l.max_stock,
+        compact(l.gold_per_gem)
     )
 }
 

@@ -385,12 +385,12 @@ function buildTrading(trading) {
   const help = () =>
     ({
       Off: 'No buying to sell again. Selling your own stock and filling requests (Market, above) go on.',
-      Manual: 'The bot buys and sells again by your rules below.',
+      Manual: 'The bot buys by your rules below.',
       Auto: 'Pick how much risk to take; the bot sets every limit itself.',
     })[S.trade_mode];
   return card(
     'Trading',
-    `Buys on the market to sell again for more, after the ${K.trade_tax_pct}% tax. Gold always; gems only if you allow it. Never real money.`,
+    'Buys items the market offers for well under their base value (what customers pay), to sell in the shop or through your offers. Expired offers are put up again. Gold always; gems only if you allow it. Never real money.',
     row('Trade for profit', help, select('trade_mode', K.trade_modes)),
     showIf(
       () => S.trade_mode === 'Auto',
@@ -402,39 +402,20 @@ function buildTrading(trading) {
     ),
     showIf(
       () => S.trade_mode === 'Manual',
-      row('Tie up at most', 'Gold in items bought and not sold yet, all trades together.', slider('trade_rules.budget_pct', 1, 100, { fmt: (v) => `${v}% of gold` })),
-      row('Spend at most on one trade', 'Of the gold on hand.', slider('trade_rules.per_trade_pct', 1, 50, { fmt: (v) => `${v}% of gold` })),
-      row('Buy only at a profit of at least', `Selling at the price the market usually asks, after the ${K.trade_tax_pct}% tax.`, slider('trade_rules.min_profit_pct', 1, 200, { fmt: (v) => `${v}%` })),
-      row('Pay at most for one item', '0 = no limit.', number('trade_rules.max_unit_price', 0, 1_000_000_000, { step: 1000, suffix: 'gold' })),
-      row('Sell at a loss after', '0 = never sell under what it cost.', number('trade_rules.cut_loss_hours', 0, 720, { suffix: 'h unsold' })),
-      row("Stop for the day after losing", "Of the gold the day began with. Nothing more is bought until tomorrow.", slider('trade_rules.daily_loss_pct', 1, 50, { fmt: (v) => `${v}%` })),
-      itemsRow(),
+      row('Buy only at a profit of at least', 'Selling at its base value, what a customer pays (no tax).', slider('trade_rules.min_profit_pct', 1, 300, { fmt: (v) => `${v}%` })),
+      row('...and at least', 'Gold made on each item: a place in the inventory is worth something.', number('trade_rules.min_gain', 0, 100_000_000, { step: 100, suffix: 'gold an item' })),
+      row('Spend at most on one item', 'Of the gold on hand, each time the bot looks at it.', slider('trade_rules.per_item_pct', 1, 50, { fmt: (v) => `${v}% of gold` })),
+      row('Spend at most a day', 'Of the gold the day began with, on all trades.', slider('trade_rules.daily_pct', 1, 100, { fmt: (v) => `${v}% of gold` })),
+      row('Skip items the shop has', 'This many or more already: they sell one at a time.', number('trade_rules.max_stock', 1, 1000, { suffix: 'in stock' })),
+      row('Pay at most for one item', '0 = no limit.', number('trade_rules.max_price', 0, 1_000_000_000, { step: 1000, suffix: 'gold' })),
+      group(() => S.trade_gems, row('Spend gems only on items worth', 'Base value per gem spent.', number('trade_rules.gold_per_gem', 0, 1_000_000_000, { step: 1000, suffix: 'gold a gem' }))),
     ),
     group(
       trading,
       row('Trade with gems too', 'Only gems you already have: coinKeeper never buys gems and never spends real money.', check('trade_gems')),
       group(() => S.trade_gems, row('Spend at most', 'Gems a day on trades. 0 = none at all.', number('trade_gem_cap', 0, 100_000, { suffix: 'gems a day' }))),
-      row('Use outside item data', "The game's official item spreadsheet (base values), to judge prices besides what the bot reads on the market.", check('trade_outside_data')),
     ),
   );
-}
-
-/** Manual trading's item list: names as the market shows them, separated by commas. */
-function itemsRow() {
-  const inp = h('input', { type: 'text', placeholder: 'Any item' });
-  inp.addEventListener('change', () =>
-    set(
-      'trade_rules.items',
-      inp.value
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean),
-    ),
-  );
-  bind(() => {
-    if (document.activeElement !== inp) inp.value = S.trade_rules.items.join(', ');
-  });
-  return h('div', { class: 'row' }, h('div', { class: 'row-text' }, h('div', { text: 'Only trade these items' }), textOf('Names as the market shows them, separated by commas. Empty = any item.')), h('div', { class: 'row-ctl' }, inp));
 }
 
 /** What the bot may build (furniture upgrades and shop expansions) and how it decides. */
