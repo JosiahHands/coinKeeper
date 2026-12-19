@@ -1191,6 +1191,9 @@ pub mod screen {
                 wait_until_mouse_still(target, guard)?;
                 // The wait can be long: last look before pressing.
                 guard.confirm(|| self.capture())?;
+                // Out of the user's sight: a stand-in shows their cursor where it rests while
+                // the real one is lent (dropped after the loan, so the cursor is back first).
+                let _veil = Veil::put(target);
                 let game = Game(hwnd);
                 // A game that really is the foreground window is told it's active all the same
                 // (measured live: its input can be asleep even then, and the message wakes it),
@@ -1881,9 +1884,20 @@ pub mod screen {
                         return;
                     }
                     let module = GetModuleHandleW(None).ok().map(HINSTANCE::from);
+                    // The stand-in cursor's windows are placed in physical pixels, like the
+                    // cursor.
+                    let _ =
+                        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
                     let mut hooks = Vec::new();
                     while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                        if !msg.hwnd.is_invalid() {
+                            // For the stand-in cursor's windows.
+                            windows::Win32::UI::WindowsAndMessaging::DispatchMessageW(&msg);
+                            continue;
+                        }
                         match msg.message {
+                            WM_VEIL_ON => veil_on(),
+                            WM_VEIL_OFF => veil_off(),
                             WM_HOOKS_IN if hooks.is_empty() => {
                                 let mouse = SetWindowsHookExW(
                                     WH_MOUSE_LL,
@@ -1970,6 +1984,448 @@ pub mod screen {
         impl Drop for HookThread {
             fn drop(&mut self) {
                 let _ = ask_hooks(WM_HOOKS_OUT);
+            }
+        }
+
+        /// Ask the hook thread to put up the stand-in cursor (`WM_VEIL_ON`) or take it down.
+        const WM_VEIL_ON: u32 = WM_APP + 3;
+        const WM_VEIL_OFF: u32 = WM_APP + 4;
+
+        /// Keeps a background click out of sight: the user never sees the cursor jump to the
+        /// game and back. Their cursor is drawn by a small see-through window of ours where it
+        /// rests (the stand-in), which also blanks the real cursor while it's over it; a second
+        /// one at the target keeps the lent cursor blank there. Nothing global changes: once
+        /// these windows are down (or the app is gone) the cursor is drawn as ever. Best effort:
+        /// a click goes ahead without it.
+        struct Veil;
+
+        impl Veil {
+            /// Put the stand-in up where the cursor is now, and the blank spot at `target`.
+            /// Waits until the stand-in is on screen and the real cursor is blank.
+            fn put(target: POINT) -> Option<Self> {
+                lock(&VEIL).target = target;
+                match ask_hooks(WM_VEIL_ON) {
+                    Ok(_) if lock(&VEIL).blank_seen => Some(Self),
+                    _ => {
+                        let _ = ask_hooks(WM_VEIL_OFF);
+                        None
+                    }
+                }
+            }
+        }
+
+        impl Drop for Veil {
+            fn drop(&mut self) {
+                let _ = ask_hooks(WM_VEIL_OFF);
+            }
+        }
+
+        /// What the stand-in windows show and do, shared with their window procedure (on the
+        /// hook thread).
+        struct VeilState {
+            /// Where the lent cursor goes.
+            target: POINT,
+            /// Blank the cursor over our windows (else show the user's own there).
+            blank: bool,
+            /// The cursor over our windows has been blanked since the veil went up.
+            blank_seen: bool,
+            /// The user's cursor (an `HCURSOR`), shown again over the stand-in before it goes.
+            user: isize,
+            /// The stand-in (where the user's cursor is drawn) and the blank spot at the target.
+            stand_in: isize,
+            spot: isize,
+            /// Where the stand-in is on screen.
+            stand_in_at: RECT,
+        }
+
+        static VEIL: Mutex<VeilState> = Mutex::new(VeilState {
+            target: POINT { x: 0, y: 0 },
+            blank: false,
+            blank_seen: false,
+            user: 0,
+            stand_in: 0,
+            spot: 0,
+            stand_in_at: RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+        });
+
+        /// The window procedure of the stand-in and the blank spot: set the cursor shape
+        /// while it's over them, and never take focus.
+        unsafe extern "system" fn veil_proc(
+            hwnd: HWND,
+            msg: u32,
+            wp: WPARAM,
+            lp: LPARAM,
+        ) -> LRESULT {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                DefWindowProcW, HCURSOR, MA_NOACTIVATE, SetCursor, WM_MOUSEACTIVATE, WM_SETCURSOR,
+            };
+            match msg {
+                WM_SETCURSOR => {
+                    let mut veil = lock(&VEIL);
+                    let shape = if veil.blank {
+                        veil.blank_seen = true;
+                        None
+                    } else {
+                        Some(HCURSOR(veil.user as *mut _))
+                    };
+                    // SAFETY: plain call; the user's cursor is a shared system object.
+                    unsafe { SetCursor(shape.filter(|c| !c.is_invalid())) };
+                    LRESULT(1)
+                }
+                WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+                // SAFETY: the default handling for everything else.
+                _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+            }
+        }
+
+        /// On the hook thread: the stand-in and the blank spot, made on first use and kept
+        /// (hidden) for the next click.
+        fn veil_windows() -> Option<(HWND, HWND)> {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, RegisterClassW, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+            };
+            use windows::core::w;
+            let mut veil = lock(&VEIL);
+            if veil.stand_in == 0 {
+                // SAFETY: plain calls with a static class name and window procedure.
+                unsafe {
+                    let module = GetModuleHandleW(None).ok().map(HINSTANCE::from);
+                    let class = WNDCLASSW {
+                        lpfnWndProc: Some(veil_proc),
+                        hInstance: module.unwrap_or_default(),
+                        lpszClassName: w!("coinKeeperCursor"),
+                        ..Default::default()
+                    };
+                    RegisterClassW(&class);
+                    let make = || {
+                        CreateWindowExW(
+                            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                            w!("coinKeeperCursor"),
+                            w!(""),
+                            WS_POPUP,
+                            0,
+                            0,
+                            1,
+                            1,
+                            None,
+                            None,
+                            module,
+                            None,
+                        )
+                        .ok()
+                    };
+                    let (Some(a), Some(b)) = (make(), make()) else {
+                        return None;
+                    };
+                    veil.stand_in = a.0 as isize;
+                    veil.spot = b.0 as isize;
+                }
+            }
+            Some((HWND(veil.stand_in as *mut _), HWND(veil.spot as *mut _)))
+        }
+
+        /// The user's cursor as premultiplied BGRA pixels (`w` × `h`) and its hotspot. Drawn
+        /// once on black and once on white: the difference gives each pixel's coverage, which
+        /// handles colour, monochrome and inverting cursors alike.
+        fn cursor_pixels(
+            cursor: windows::Win32::UI::WindowsAndMessaging::HCURSOR,
+        ) -> Option<(Vec<u32>, i32, i32, POINT)> {
+            use windows::Win32::Graphics::Gdi::{
+                BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
+                DIB_RGB_COLORS, DeleteDC, DeleteObject, GetObjectW, SelectObject,
+            };
+            use windows::Win32::UI::WindowsAndMessaging::{
+                DI_NORMAL, DrawIconEx, GetIconInfo, HICON, ICONINFO,
+            };
+            let icon = HICON(cursor.0);
+            let mut info = ICONINFO::default();
+            // SAFETY: valid icon handle and out-struct; the bitmaps it returns are ours to
+            // delete.
+            unsafe { GetIconInfo(icon, &mut info) }.ok()?;
+            let mut bm = BITMAP::default();
+            let has_color = !info.hbmColor.is_invalid();
+            let sized = if has_color {
+                info.hbmColor
+            } else {
+                info.hbmMask
+            };
+            // SAFETY: a bitmap handle and a correctly sized out-struct.
+            let got = unsafe {
+                GetObjectW(
+                    sized.into(),
+                    size_of::<BITMAP>() as i32,
+                    Some((&mut bm as *mut BITMAP).cast()),
+                )
+            };
+            // SAFETY: deleting the copies GetIconInfo made.
+            unsafe {
+                let _ = DeleteObject(info.hbmMask.into());
+                if has_color {
+                    let _ = DeleteObject(info.hbmColor.into());
+                }
+            }
+            let (w, h) = (
+                bm.bmWidth,
+                if has_color {
+                    bm.bmHeight
+                } else {
+                    bm.bmHeight / 2
+                },
+            );
+            if got == 0 || !(1..=256).contains(&w) || !(1..=256).contains(&h) {
+                return None;
+            }
+            let draw_on = |background: u32| -> Option<Vec<u32>> {
+                let bmi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: w,
+                        biHeight: -h,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let mut bits = std::ptr::null_mut();
+                // SAFETY: a memory DC and a top-down 32-bit DIB of `w` × `h` pixels, freed
+                // before returning; `bits` points at its pixels while it lives.
+                unsafe {
+                    let dc = CreateCompatibleDC(None);
+                    let dib = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+                        .ok()
+                        .filter(|_| !bits.is_null());
+                    let pixels = dib.and_then(|dib| {
+                        let old = SelectObject(dc, dib.into());
+                        let px =
+                            std::slice::from_raw_parts_mut(bits.cast::<u32>(), (w * h) as usize);
+                        px.fill(background);
+                        let drawn = DrawIconEx(dc, 0, 0, icon, w, h, 0, None, DI_NORMAL).is_ok();
+                        let out = drawn.then(|| px.to_vec());
+                        SelectObject(dc, old);
+                        let _ = DeleteObject(dib.into());
+                        out
+                    });
+                    let _ = DeleteDC(dc);
+                    pixels
+                }
+            };
+            let (black, white) = (draw_on(0)?, draw_on(0x00FF_FFFF)?);
+            let pixels = black
+                .iter()
+                .zip(&white)
+                .map(|(&b, &wh)| {
+                    let channel = |p: u32, s: u32| (p >> s) & 0xFF;
+                    // Coverage: how much of the white background still shows through.
+                    let through = (0..3)
+                        .map(|i| channel(wh, i * 8).saturating_sub(channel(b, i * 8)))
+                        .max()
+                        .unwrap_or(0);
+                    let alpha = 255 - through.min(255);
+                    // On black, a pixel shows its colour times its coverage: premultiplied.
+                    let rgb = |s: u32| channel(b, s).min(alpha);
+                    // Every pixel at least faintly there, so the whole window is hit-tested
+                    // (and the cursor over it blanked).
+                    let alpha = alpha.max(1);
+                    alpha << 24 | rgb(16) << 16 | rgb(8) << 8 | rgb(0)
+                })
+                .collect();
+            Some((
+                pixels,
+                w,
+                h,
+                POINT {
+                    x: info.xHotspot as i32,
+                    y: info.yHotspot as i32,
+                },
+            ))
+        }
+
+        /// Show `hwnd` (a layered window) on top of everything, without activating it, as
+        /// `pixels` (premultiplied BGRA, `w` × `h`) with its top left corner at `at`.
+        fn show_layered(hwnd: HWND, pixels: &[u32], w: i32, h: i32, at: POINT) -> bool {
+            use windows::Win32::Foundation::{COLORREF, SIZE};
+            use windows::Win32::Graphics::Gdi::{
+                AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+                CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject,
+                GetDC, ReleaseDC, SelectObject,
+            };
+            use windows::Win32::UI::WindowsAndMessaging::{
+                HWND_TOPMOST, SWP_SHOWWINDOW, ULW_ALPHA, UpdateLayeredWindow,
+            };
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            // SAFETY: GDI objects made here are freed here; `bits` points at the DIB's
+            // `w` × `h` pixels while it lives.
+            unsafe {
+                let screen = GetDC(None);
+                let dc = CreateCompatibleDC(Some(screen));
+                let mut shown = false;
+                if let Ok(dib) =
+                    CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+                    && !bits.is_null()
+                {
+                    std::slice::from_raw_parts_mut(bits.cast::<u32>(), pixels.len())
+                        .copy_from_slice(pixels);
+                    let old = SelectObject(dc, dib.into());
+                    let blend = BLENDFUNCTION {
+                        BlendOp: AC_SRC_OVER as u8,
+                        BlendFlags: 0,
+                        SourceConstantAlpha: 255,
+                        AlphaFormat: AC_SRC_ALPHA as u8,
+                    };
+                    shown = UpdateLayeredWindow(
+                        hwnd,
+                        Some(screen),
+                        Some(&at),
+                        Some(&SIZE { cx: w, cy: h }),
+                        Some(dc),
+                        Some(&POINT::default()),
+                        COLORREF(0),
+                        Some(&blend),
+                        ULW_ALPHA,
+                    )
+                    .is_ok()
+                        && SetWindowPos(
+                            hwnd,
+                            Some(HWND_TOPMOST),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                        )
+                        .is_ok();
+                    SelectObject(dc, old);
+                    let _ = DeleteObject(dib.into());
+                }
+                let _ = DeleteDC(dc);
+                ReleaseDC(None, screen);
+                shown
+            }
+        }
+
+        /// On the hook thread: put the veil up (see [`Veil`]). Shows the stand-in, waits until
+        /// it's on screen, then has the real cursor blanked over it and waits (briefly) for
+        /// that.
+        fn veil_on() {
+            use windows::Win32::Graphics::Dwm::DwmFlush;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                CURSOR_SHOWING, CURSORINFO, DispatchMessageW, GetCursorInfo, PM_REMOVE,
+            };
+            let Some((stand_in, spot)) = veil_windows() else {
+                return;
+            };
+            let mut info = CURSORINFO {
+                cbSize: size_of::<CURSORINFO>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: correctly sized out-struct.
+            if unsafe { GetCursorInfo(&mut info) }.is_err() {
+                return;
+            }
+            let home = info.ptScreenPos;
+            let showing = info.flags.0 & CURSOR_SHOWING.0 != 0;
+            // An invisible cursor (hidden by the app under it) gets a blank stand-in.
+            let (pixels, w, h, hot) = showing
+                .then(|| cursor_pixels(info.hCursor))
+                .flatten()
+                .unwrap_or_else(|| (vec![1 << 24; 32 * 32], 32, 32, POINT { x: 16, y: 16 }));
+            let at = POINT {
+                x: home.x - hot.x,
+                y: home.y - hot.y,
+            };
+            let target = {
+                let mut veil = lock(&VEIL);
+                veil.blank = true;
+                veil.blank_seen = false;
+                veil.user = if showing { info.hCursor.0 as isize } else { 0 };
+                veil.stand_in_at = RECT {
+                    left: at.x,
+                    top: at.y,
+                    right: at.x + w,
+                    bottom: at.y + h,
+                };
+                veil.target
+            };
+            const SPOT: i32 = 16;
+            let spot_at = POINT {
+                x: target.x - SPOT / 2,
+                y: target.y - SPOT / 2,
+            };
+            if !show_layered(stand_in, &pixels, w, h, at)
+                || !show_layered(
+                    spot,
+                    &[1 << 24; (SPOT * SPOT) as usize],
+                    SPOT,
+                    SPOT,
+                    spot_at,
+                )
+            {
+                return;
+            }
+            // SAFETY: plain calls; messages for our own windows only (requests to the hook
+            // thread itself stay queued).
+            unsafe {
+                // The stand-in on screen before the real cursor goes blank: no blink.
+                let _ = DwmFlush();
+                // Have the system look again at what's under the cursor: our stand-in, which
+                // blanks it (see `veil_proc`).
+                let _ = SetCursorPos(home.x, home.y);
+                let until = Instant::now() + Duration::from_millis(60);
+                let mut msg = MSG::default();
+                while !lock(&VEIL).blank_seen && Instant::now() < until {
+                    for hwnd in [stand_in, spot] {
+                        while PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE).as_bool() {
+                            DispatchMessageW(&msg);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+
+        /// On the hook thread: take the veil down. A cursor back on the stand-in gets the
+        /// user's shape first, so it shows before the stand-in goes.
+        fn veil_off() {
+            use windows::Win32::UI::WindowsAndMessaging::{HCURSOR, SW_HIDE, SetCursor};
+            let (stand_in, spot, user, at) = {
+                let mut veil = lock(&VEIL);
+                veil.blank = false;
+                if veil.stand_in == 0 {
+                    return;
+                }
+                (veil.stand_in, veil.spot, veil.user, veil.stand_in_at)
+            };
+            let mut now = POINT::default();
+            // SAFETY: plain calls on our own windows.
+            unsafe {
+                let on_stand_in = GetCursorPos(&mut now).is_ok()
+                    && (at.left..at.right).contains(&now.x)
+                    && (at.top..at.bottom).contains(&now.y);
+                if on_stand_in && user != 0 {
+                    SetCursor(Some(HCURSOR(user as *mut _)));
+                }
+                let _ = ShowWindow(HWND(spot as *mut _), SW_HIDE);
+                let _ = ShowWindow(HWND(stand_in as *mut _), SW_HIDE);
             }
         }
 
