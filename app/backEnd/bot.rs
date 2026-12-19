@@ -1654,8 +1654,8 @@ fn preview_boxes(
         .collect()
 }
 
-/// A new live-view picture this often (20 a second).
-pub const PREVIEW_EVERY: Duration = Duration::from_millis(50);
+/// A new live-view picture this often (30 a second).
+pub const PREVIEW_EVERY: Duration = Duration::from_nanos(1_000_000_000 / 30);
 
 /// The live view, on the bot thread. Every captured frame is offered (while a click waits for
 /// the game, while a dialog slides in, between looks), so the picture moves with the game

@@ -150,11 +150,11 @@ struct LiveView {
     boxes: Vec<(String, [u32; 4])>,
 }
 
-/// The live view puts up a new picture at most this often (25 a second; the bot sends 20, see
+/// The live view puts up a new picture at most this often (40 a second; the bot sends 30, see
 /// `bot::PREVIEW_EVERY`, so each one shows as it comes), in a repaint the bot asks for when it
 /// has one: a pace that doesn't depend on mouse movement or the status tick, and no repaint
 /// while nothing comes.
-const LIVE_FRAME_GAP: Duration = Duration::from_millis(40);
+const LIVE_FRAME_GAP: Duration = Duration::from_millis(25);
 
 /// For [`Bot::on_preview`]: repaint for a new picture, at once. Called on the bot thread for
 /// each one (see `poll_bot` for the pacing).

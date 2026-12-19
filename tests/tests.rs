@@ -9649,10 +9649,10 @@ mod live_settings {
     }
 
     #[test]
-    fn live_view_shows_twenty_pictures_a_second_while_the_bot_waits() {
+    fn live_view_shows_thirty_pictures_a_second_while_the_bot_waits() {
         // A screen the bot only waits on for now (nothing recognized, not yet time to tap past
-        // it), in a game that animates: a steady 20 pictures a second (it was 15 at most, and
-        // none at all during each wait).
+        // it), in a game that animates at 60 frames a second: a steady 30 pictures a second (it
+        // was 20, and before that 15 at most, and none at all during each wait).
         let fake = FakeGame::new(Frame {
             width: 1280,
             height: 673,
@@ -9671,7 +9671,7 @@ mod live_settings {
         // From the second picture on (the first look takes longer). The typical gap shows the
         // pace; the overall rate only that it never runs ahead of it (a busy CI machine may
         // stall a picture now and then).
-        assert!(times.len() >= 20, "only {} pictures in 4 s", times.len());
+        assert!(times.len() >= 30, "only {} pictures in 4 s", times.len());
         let times = &times[1..];
         let fps = (times.len() - 1) as f64 / (times[times.len() - 1] - times[0]).as_secs_f64();
         let mut gaps: Vec<u128> = times
@@ -9680,8 +9680,8 @@ mod live_settings {
             .collect();
         gaps.sort_unstable();
         let median = gaps[gaps.len() / 2];
-        assert!((40..=70).contains(&median), "median gap {median} ms");
-        assert!(fps <= 21.0, "{fps:.1} pictures/s");
+        assert!((25..=45).contains(&median), "median gap {median} ms");
+        assert!(fps <= 31.0, "{fps:.1} pictures/s");
     }
 
     #[test]
