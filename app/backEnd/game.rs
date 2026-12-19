@@ -1192,7 +1192,9 @@ pub mod screen {
                 // The wait can be long: last look before pressing.
                 guard.confirm(|| self.capture())?;
                 let game = Game(hwnd);
-                // A user who is playing the game themselves already has it active.
+                // A game that really is the foreground window is told it's active all the same
+                // (measured live: its input can be asleep even then, and the message wakes it),
+                // but not told it's inactive afterwards.
                 // SAFETY: trivial call.
                 let fake_focus = unsafe { GetForegroundWindow() } != hwnd;
                 let deactivated = Cell::new(!fake_focus);
@@ -1210,9 +1212,7 @@ pub mod screen {
                 // and measure the frame: right after the second sync the game has just started
                 // a frame, so the next pump is a full frame away. The cursor is lent shortly
                 // before it, which keeps the loan short.
-                if fake_focus {
-                    game.notify(WM_ACTIVATE, WA_ACTIVE as usize, 0)?;
-                }
+                game.notify(WM_ACTIVATE, WA_ACTIVE as usize, 0)?;
                 let synced = game.next_frame(SLOW_FRAME).and_then(|()| {
                     let start = Instant::now();
                     game.next_frame(SLOW_FRAME).map(|()| start.elapsed())
