@@ -11570,3 +11570,409 @@ mod live_view {
         }
     }
 }
+
+mod trade {
+    //! Trading on the market for profit (`bot::trade`): the price history, the limits of each
+    //! mode and risk level, what is worth buying and what to offer it at.
+    use coinkeeper::bot::trade::{
+        HISTORY_SECS, Holding, ItemKey, Ledger, Limits, PriceBook, Quote, SAME_QUOTE_SECS, TAX_PCT,
+        Trader, after_tax, break_even,
+    };
+    use coinkeeper::types::{Risk, Settings, TradeMode, TradeRules};
+
+    const HOUR: u64 = 60 * 60;
+    const T0: u64 = 1_800_000_000;
+
+    fn ask(at: u64, price: u64, qty: u32) -> Quote {
+        Quote {
+            at,
+            ask: Some(price),
+            ask_qty: qty,
+            bid: None,
+            bid_qty: 0,
+        }
+    }
+
+    fn auto(risk: Risk) -> Settings {
+        Settings {
+            trade_mode: TradeMode::Auto,
+            trade_risk: risk,
+            ..Settings::default()
+        }
+    }
+
+    /// A trader that saw `key` offered at `usual` every hour for `hours` hours before `T0`.
+    fn seen(key: &ItemKey, usual: u64, hours: u64) -> Trader {
+        let mut t = Trader::default();
+        for h in (1..=hours).rev() {
+            t.book.see(key, ask(T0 - h * HOUR, usual, 5));
+        }
+        t
+    }
+
+    #[test]
+    fn trading_is_off_by_default_and_gems_with_it() {
+        let s = Settings::default();
+        assert_eq!(s.trade_mode, TradeMode::Off);
+        assert!(!s.trade_gems);
+        assert_eq!(s.trade_gem_cap, 0);
+        assert!(s.trade_outside_data);
+        assert_eq!(Limits::of(&s), None);
+        // Settings saved before trading existed load with it off.
+        let old: Settings = toml::from_str("use_market = true").unwrap();
+        assert_eq!(old.trade_mode, TradeMode::Off);
+        assert_eq!(old.trade_rules, TradeRules::default());
+    }
+
+    #[test]
+    fn the_tax_comes_off_every_sale() {
+        assert_eq!(TAX_PCT, 10);
+        assert_eq!(after_tax(1_000_000), 900_000);
+        // Over 11% more than the cost just to get the cost back.
+        assert_eq!(break_even(1_000_000), 1_111_112);
+        assert!(after_tax(break_even(1_000_000)) >= 1_000_000);
+        assert!(after_tax(break_even(1_000_000) - 1) < 1_000_000);
+        assert!(after_tax(break_even(777)) >= 777);
+    }
+
+    #[test]
+    fn higher_risk_trades_bigger_with_less_margin_for_error() {
+        let (low, mid, high) = (
+            Limits::risk(Risk::Low),
+            Limits::risk(Risk::Medium),
+            Limits::risk(Risk::High),
+        );
+        assert!(low.per_trade_pct < mid.per_trade_pct && mid.per_trade_pct < high.per_trade_pct);
+        assert!(low.budget_pct < mid.budget_pct && mid.budget_pct < high.budget_pct);
+        assert!(low.min_quotes > mid.min_quotes && mid.min_quotes > high.min_quotes);
+        assert!(
+            low.daily_loss_pct < mid.daily_loss_pct && mid.daily_loss_pct < high.daily_loss_pct
+        );
+        // Low never sells at a loss; the others do once something sits unsold long enough.
+        assert_eq!(low.cut_loss_secs, None);
+        assert!(mid.cut_loss_secs.is_some() && high.cut_loss_secs.is_some());
+        assert_eq!(Limits::of(&auto(Risk::High)), Some(high));
+        // Manual: the user's own numbers.
+        let manual = Settings {
+            trade_mode: TradeMode::Manual,
+            trade_rules: TradeRules {
+                budget_pct: 50,
+                per_trade_pct: 7,
+                min_profit_pct: 12,
+                max_unit_price: 90_000,
+                items: vec!["Iron Ring".into()],
+                cut_loss_hours: 0,
+                daily_loss_pct: 4,
+            },
+            ..Settings::default()
+        };
+        let m = Limits::of(&manual).unwrap();
+        assert_eq!(
+            (m.budget_pct, m.per_trade_pct, m.min_profit_pct),
+            (50, 7, 12)
+        );
+        assert_eq!((m.max_unit_price, m.cut_loss_secs), (90_000, None));
+        assert_eq!(m.items, vec!["Iron Ring".to_string()]);
+    }
+
+    #[test]
+    fn the_price_book_keeps_a_week_without_repeats() {
+        let key = ItemKey::gold("Iron Ring", 1);
+        let mut b = PriceBook::default();
+        b.see(&key, ask(T0, 100, 3));
+        // The same price again soon: not stored twice; later, or changed: stored.
+        b.see(&key, ask(T0 + SAME_QUOTE_SECS - 1, 100, 3));
+        assert_eq!(b.quotes(&key).len(), 1);
+        b.see(&key, ask(T0 + SAME_QUOTE_SECS, 100, 3));
+        b.see(&key, ask(T0 + SAME_QUOTE_SECS + 1, 120, 3));
+        assert_eq!(b.quotes(&key).len(), 3);
+        // A week on, the old prices are gone.
+        b.see(&key, ask(T0 + HISTORY_SECS + SAME_QUOTE_SECS, 130, 3));
+        assert_eq!(b.quotes(&key).len(), 2);
+        // Gold and gem prices, and qualities, are separate items.
+        let gems = ItemKey {
+            gems: true,
+            ..key.clone()
+        };
+        assert!(b.quotes(&gems).is_empty());
+        assert!(b.quotes(&ItemKey::gold("Iron Ring", 2)).is_empty());
+    }
+
+    #[test]
+    fn the_usual_price_is_the_median_of_two_days() {
+        let key = ItemKey::gold("Bronze Circlet", 0);
+        let mut b = PriceBook::default();
+        // A stray cheap listing and a stray dear one don't move it.
+        for (h, p) in [(10, 1_000), (8, 1_000), (6, 50), (4, 1_000), (2, 9_000)] {
+            b.see(&key, ask(T0 - h * HOUR, p, 1));
+        }
+        // Three days back: too old to count.
+        b.see(&key, ask(T0 - 72 * HOUR, 99_999, 1));
+        assert_eq!(b.typical_ask(&key, T0), Some((1_000, 5, 8 * HOUR)));
+        assert_eq!(b.typical_ask(&ItemKey::gold("Unseen", 0), T0), None);
+    }
+
+    #[test]
+    fn buys_what_resells_for_enough_after_tax() {
+        let key = ItemKey::gold("Iron Ring", 1);
+        let t = seen(&key, 100_000, 12);
+        let s = auto(Risk::Medium);
+        // Usual price 100k: offered again at 85k - 1 (15% haircut), 76,499 after tax.
+        let gold = 10_000_000;
+        let buy = t
+            .consider(&s, &key, &ask(T0, 60_000, 10), gold, 0, T0)
+            .unwrap();
+        assert_eq!(buy.sell_each, 84_999);
+        assert_eq!(buy.max_each, 60_000);
+        assert_eq!(buy.profit_pct, (after_tax(84_999) - 60_000) * 100 / 60_000);
+        // A first trade in an item is a small one.
+        assert_eq!(buy.qty, 3);
+        // At 70k it's under the 20% Medium wants; Low (15%, 10% haircut) still takes it...
+        assert!(
+            t.consider(&s, &key, &ask(T0, 70_000, 10), gold, 0, T0)
+                .is_err()
+        );
+        let low = seen(&key, 100_000, 12);
+        let b = low.consider(&auto(Risk::Low), &key, &ask(T0, 70_000, 10), gold, 0, T0);
+        assert!(b.is_ok(), "{b:?}");
+        // ...but nothing that doesn't make money after tax at all.
+        let e = t
+            .consider(&s, &key, &ask(T0, 80_000, 10), gold, 0, T0)
+            .unwrap_err();
+        assert!(e.contains("after tax"), "{e}");
+    }
+
+    #[test]
+    fn trusts_a_price_only_once_it_has_been_seen_enough() {
+        let key = ItemKey::gold("Hatchet", 0);
+        let q = ask(T0, 1_000, 5);
+        let gold = 10_000_000;
+        assert!(
+            Trader::default()
+                .consider(&auto(Risk::High), &key, &q, gold, 0, T0)
+                .unwrap_err()
+                .contains("hasn't been seen")
+        );
+        // Seen twice an hour apart: enough for High, not for Medium (4 over 3 h) or Low.
+        let t = seen(&key, 2_000, 2);
+        assert!(t.consider(&auto(Risk::High), &key, &q, gold, 0, T0).is_ok());
+        let e = t
+            .consider(&auto(Risk::Medium), &key, &q, gold, 0, T0)
+            .unwrap_err();
+        assert!(e.contains("not enough to trust"), "{e}");
+        let t = seen(&key, 2_000, 4);
+        assert!(
+            t.consider(&auto(Risk::Medium), &key, &q, gold, 0, T0)
+                .is_ok()
+        );
+        assert!(t.consider(&auto(Risk::Low), &key, &q, gold, 0, T0).is_err());
+    }
+
+    #[test]
+    fn keeps_the_gold_it_risks_within_the_limits() {
+        let key = ItemKey::gold("Warrior Helmet", 2);
+        let mut t = seen(&key, 100_000, 12);
+        t.ledger.sold_before.push("Warrior Helmet|2|gold".into());
+        let s = auto(Risk::Medium);
+        let q = ask(T0, 50_000, 1_000);
+        // 5% of 2M per trade: 100k, so 2 at 50k.
+        assert_eq!(t.consider(&s, &key, &q, 2_000_000, 0, T0).unwrap().qty, 2);
+        // 35% of 2M in all: 700k, of which 650k is tied up already: room for 1.
+        t.ledger.bought(&ItemKey::gold("Other", 0), 13, 50_000, T0);
+        assert_eq!(t.consider(&s, &key, &q, 2_000_000, 0, T0).unwrap().qty, 1);
+        t.ledger.bought(&ItemKey::gold("Other", 0), 1, 50_000, T0);
+        assert!(t.consider(&s, &key, &q, 2_000_000, 0, T0).is_err());
+        // Never more than are offered.
+        let mut t = seen(&key, 100_000, 12);
+        t.ledger.sold_before.push("Warrior Helmet|2|gold".into());
+        assert_eq!(
+            t.consider(&s, &key, &ask(T0, 50_000, 1), 99_000_000, 0, T0)
+                .unwrap()
+                .qty,
+            1
+        );
+    }
+
+    #[test]
+    fn manual_rules_limit_the_items_and_the_price() {
+        let ring = ItemKey::gold("Iron Ring", 1);
+        let s = Settings {
+            trade_mode: TradeMode::Manual,
+            trade_rules: TradeRules {
+                items: vec!["iron ring".into()],
+                max_unit_price: 55_000,
+                ..TradeRules::default()
+            },
+            ..Settings::default()
+        };
+        let t = seen(&ring, 100_000, 12);
+        assert!(
+            t.consider(&s, &ring, &ask(T0, 50_000, 3), 10_000_000, 0, T0)
+                .is_ok()
+        );
+        let e = t
+            .consider(&s, &ring, &ask(T0, 60_000, 3), 10_000_000, 0, T0)
+            .unwrap_err();
+        assert!(e.contains("limit"), "{e}");
+        let hat = ItemKey::gold("Hatchet", 1);
+        let t = seen(&hat, 100_000, 12);
+        let e = t
+            .consider(&s, &hat, &ask(T0, 50_000, 3), 10_000_000, 0, T0)
+            .unwrap_err();
+        assert!(e.contains("list"), "{e}");
+    }
+
+    #[test]
+    fn gems_are_traded_only_when_allowed_and_within_the_cap() {
+        let key = ItemKey {
+            name: "Leviathan Spirit".into(),
+            quality: 0,
+            gems: true,
+        };
+        let t = seen(&key, 20, 12);
+        let q = ask(T0, 5, 10);
+        let gold = 10_000_000;
+        // Off by default, whatever the risk.
+        let e = t
+            .consider(&auto(Risk::High), &key, &q, gold, 500, T0)
+            .unwrap_err();
+        assert!(e.contains("gems"), "{e}");
+        let on = |cap| Settings {
+            trade_gems: true,
+            trade_gem_cap: cap,
+            ..auto(Risk::High)
+        };
+        // On but with no gems allowed a day: still none.
+        assert!(t.consider(&on(0), &key, &q, gold, 500, T0).is_err());
+        // 12 a day: 2 at 5 gems.
+        let buy = t.consider(&on(12), &key, &q, gold, 500, T0).unwrap();
+        assert_eq!(buy.qty, 2);
+        // Never more than the gems on hand, nor past the day's cap with what's spent already.
+        assert_eq!(t.consider(&on(12), &key, &q, gold, 7, T0).unwrap().qty, 1);
+        let mut spent = t.clone();
+        spent.ledger.roll(T0, gold);
+        spent.ledger.bought(&key, 2, 5, T0);
+        let e = spent
+            .consider(&on(12), &key, &q, gold, 500, T0)
+            .unwrap_err();
+        assert!(e.contains("spent"), "{e}");
+    }
+
+    #[test]
+    fn a_bad_day_stops_the_buying_until_the_next() {
+        let key = ItemKey::gold("Iron Ring", 1);
+        let mut t = seen(&key, 100_000, 12);
+        let s = auto(Risk::Medium);
+        let gold = 10_000_000;
+        t.ledger.roll(T0, gold);
+        // 3% of 10M lost today: no more buying.
+        t.ledger.bought(&key, 10, 100_000, T0);
+        assert_eq!(t.ledger.sold(&key, 10, 70_000), -300_000);
+        let e = t
+            .consider(&s, &key, &ask(T0, 50_000, 3), gold, 0, T0)
+            .unwrap_err();
+        assert!(e.contains("today"), "{e}");
+        // High allows 5% before stopping.
+        assert!(
+            t.consider(&auto(Risk::High), &key, &ask(T0, 50_000, 3), gold, 0, T0)
+                .is_ok()
+        );
+        // A new day starts over.
+        t.ledger.roll(T0 + 86_400, gold);
+        assert!(
+            t.consider(&s, &key, &ask(T0 + 86_400, 50_000, 3), gold, 0, T0 + 86_400)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn the_ledger_books_profit_oldest_first() {
+        let key = ItemKey::gold("Iron Ring", 1);
+        let mut l = Ledger::default();
+        l.roll(T0, 1_000_000);
+        l.bought(&key, 2, 1_000, T0);
+        l.bought(&key, 2, 2_000, T0 + 10);
+        assert_eq!(l.committed_gold(), 6_000);
+        // Three sold at 1,800 after tax: 2 x 800 + 1 x -200.
+        assert_eq!(l.sold(&key, 3, 1_800), 1_400);
+        assert_eq!(l.holdings.len(), 1);
+        assert_eq!(l.holdings[0].qty, 1);
+        assert_eq!(l.committed_gold(), 2_000);
+        assert_eq!((l.day_profit, l.profit), (1_400, 1_400));
+        assert!(l.sold_before.contains(&"Iron Ring|1|gold".to_string()));
+        // Gem trades don't count as gold made.
+        let gem = ItemKey {
+            gems: true,
+            ..key.clone()
+        };
+        l.bought(&gem, 1, 5, T0);
+        l.sold(&gem, 1, 9);
+        assert_eq!(l.profit, 1_400);
+    }
+
+    #[test]
+    fn offers_undercut_the_lowest_but_not_below_cost_until_it_is_time() {
+        let key = ItemKey::gold("Iron Ring", 1);
+        let h = Holding {
+            key,
+            qty: 2,
+            cost_each: 90_000,
+            bought_at: T0,
+            listed_each: None,
+        };
+        let mid = Limits::risk(Risk::Medium);
+        let low = Limits::risk(Risk::Low);
+        // Nothing lower on the market: at the planned price.
+        assert_eq!(
+            Trader::offer_price(&h, None, 120_000, &mid, T0),
+            Some(120_000)
+        );
+        // A lower offer: 1 under it...
+        assert_eq!(
+            Trader::offer_price(&h, Some(110_000), 120_000, &mid, T0),
+            Some(109_999)
+        );
+        // ...but never under what brings the cost back after tax.
+        assert_eq!(
+            Trader::offer_price(&h, Some(95_000), 120_000, &mid, T0),
+            Some(100_000)
+        );
+        // Ours is the lowest already, or at the price already: leave it.
+        let listed = Holding {
+            listed_each: Some(100_000),
+            ..h.clone()
+        };
+        assert_eq!(
+            Trader::offer_price(&listed, Some(100_000), 120_000, &mid, T0),
+            None
+        );
+        assert_eq!(
+            Trader::offer_price(&listed, Some(95_000), 120_000, &mid, T0),
+            None
+        );
+        // Unsold a day: Medium cuts the loss; Low never does.
+        let later = T0 + 24 * HOUR;
+        assert_eq!(
+            Trader::offer_price(&listed, Some(95_000), 120_000, &mid, later),
+            Some(94_999)
+        );
+        assert_eq!(
+            Trader::offer_price(&listed, Some(95_000), 120_000, &low, later),
+            None
+        );
+    }
+
+    #[test]
+    fn trades_are_kept_between_sessions() {
+        let dir = std::env::temp_dir().join(format!("ck-trades-{}", std::process::id()));
+        let key = ItemKey::gold("Iron Ring", 1);
+        let mut t = seen(&key, 100_000, 3);
+        t.ledger.roll(T0, 5_000_000);
+        t.ledger.bought(&key, 2, 60_000, T0);
+        t.save(&dir);
+        assert_eq!(Trader::load(&dir), t);
+        let _ = std::fs::remove_dir_all(&dir);
+        // Nothing kept: an empty one.
+        assert_eq!(Trader::load(&dir), Trader::default());
+    }
+}

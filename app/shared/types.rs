@@ -157,6 +157,108 @@ pub struct Settings {
     /// [`UPGRADE_EVERY_HOURS`]. A look taps the shop floor to find a piece, and each tap can
     /// select furniture or move the camera, time the counter isn't served: so only now and then.
     pub upgrade_every_hours: u32,
+
+    // ---- Trading (buying on the market to sell again; see `bot::trade`) ----
+    /// Whether, and by whose rules, the bot trades.
+    pub trade_mode: TradeMode,
+    /// [`TradeMode::Auto`]: how much risk to take (sets every limit).
+    pub trade_risk: Risk,
+    /// [`TradeMode::Manual`]: the user's own limits.
+    pub trade_rules: TradeRules,
+    /// Trades may be in gems as well as gold (gems already owned only: nothing is ever bought
+    /// with real money). Every mode.
+    pub trade_gems: bool,
+    /// With [`Self::trade_gems`] on: spend at most this many gems on trades a day (0 = none at
+    /// all).
+    pub trade_gem_cap: u32,
+    /// Use item data from outside the game (the official item spreadsheet: base values) to
+    /// judge prices, besides what the bot reads on the market itself.
+    pub trade_outside_data: bool,
+}
+
+/// Whether, and by whose rules, the bot trades on the market for profit. Selling its own stock
+/// and filling requests (the Market settings) go on either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum TradeMode {
+    /// No trading.
+    #[default]
+    Off,
+    /// By [`Settings::trade_rules`].
+    Manual,
+    /// By [`Settings::trade_risk`]: the bot sets the limits itself.
+    Auto,
+}
+
+impl TradeMode {
+    pub const ALL: [TradeMode; 3] = [TradeMode::Off, TradeMode::Manual, TradeMode::Auto];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            TradeMode::Off => "Off",
+            TradeMode::Manual => "My rules",
+            TradeMode::Auto => "Auto (pick a risk level)",
+        }
+    }
+}
+
+/// How much risk [`TradeMode::Auto`] takes. Like trading stocks: higher risk aims at a higher
+/// return, with bigger trades, more of the gold tied up and losses taken sooner, so it can
+/// lose more gold too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Risk {
+    Low,
+    #[default]
+    Medium,
+    High,
+}
+
+impl Risk {
+    pub const ALL: [Risk; 3] = [Risk::Low, Risk::Medium, Risk::High];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Risk::Low => "Low",
+            Risk::Medium => "Medium",
+            Risk::High => "High",
+        }
+    }
+}
+
+/// The user's trading limits ([`TradeMode::Manual`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TradeRules {
+    /// At most this % of the gold on hand tied up in trades at once (bought and not yet sold).
+    pub budget_pct: u8,
+    /// At most this % of the gold on hand on one trade.
+    pub per_trade_pct: u8,
+    /// Buy only when selling at the price the market usually asks would bring at least this %
+    /// profit, after the market's tax.
+    pub min_profit_pct: u8,
+    /// Never pay more than this for one item (0 = no limit).
+    pub max_unit_price: u64,
+    /// Only trade these items, by the name the market shows (empty = any).
+    pub items: Vec<String>,
+    /// Sell something bought at a loss once it has gone unsold this many hours (0 = never
+    /// sell under what it cost).
+    pub cut_loss_hours: u32,
+    /// Buy nothing more for the day once trades have lost this % of the gold the day began
+    /// with.
+    pub daily_loss_pct: u8,
+}
+
+impl Default for TradeRules {
+    fn default() -> Self {
+        Self {
+            budget_pct: 35,
+            per_trade_pct: 5,
+            min_profit_pct: 20,
+            max_unit_price: 0,
+            items: Vec::new(),
+            cut_loss_hours: 24,
+            daily_loss_pct: 3,
+        }
+    }
 }
 
 /// How the bot decides what to build. Whatever the mode, it pays in gold only (never gems)
@@ -442,6 +544,12 @@ impl Default for Settings {
             tuning: Tuning::Manual,
             auto_every_mins: 60,
             auto_scope: AutoScope::FULL,
+            trade_mode: TradeMode::Off,
+            trade_risk: Risk::Medium,
+            trade_rules: TradeRules::default(),
+            trade_gems: false,
+            trade_gem_cap: 0,
+            trade_outside_data: true,
         }
     }
 }

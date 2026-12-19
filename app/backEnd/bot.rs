@@ -11009,3 +11009,479 @@ pub mod vision {
         cream || yellow
     }
 }
+
+pub mod trade {
+    //! Trading on the market for profit: buying what sells for well below its usual price and
+    //! selling it again, by the user's rules ([`TradeMode::Manual`]) or a risk level
+    //! ([`TradeMode::Auto`]). Pure bookkeeping and judgement: what the market screens show
+    //! comes in as [`Quote`]s, and what the bot bought and sold goes in the [`Ledger`].
+    //!
+    //! The rules come from how players make gold on the market:
+    //! - Selling with a 12-hour offer costs [`TAX_PCT`] of the price, so a resale must ask over
+    //!   11% more than it cost just to break even; every trade is judged after tax.
+    //! - At equal prices the oldest offer sells first: a new offer undercuts the lowest by 1.
+    //! - One cheap listing isn't the going price: a trade needs the item's usual asking price,
+    //!   seen over time ([`PriceBook`]), and sells for a little under it (the haircut).
+    //! - The gold tied up is capped, per trade and in all, and a day's losses past a limit stop
+    //!   the buying until the next day.
+    //!
+    //! Gems are traded only with [`Settings::trade_gems`] on, from gems already owned, within
+    //! [`Settings::trade_gem_cap`] a day. Nothing here ever buys anything with real money.
+
+    use crate::types::{Risk, Settings, TradeMode};
+    use serde::{Deserialize, Serialize};
+    use std::collections::BTreeMap;
+
+    /// The market's tax on a 12-hour offer, in % of the price (what the game's offer summary
+    /// shows coming in: see `OFFER_TAX_PCT`).
+    pub const TAX_PCT: u64 = 10;
+    /// Prices older than this are forgotten.
+    pub const HISTORY_SECS: u64 = 7 * 24 * 60 * 60;
+    /// The usual asking price is taken over this long.
+    pub const TYPICAL_SECS: u64 = 48 * 60 * 60;
+    /// At most this many prices kept per item.
+    pub const QUOTES_KEPT: usize = 400;
+    /// A price seen again this soon after the last one, unchanged, isn't stored again.
+    pub const SAME_QUOTE_SECS: u64 = 10 * 60;
+
+    /// An item as the market tells items apart: its name, its quality (0 Common, 1 Superior,
+    /// 2 Flawless, 3 Epic, 4 Legendary) and whether it is priced in gems.
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+    pub struct ItemKey {
+        pub name: String,
+        pub quality: u8,
+        pub gems: bool,
+    }
+
+    impl ItemKey {
+        pub fn gold(name: &str, quality: u8) -> Self {
+            Self {
+                name: name.to_string(),
+                quality,
+                gems: false,
+            }
+        }
+    }
+
+    /// What the market showed for an item at one look: the lowest offer and the highest
+    /// request (each with how many are on it), at `at` (Unix seconds).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Quote {
+        pub at: u64,
+        pub ask: Option<u64>,
+        pub ask_qty: u32,
+        pub bid: Option<u64>,
+        pub bid_qty: u32,
+    }
+
+    /// The prices the bot has seen on the market, per item: the history its trades are judged
+    /// by. Kept between sessions (see [`Trader::save`]).
+    #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+    pub struct PriceBook {
+        quotes: BTreeMap<String, (ItemKey, Vec<Quote>)>,
+    }
+
+    fn book_key(k: &ItemKey) -> String {
+        format!(
+            "{}|{}|{}",
+            k.name,
+            k.quality,
+            if k.gems { "gems" } else { "gold" }
+        )
+    }
+
+    impl PriceBook {
+        /// Remember `q` for `key`. Prices older than [`HISTORY_SECS`] are dropped, and one
+        /// seen again unchanged within [`SAME_QUOTE_SECS`] isn't stored twice.
+        pub fn see(&mut self, key: &ItemKey, q: Quote) {
+            let (_, list) = self
+                .quotes
+                .entry(book_key(key))
+                .or_insert_with(|| (key.clone(), Vec::new()));
+            if let Some(last) = list.last()
+                && last.ask == q.ask
+                && last.bid == q.bid
+                && q.at.saturating_sub(last.at) < SAME_QUOTE_SECS
+            {
+                return;
+            }
+            list.push(q);
+            list.retain(|x| q.at.saturating_sub(x.at) < HISTORY_SECS);
+            if list.len() > QUOTES_KEPT {
+                list.drain(..list.len() - QUOTES_KEPT);
+            }
+        }
+
+        pub fn quotes(&self, key: &ItemKey) -> &[Quote] {
+            self.quotes
+                .get(&book_key(key))
+                .map_or(&[], |(_, l)| l.as_slice())
+        }
+
+        /// The item's usual lowest asking price over the last [`TYPICAL_SECS`] before `now`:
+        /// the median, how many prices it was taken from, and over how long (seconds from the
+        /// first to the last).
+        pub fn typical_ask(&self, key: &ItemKey, now: u64) -> Option<(u64, usize, u64)> {
+            let recent: Vec<&Quote> = self
+                .quotes(key)
+                .iter()
+                .filter(|q| q.at <= now && now - q.at < TYPICAL_SECS)
+                .collect();
+            let mut asks: Vec<u64> = recent.iter().filter_map(|q| q.ask).collect();
+            if asks.is_empty() {
+                return None;
+            }
+            asks.sort_unstable();
+            let median = asks[asks.len() / 2];
+            let span = recent.last().map_or(0, |l| l.at) - recent.first().map_or(0, |f| f.at);
+            Some((median, asks.len(), span))
+        }
+
+        /// Every item seen.
+        pub fn items(&self) -> impl Iterator<Item = &ItemKey> {
+            self.quotes.values().map(|(k, _)| k)
+        }
+    }
+
+    /// The limits a trade is judged by: the user's rules, or those of a risk level.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct Limits {
+        /// Least profit after tax, in % of what the item costs.
+        pub min_profit_pct: u64,
+        /// Most of the gold on hand on one trade, and tied up in all, in %.
+        pub per_trade_pct: u64,
+        pub budget_pct: u64,
+        /// The resale is priced this % under the usual asking price (a margin for being wrong
+        /// about it).
+        pub haircut_pct: u64,
+        /// The usual price must come from at least this many prices over at least this long.
+        pub min_quotes: usize,
+        pub min_span_secs: u64,
+        /// Unsold this long, something bought is sold under what it cost (`None`: never).
+        pub cut_loss_secs: Option<u64>,
+        /// No more buying today once the day's trades lost this % of the day's first gold.
+        pub daily_loss_pct: u64,
+        /// The first trade in an item the bot hasn't sold before buys at most this many.
+        pub probe_qty: u32,
+        /// Most to pay for one (0 = no limit), and the only items to trade (empty = any).
+        pub max_unit_price: u64,
+        pub items: Vec<String>,
+    }
+
+    impl Limits {
+        /// The limits `settings` trade by, or `None` with trading off.
+        pub fn of(settings: &Settings) -> Option<Self> {
+            const HOUR: u64 = 60 * 60;
+            match settings.trade_mode {
+                TradeMode::Off => None,
+                TradeMode::Manual => {
+                    let r = &settings.trade_rules;
+                    Some(Self {
+                        min_profit_pct: r.min_profit_pct.into(),
+                        per_trade_pct: r.per_trade_pct.min(100).into(),
+                        budget_pct: r.budget_pct.min(100).into(),
+                        haircut_pct: 15,
+                        min_quotes: 4,
+                        min_span_secs: 3 * HOUR,
+                        cut_loss_secs: (r.cut_loss_hours > 0)
+                            .then(|| u64::from(r.cut_loss_hours) * HOUR),
+                        daily_loss_pct: r.daily_loss_pct.into(),
+                        probe_qty: 3,
+                        max_unit_price: r.max_unit_price,
+                        items: r.items.clone(),
+                    })
+                }
+                TradeMode::Auto => Some(Self::risk(settings.trade_risk)),
+            }
+        }
+
+        /// The limits of a risk level. Higher risk: smaller margins of safety, bigger trades,
+        /// more of the gold tied up, prices trusted sooner and losses taken (and allowed) more.
+        pub fn risk(risk: Risk) -> Self {
+            const HOUR: u64 = 60 * 60;
+            let (profit, per, budget, haircut, quotes, span, cut, loss, probe) = match risk {
+                Risk::Low => (15, 2, 15, 10, 6, 6 * HOUR, None, 1, 1),
+                Risk::Medium => (20, 5, 35, 15, 4, 3 * HOUR, Some(24 * HOUR), 3, 3),
+                Risk::High => (30, 10, 60, 25, 2, HOUR, Some(72 * HOUR), 5, 5),
+            };
+            Self {
+                min_profit_pct: profit,
+                per_trade_pct: per,
+                budget_pct: budget,
+                haircut_pct: haircut,
+                min_quotes: quotes,
+                min_span_secs: span,
+                cut_loss_secs: cut,
+                daily_loss_pct: loss,
+                probe_qty: probe,
+                max_unit_price: 0,
+                items: Vec::new(),
+            }
+        }
+    }
+
+    /// Something the bot bought to sell again.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Holding {
+        pub key: ItemKey,
+        pub qty: u32,
+        /// What each cost (gold, or gems for an item priced in gems).
+        pub cost_each: u64,
+        pub bought_at: u64,
+        /// The price it is offered at, if it is up for sale.
+        pub listed_each: Option<u64>,
+    }
+
+    /// What the bot's trades hold and have made: kept between sessions.
+    #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+    pub struct Ledger {
+        pub holdings: Vec<Holding>,
+        /// The day (Unix days) the counts below are for, and the gold it began with.
+        pub day: u64,
+        pub day_gold: u64,
+        /// Gold made (or lost, negative) on trades today and in all, after tax.
+        pub day_profit: i64,
+        pub profit: i64,
+        /// Gems spent on trades today (see [`Settings::trade_gem_cap`]).
+        pub day_gems: u64,
+        /// Items the bot has sold before (a first trade in an item is a small one).
+        pub sold_before: Vec<String>,
+    }
+
+    impl Ledger {
+        /// Start a new day's counts if `now` is on a later day than the last.
+        pub fn roll(&mut self, now: u64, gold: u64) {
+            let day = now / 86_400;
+            if day != self.day {
+                self.day = day;
+                self.day_gold = gold;
+                self.day_profit = 0;
+                self.day_gems = 0;
+            }
+        }
+
+        /// Gold tied up in what was bought and isn't sold yet.
+        pub fn committed_gold(&self) -> u64 {
+            self.holdings
+                .iter()
+                .filter(|h| !h.key.gems)
+                .map(|h| h.cost_each.saturating_mul(h.qty.into()))
+                .sum()
+        }
+
+        /// Today's losses are past the limit: buy nothing more today.
+        pub fn stopped_for_today(&self, limits: &Limits) -> bool {
+            let limit = self.day_gold.saturating_mul(limits.daily_loss_pct) / 100;
+            self.day_profit < 0 && self.day_profit.unsigned_abs() >= limit.max(1)
+        }
+
+        /// `qty` of `key` bought at `each`.
+        pub fn bought(&mut self, key: &ItemKey, qty: u32, each: u64, now: u64) {
+            if key.gems {
+                self.day_gems += each.saturating_mul(qty.into());
+            }
+            self.holdings.push(Holding {
+                key: key.clone(),
+                qty,
+                cost_each: each,
+                bought_at: now,
+                listed_each: None,
+            });
+        }
+
+        /// `qty` of `key` sold, each bringing `net_each` after tax: the oldest holdings first.
+        /// Returns the profit on them (gold or gems, as the item is priced).
+        pub fn sold(&mut self, key: &ItemKey, mut qty: u32, net_each: u64) -> i64 {
+            let mut profit = 0i64;
+            for h in self.holdings.iter_mut().filter(|h| &h.key == key) {
+                let n = qty.min(h.qty);
+                profit += (net_each as i64 - h.cost_each as i64) * i64::from(n);
+                h.qty -= n;
+                qty -= n;
+                if qty == 0 {
+                    break;
+                }
+            }
+            self.holdings.retain(|h| h.qty > 0);
+            if !key.gems {
+                self.day_profit += profit;
+                self.profit += profit;
+            }
+            let name = book_key(key);
+            if !self.sold_before.contains(&name) {
+                self.sold_before.push(name);
+            }
+            profit
+        }
+    }
+
+    /// A buy worth making: up to `qty` of `key` at `max_each` or less, to be offered again at
+    /// `sell_each` (bringing `profit_pct` after tax if it sells).
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Buy {
+        pub key: ItemKey,
+        pub qty: u32,
+        pub max_each: u64,
+        pub sell_each: u64,
+        pub profit_pct: u64,
+    }
+
+    /// What one sale at `price` brings after the market's tax.
+    pub fn after_tax(price: u64) -> u64 {
+        price.saturating_mul(100 - TAX_PCT) / 100
+    }
+
+    /// The least price that brings back `cost` after tax.
+    pub fn break_even(cost: u64) -> u64 {
+        cost.saturating_mul(100).div_ceil(100 - TAX_PCT)
+    }
+
+    /// The bot's trading: the prices it has seen and what its trades hold.
+    #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+    pub struct Trader {
+        pub book: PriceBook,
+        pub ledger: Ledger,
+    }
+
+    impl Trader {
+        fn path(dir: &std::path::Path) -> std::path::PathBuf {
+            dir.join("trades.json")
+        }
+
+        /// What was kept in `dir` (nothing if there is no file or it doesn't read).
+        pub fn load(dir: &std::path::Path) -> Self {
+            std::fs::read_to_string(Self::path(dir))
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default()
+        }
+
+        pub fn save(&self, dir: &std::path::Path) {
+            if let Ok(text) = serde_json::to_string(self) {
+                let _ = std::fs::create_dir_all(dir);
+                let _ = std::fs::write(Self::path(dir), text);
+            }
+        }
+
+        /// Should the bot buy `key`, which the market offers as `quote` shows, with `gold`
+        /// and `gems` on hand at `now`? `Err` says why not.
+        pub fn consider(
+            &self,
+            settings: &Settings,
+            key: &ItemKey,
+            quote: &Quote,
+            gold: u64,
+            gems: u64,
+            now: u64,
+        ) -> Result<Buy, String> {
+            let limits = Limits::of(settings).ok_or("trading is off")?;
+            if !limits.items.is_empty()
+                && !limits
+                    .items
+                    .iter()
+                    .any(|i| i.eq_ignore_ascii_case(&key.name))
+            {
+                return Err(format!("{} isn't on the list of items to trade", key.name));
+            }
+            if key.gems && (!settings.trade_gems || settings.trade_gem_cap == 0) {
+                return Err("trading in gems is off".into());
+            }
+            if self.ledger.stopped_for_today(&limits) {
+                return Err("today's trades lost too much already: no more buying today".into());
+            }
+            let ask = quote.ask.filter(|&a| a > 0).ok_or("nothing is offered")?;
+            if limits.max_unit_price > 0 && ask > limits.max_unit_price {
+                return Err(format!(
+                    "it costs {ask}, over the {} limit",
+                    limits.max_unit_price
+                ));
+            }
+            let (usual, seen, span) = self
+                .book
+                .typical_ask(key, now)
+                .ok_or("its price hasn't been seen yet")?;
+            if seen < limits.min_quotes || span < limits.min_span_secs {
+                return Err(format!(
+                    "its price was seen {seen} times over {} min; not enough to trust",
+                    span / 60
+                ));
+            }
+            // Offered a little under the usual price, undercutting by 1.
+            let sell_each =
+                (usual.saturating_mul(100 - limits.haircut_pct) / 100).saturating_sub(1);
+            let net = after_tax(sell_each);
+            if net <= ask {
+                return Err(format!(
+                    "resold at {sell_each} it would bring {net} after tax, not more than its {ask} cost"
+                ));
+            }
+            let profit_pct = (net - ask) * 100 / ask;
+            if profit_pct < limits.min_profit_pct {
+                return Err(format!(
+                    "{profit_pct}% profit after tax, under the {}% wanted",
+                    limits.min_profit_pct
+                ));
+            }
+            let mut qty = quote.ask_qty.max(1);
+            if key.gems {
+                let left = u64::from(settings.trade_gem_cap)
+                    .saturating_sub(self.ledger.day_gems)
+                    .min(gems);
+                qty = qty.min((left / ask).min(u32::MAX as u64) as u32);
+                if qty == 0 {
+                    return Err("today's gems for trading are spent".into());
+                }
+            } else {
+                let per_trade = gold.saturating_mul(limits.per_trade_pct) / 100;
+                let room = (gold.saturating_mul(limits.budget_pct) / 100)
+                    .saturating_sub(self.ledger.committed_gold());
+                let afford = per_trade.min(room) / ask;
+                qty = qty.min(afford.min(u32::MAX as u64) as u32);
+                if qty == 0 {
+                    return Err(format!(
+                        "at {ask} it's over the gold allowed for one trade or for trading"
+                    ));
+                }
+            }
+            if !self.ledger.sold_before.contains(&book_key(key)) {
+                qty = qty.min(limits.probe_qty.max(1));
+            }
+            Ok(Buy {
+                key: key.clone(),
+                qty,
+                max_each: ask,
+                sell_each,
+                profit_pct,
+            })
+        }
+
+        /// The price to offer `holding` at now, the market's lowest offer for it being
+        /// `lowest` (`None`: none): undercut it by 1, but never under what brings back its cost
+        /// after tax, unless it has gone unsold past the limits' `cut_loss_secs`. `None`: keep
+        /// it as it is (its offer is already the price, or no price would do).
+        pub fn offer_price(
+            holding: &Holding,
+            lowest: Option<u64>,
+            planned: u64,
+            limits: &Limits,
+            now: u64,
+        ) -> Option<u64> {
+            let floor = if limits
+                .cut_loss_secs
+                .is_some_and(|c| now.saturating_sub(holding.bought_at) >= c)
+            {
+                1
+            } else {
+                break_even(holding.cost_each)
+            };
+            let want = match lowest {
+                // Ours is the lowest already.
+                Some(l) if holding.listed_each == Some(l) => return None,
+                Some(l) => l.saturating_sub(1).min(planned),
+                None => planned,
+            };
+            let price = want.max(floor);
+            (holding.listed_each != Some(price)).then_some(price)
+        }
+    }
+}
