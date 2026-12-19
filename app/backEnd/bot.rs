@@ -1250,6 +1250,12 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                     Ok(()) => {
                         let now = Instant::now();
                         brain.clicked(at, now);
+                        // (A buy's charge is saved at once: a stop right after keeps it.)
+                        if brain.take_trades_changed()
+                            && let Some(dir) = &ctl.shared.record
+                        {
+                            brain.trader.save(dir);
+                        }
                         ctl.stats(|s| s.clicks += 1);
                         circles.clicks += 1;
                         last_click = Some(now);
@@ -1281,6 +1287,13 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                         ctl.set(BotStatus::Running(e));
                     }
                     Err(Press::Failed(e)) => {
+                        // (A buy's click may have gone through before it failed.)
+                        brain.buy_maybe_sent();
+                        if brain.take_trades_changed()
+                            && let Some(dir) = &ctl.shared.record
+                        {
+                            brain.trader.save(dir);
+                        }
                         brain.click_failed();
                         // E.g. Windows is locked or showing a secure prompt (moving the cursor
                         // is then refused): keep watching, try again a little later.
@@ -3285,7 +3298,9 @@ struct TradeLook {
 
 /// A buy on "Buy From Market": one of `key` for `price` (gold, or gems), decided on with the
 /// shop holding `stock` of it, and when the click was sent. It went through once "In
-/// Inventory" reads more ([`TRADE_BUY_WAIT`]).
+/// Inventory" reads more ([`TRADE_BUY_WAIT`]). Also what it was judged on (the whole offer,
+/// the gold and gems on hand, and when, in Unix seconds), to judge it again right before the
+/// press ([`Brain::still_buys`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PendingBuy {
     key: trade::ItemKey,
@@ -3293,6 +3308,10 @@ struct PendingBuy {
     gems: bool,
     stock: u64,
     sent: Option<Instant>,
+    offer: trade::Offer,
+    gold: u64,
+    gems_on_hand: u64,
+    at: u64,
 }
 
 /// What a market buy pays, checked again on a fresh frame right before the press (see
@@ -3455,11 +3474,21 @@ impl Brain {
         self.trade_pay
     }
 
+    /// A market buy's click failed partway: it may have gone through, so its price is charged
+    /// to the day's budget anyway (never counted as bought).
+    pub fn buy_maybe_sent(&mut self) {
+        if let (Some(pay), Some(b)) = (self.trade_pay, self.trade_buy) {
+            self.trader.ledger.charge(pay.price, pay.gems, b.at, b.gold);
+            self.trader_changed = true;
+        }
+    }
+
     /// Would the market buy decided on ([`Brain::buying`]) still be made under `settings`
     /// (the user's, read again right before the press)? Judged again from scratch: trading
     /// and gems still on, every limit, the day's budget and gem cap.
     pub fn still_buys(&self, settings: &Settings) -> Result<(), String> {
         let pay = self.trade_pay.ok_or("no market buy")?;
+        let buy = self.trade_buy.ok_or("no market buy")?;
         if !trade::may_pay(settings, pay.gems) {
             return Err("the trading settings changed".into());
         }
@@ -3467,23 +3496,17 @@ impl Brain {
             .trade_look
             .as_ref()
             .and_then(|l| l.item)
-            .filter(|i| i.0.value == pay.value)
+            .filter(|i| i.0 == buy.key)
             .map_or(0, |i| i.2);
-        let offer = trade::Offer {
-            value: pay.value,
-            stock: pay.stock,
-            gold: (!pay.gems).then_some(pay.price),
-            gems: pay.gems.then_some(pay.price),
-        };
-        let (gold, gems) = if pay.gems {
-            (0, pay.on_hand)
-        } else {
-            (pay.on_hand, 0)
-        };
-        match self
-            .trader
-            .judge(settings, &offer, gold, gems, here, unix_secs())
-        {
+        // (The same offer and balances it was decided on: gold still comes first.)
+        match self.trader.judge(
+            settings,
+            &buy.offer,
+            buy.gold,
+            buy.gems_on_hand,
+            here,
+            unix_secs(),
+        ) {
             Ok(b) if b.gems == pay.gems && b.price == pay.price => Ok(()),
             Ok(_) => Err("the trading settings changed".into()),
             Err(why) => Err(format!("the trading settings changed: {why}")),
@@ -3730,10 +3753,7 @@ impl Brain {
             && b.sent.is_none()
         {
             b.sent = Some(now);
-            let gold = if pay.gems { 0 } else { pay.on_hand };
-            self.trader
-                .ledger
-                .charge(pay.price, pay.gems, unix_secs(), gold);
+            self.trader.ledger.charge(pay.price, pay.gems, b.at, b.gold);
             self.trader_changed = true;
         }
         // A buyer's request card: opened (only now; one held back is tried again).
@@ -5813,24 +5833,27 @@ impl Brain {
             };
             let paused = self.trade_paused.is_some_and(|t| now < t);
             let gold = self.gold_on_hand(r);
+            let (offer, decided) = (
+                trade::Offer {
+                    value,
+                    stock,
+                    gold: deal.gold,
+                    gems: deal.gems,
+                },
+                unix_secs(),
+            );
             let verdict = match gold {
                 _ if paused => Err("trading is paused for a while".to_string()),
                 None => Err("the gold on hand doesn't read".to_string()),
                 Some(gold) => {
-                    self.trader.ledger.roll(unix_secs(), gold);
-                    let offer = trade::Offer {
-                        value,
-                        stock,
-                        gold: deal.gold,
-                        gems: deal.gems,
-                    };
+                    self.trader.ledger.roll(decided, gold);
                     self.trader.judge(
                         &self.settings,
                         &offer,
                         gold,
                         r.gems.unwrap_or(0),
                         here,
-                        unix_secs(),
+                        decided,
                     )
                 }
             };
@@ -5851,6 +5874,10 @@ impl Brain {
                         gems: buy.gems,
                         stock,
                         sent: None,
+                        offer,
+                        gold: gold.unwrap_or(0),
+                        gems_on_hand: r.gems.unwrap_or(0),
+                        at: decided,
                     });
                     self.trade_pay = Some(MarketPay {
                         value,
@@ -11922,7 +11949,7 @@ pub mod trade {
         /// now, the day's budget is taken from it: the first gold seen that day, 0 unknown).
         pub fn roll(&mut self, now: u64, gold: u64) {
             let day = now / 86_400;
-            if day != self.day {
+            if day > self.day {
                 self.day = day;
                 self.day_gold = 0;
                 self.day_spent = 0;
@@ -11935,6 +11962,7 @@ pub mod trade {
 
         /// A buy for `price` (gold, or gems) sent at `now` (`gold` on hand): charged to that
         /// day's budget at once, so one that can't be confirmed still counts against it.
+        /// (A charge for a day already over goes on the current one.)
         pub fn charge(&mut self, price: u64, gems: bool, now: u64, gold: u64) {
             self.roll(now, gold);
             if gems {

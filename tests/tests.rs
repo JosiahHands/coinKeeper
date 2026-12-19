@@ -9760,6 +9760,14 @@ missing_requirements_960x540 1.6 |
                 .judge(&gems(true, 4), &deal, 0, 580, 0, now)
                 .is_ok()
         );
+        // A click that failed partway may still have bought it: charged all the same, never
+        // counted as bought.
+        let mut f = open(gems(true, 10));
+        click_of(f.decide(&dear, t(4)));
+        f.buy_maybe_sent();
+        f.click_failed();
+        assert_eq!((f.trader.ledger.day_gems, f.trader.ledger.items), (2, 0));
+        assert_eq!(f.buying(), None);
     }
 
     #[test]
@@ -12299,11 +12307,26 @@ mod trade {
         l.roll(T0 + 86_400, 7);
         assert_eq!((l.day_spent, l.day_gems, l.day_gold), (0, 0, 7));
         assert_eq!(l.items, 2);
+        // A buy sent is charged at once, and counted only once it shows; one decided on the
+        // day before (sent past midnight) goes on today, never back on the day that's over.
+        l.charge(5, false, T0 + 86_400, 0);
+        l.charge(3, true, T0, 0);
+        assert_eq!(
+            (l.day, l.day_spent, l.day_gems, l.items),
+            ((T0 + 86_400) / 86_400, 5, 3, 2)
+        );
+        l.record(ItemKey { value: 40 }, 5, false, T0 + 86_400);
+        assert_eq!((l.day_spent, l.items, l.spent), (5, 3, 305));
+        // A day whose first charge was in gems (its gold unknown) takes the next gold seen.
+        let mut g = Ledger::default();
+        g.charge(2, true, T0, 0);
+        g.roll(T0 + 5, GOLD);
+        assert_eq!((g.day_gold, g.day_gems), (GOLD, 2));
         for _ in 0..BUYS_KEPT + 10 {
             l.bought(ItemKey { value: 1 }, 1, false, T0);
         }
         assert_eq!(l.buys.len(), BUYS_KEPT);
-        assert_eq!(l.items as usize, BUYS_KEPT + 12);
+        assert_eq!(l.items as usize, BUYS_KEPT + 13);
     }
 
     #[test]
