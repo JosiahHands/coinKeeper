@@ -2457,8 +2457,8 @@ const OUTCOME_WAIT: Duration = Duration::from_secs(5);
 /// popup. Leave the spot alone this long.
 const LOOP_WITHIN: Duration = Duration::from_secs(60);
 const BLOCKED_FOR: Duration = Duration::from_secs(5 * 60);
-/// Turn a customer away once this many Sell (or Accept) presses the game reacted to haven't
-/// closed their dialog (whatever came up instead).
+/// Turn a customer away once this many Sell (or Accept) presses haven't closed their dialog
+/// (whatever came up instead, or nothing at all).
 const SALE_TRIES: u32 = 3;
 /// Where the tutorial text box sits (work space, from the top middle); clicking it shows
 /// the next line.
@@ -2788,7 +2788,10 @@ const COMPLETE_TRIES_ANYWHERE: usize = 6;
 const COMPLETE_HOLD: Duration = Duration::from_secs(30 * 60);
 /// A "COMPLETE" left alone is gone (the player made room and finished it) once no shop view
 /// has shown one for this long. Meanwhile no new furniture upgrade is started: the game only
-/// answers "... is ready to upgrade. Finish it before starting a new one."
+/// answers "... is ready to upgrade. Finish it before starting a new one." Each time it was
+/// only out of view (tried again with no "UPGRADE FINISHED!" since), the wait doubles, up to
+/// [`COMPLETE_HOLD`] (live, v0.5.0 dev: tried again every 2 to 5 min while the camera stayed
+/// on the counter, three taps into design mode and out each time).
 const COMPLETE_GONE_AFTER: Duration = Duration::from_secs(2 * 60);
 /// ...or, whatever the stock, once this long has passed (a card that didn't read, one out of
 /// view: something the bot couldn't count).
@@ -3239,6 +3242,9 @@ pub struct Brain {
     complete_any: Vec<Instant>,
     complete_held_all: Option<Instant>,
     complete_seen: Option<Instant>,
+    /// How many times a "COMPLETE" left alone was tried again for not showing, with no
+    /// "UPGRADE FINISHED!" since (each doubles the wait: see [`Brain::see_completes`]).
+    complete_retried: u32,
     /// Where the "COMPLETE" tap just decided on goes (counted once sent).
     complete_at: Option<(u32, u32)>,
     /// When the game last said a finished furniture upgrade must be completed before another
@@ -3431,6 +3437,7 @@ impl Brain {
             complete_any: Vec::new(),
             complete_held_all: None,
             complete_seen: None,
+            complete_retried: 0,
             complete_at: None,
             finish_first: None,
             slot_trip: None,
@@ -3780,6 +3787,22 @@ impl Brain {
     /// bubble that never reacts (the shopkeeper's own, over the counter) is left alone after
     /// [`DEAD_BUBBLE_AFTER`] such taps in a row, so the bot moves on to the others.
     pub fn no_reaction(&mut self, at: (u32, u32), now: Instant) {
+        // Sell or Accept that did nothing at all counts as a try too (live, v0.5.0 dev: a
+        // gift's Accept with the inventory full, "Your inventory is full." over the dialog,
+        // pressed every 6 s for minutes).
+        if self
+            .decided
+            .is_some_and(|d| d.at == at && matches!(d.intent, Intent::Sell | Intent::Gift))
+        {
+            self.sale_tries += 1;
+            if self.sale_tries >= SALE_TRIES && !self.unsellable {
+                self.unsellable = true;
+                self.give_up(format!(
+                    "Pressed Sell or Accept {SALE_TRIES} times and nothing happened (the \
+                     inventory may be full); turning the customer away"
+                ));
+            }
+        }
         if !self.tapped_bubble.is_some_and(|(p, _)| p == at) {
             return;
         }
@@ -4186,10 +4209,14 @@ impl Brain {
             self.complete_taps.clear();
             self.complete_any.clear();
             self.finish_first = None;
+            self.complete_retried = 0;
         }
         if !r.shop {
             return;
         }
+        let gone_after = COMPLETE_GONE_AFTER
+            .saturating_mul(1 << self.complete_retried.min(8))
+            .min(COMPLETE_HOLD);
         if r.button(Button::FurnitureComplete).is_some() {
             self.complete_seen = Some(now);
         } else if (!self.complete_held.is_empty() || self.finish_first.is_some())
@@ -4197,8 +4224,9 @@ impl Brain {
             && self
                 .complete_seen
                 .max(self.finish_first)
-                .is_none_or(|t| now.saturating_duration_since(t) >= COMPLETE_GONE_AFTER)
+                .is_none_or(|t| now.saturating_duration_since(t) >= gone_after)
         {
+            self.complete_retried += 1;
             self.complete_held.clear();
             self.complete_held_all = None;
             self.finish_first = None;
@@ -12107,6 +12135,12 @@ pub mod trade {
                 return Err(format!(
                     "{price} gold is over the {} limit",
                     limits.max_price
+                ));
+            }
+            if price >= offer.value {
+                return Err(format!(
+                    "{price} gold is no less than its base value ({})",
+                    offer.value
                 ));
             }
             let gain = offer.value.saturating_sub(price);

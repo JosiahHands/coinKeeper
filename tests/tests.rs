@@ -3438,6 +3438,63 @@ mod bot {
     }
 
     #[test]
+    fn a_complete_that_keeps_not_fitting_is_tried_again_less_and_less_often() {
+        // Live (v0.5.0 dev): left alone, the "COMPLETE" went out of view while the camera
+        // stayed on the counter; after 2 min it was tried again (three taps into design mode and
+        // out), didn't fit, and so on every 2 to 5 min. Each time, the wait doubles.
+        let shop = |complete: bool| Reading {
+            size: (600, 338),
+            shop: true,
+            buttons: [(Button::City, (29, 305)), (Button::Craft, (542, 306))]
+                .into_iter()
+                .chain(complete.then_some((Button::FurnitureComplete, (303, 119))))
+                .collect(),
+            ..Reading::default()
+        };
+        let design = Reading {
+            size: (600, 338),
+            buttons: vec![
+                (Button::EditShop, (566, 313)),
+                (Button::DesignDone, (301, 304)),
+            ],
+            ..Reading::default()
+        };
+        let mut b = brain_with(no_build(), ALL);
+        let t0 = Instant::now();
+        // Three taps that don't go in, from `from` s: left alone (the last "COMPLETE" seen
+        // 72 s on).
+        let fail = |b: &mut Brain, from: u64| {
+            for n in 0..20u64 {
+                let now = t0 + Duration::from_secs(from + n * 4);
+                let r = if n % 2 == 0 {
+                    shop(true)
+                } else {
+                    design.clone()
+                };
+                if let Action::Click { at, .. } = b.decide(&r, now) {
+                    b.clicked(at, now);
+                    b.reacted(at);
+                }
+            }
+            assert!(b.take_notes().iter().any(|n| n.contains("won't go in")));
+        };
+        // Out of view until `secs` s: tried again then?
+        let retried = |b: &mut Brain, secs: u64| {
+            b.decide(&shop(false), t0 + Duration::from_secs(secs));
+            b.take_notes().iter().any(|n| n.contains("no longer shows"))
+        };
+        fail(&mut b, 0);
+        assert!(!retried(&mut b, 72 + 110));
+        assert!(retried(&mut b, 72 + 125));
+        fail(&mut b, 400);
+        assert!(!retried(&mut b, 472 + 230), "4 min the second time");
+        assert!(retried(&mut b, 472 + 245));
+        fail(&mut b, 1_000);
+        assert!(!retried(&mut b, 1_072 + 470), "8 min the third");
+        assert!(retried(&mut b, 1_072 + 485));
+    }
+
+    #[test]
     fn two_finished_upgrades_close_together_are_both_finished() {
         // Each "COMPLETE" counts its own taps: two pieces finishing about the same time (each
         // tapped again while the camera moves) are no reason to leave either alone. (In v0.4.3
@@ -3653,6 +3710,36 @@ mod bot {
                 assert!(read(name).button(Button::Accept).is_none(), "{name}");
             }
         }
+    }
+
+    #[test]
+    fn a_gift_that_cant_be_taken_is_turned_away() {
+        // Live (v0.5.0 dev): with the inventory full, Accept does nothing ("Your inventory is
+        // full." over the dialog). After three presses with no reaction, Refuse.
+        let r = read("gift_960x540.png");
+        let mut b = real_brain(Settings::default());
+        let t0 = Instant::now();
+        for n in 0..3u64 {
+            let now = t0 + Duration::from_secs(n * 6);
+            match b.decide(&r, now) {
+                Action::Click { at, intent, .. } => {
+                    assert_eq!((Some(at), intent), (r.button(Button::Accept), Intent::Gift));
+                    b.clicked(at, now);
+                    b.no_reaction(at, now + Duration::from_secs(2));
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        let (at, intent) = click_of(b.decide(&r, t0 + Duration::from_secs(20)));
+        assert_eq!(
+            (Some(at), intent),
+            (r.button(Button::Refuse), Intent::Refuse)
+        );
+        assert!(
+            b.take_notes()
+                .iter()
+                .any(|n| n.contains("nothing happened"))
+        );
     }
 
     #[test]
@@ -12157,8 +12244,8 @@ mod trade {
         for (value, price, why) in [
             (10_000, 8_000, "25%"),
             (1_000, 600, "400 gold"),
-            (10_000, 10_000, "0%"),
-            (10_000, 12_000, "0%"),
+            (10_000, 10_000, "no less than its base value"),
+            (10_000, 12_000, "no less than its base value"),
         ] {
             let e = t
                 .judge(&s, &offer(value, Some(price), None), GOLD, 0, 0, T0)
