@@ -467,7 +467,7 @@ impl Ctl {
             meanwhile();
             let now = Instant::now();
             if now < due {
-                std::thread::sleep((due - now).min(Duration::from_millis(20)));
+                std::thread::sleep((due - now).min(Duration::from_millis(4)));
             }
         }
     }
@@ -514,7 +514,8 @@ pub trait GameWindow {
         x: u32,
         y: u32,
         cancel: &dyn Fn() -> bool,
-        still_valid: &mut dyn FnMut(&Frame) -> bool,
+        still_valid: &mut dyn FnMut(&Frame, &mut dyn FnMut()) -> bool,
+        view: &mut dyn screen::View,
     ) -> Result<(), String>;
 }
 
@@ -567,9 +568,10 @@ impl GameWindow for Screen {
         x: u32,
         y: u32,
         cancel: &dyn Fn() -> bool,
-        still_valid: &mut dyn FnMut(&Frame) -> bool,
+        still_valid: &mut dyn FnMut(&Frame, &mut dyn FnMut()) -> bool,
+        view: &mut dyn screen::View,
     ) -> Result<(), String> {
-        Screen::click_checked(self, x, y, cancel, still_valid)
+        Screen::click_viewed(self, x, y, cancel, still_valid, view)
     }
 }
 
@@ -886,6 +888,8 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
             memory_noted = seen_at;
             ctl.note_memory();
         }
+        // (Straight to the live view, if a picture is due.)
+        live.offer(ctl, &frame);
         let thumb = Thumb::new(&frame);
         // A Steam purchase window (real money) over the game: never tap anything on it. Close
         // the game at once, whatever the restart limits (Steam's window goes with it). If it
@@ -1094,8 +1098,12 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
         let restless = moving_since.is_some_and(|t| seen_at.duration_since(t) >= MAX_UNSTABLE);
         if !settled && !restless {
             // Buttons just appeared or still moving (a dialog sliding in): look again before
-            // acting.
-            ctl.sleep(Duration::from_millis(10));
+            // acting (the live view moving meanwhile).
+            let until = Instant::now() + Duration::from_millis(10);
+            while Instant::now() < until && !ctl.stopped() {
+                live.refresh(ctl, &mut screen);
+                std::thread::sleep(Duration::from_millis(2));
+            }
             continue;
         }
         moving_since = None;
@@ -1382,17 +1390,18 @@ fn press<W: GameWindow>(
     let mode = screen.mode();
     let cancel = || ctl.stopped() || ctl.mode_changed(mode);
     let mut held = None;
-    let mut check = |fresh: &Frame| {
-        live.offer(ctl, fresh);
-        match still_wanted().and_then(|()| recheck.check(fresh)) {
-            Ok(()) => true,
-            Err(why) => {
-                held = Some(why);
-                false
-            }
+    // (The live view is shown the frame checked, and pictures while the click runs.)
+    let mut check = |fresh: &Frame, meanwhile: &mut dyn FnMut()| match still_wanted()
+        .and_then(|()| recheck.check_while(fresh, meanwhile))
+    {
+        Ok(()) => true,
+        Err(why) => {
+            held = Some(why);
+            false
         }
     };
-    let res = screen.click_checked(xy.0, xy.1, &cancel, &mut check);
+    let mut view = LiveView { live, ctl };
+    let res = screen.click_checked(xy.0, xy.1, &cancel, &mut check, &mut view);
     match res {
         Ok(()) => Ok(()),
         Err(_) if ctl.stopped() => Err(Press::Stopped),
@@ -1752,27 +1761,7 @@ impl Live {
         screen: &mut impl GameWindow,
         work: impl FnOnce() -> T + Send,
     ) -> T {
-        /// Marks the work finished even if it panics (the scope then passes the panic on).
-        struct Done<'a>(&'a AtomicBool);
-        impl Drop for Done<'_> {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::Release);
-            }
-        }
-        let done = AtomicBool::new(false);
-        let mut out = None;
-        vision::pool().in_place_scope(|s| {
-            let (done, out) = (&done, &mut out);
-            s.spawn(move |_| {
-                let _done = Done(done);
-                *out = Some(work());
-            });
-            while !done.load(Ordering::Acquire) {
-                self.refresh(ctl, screen);
-                std::thread::sleep(Duration::from_millis(4));
-            }
-        });
-        out.expect("the work ran to the end")
+        busy_while(work, &mut || self.refresh(ctl, screen))
     }
 
     /// Time for another picture.
@@ -1794,6 +1783,61 @@ impl Live {
         });
         self.id += 1;
         publish_preview(ctl, frame_preview(self.id, frame, &self.seen, self.size));
+    }
+}
+
+/// Run `work` on the reading threads ([`vision::pool`]), calling `meanwhile` every few ms
+/// on this one until it's done.
+fn busy_while<T: Send>(work: impl FnOnce() -> T + Send, meanwhile: &mut dyn FnMut()) -> T {
+    /// Marks the work finished even if it panics (the scope then passes the panic on).
+    struct Done<'a>(&'a AtomicBool);
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let done = AtomicBool::new(false);
+    let mut out = None;
+    vision::pool().in_place_scope(|s| {
+        let (done, out) = (&done, &mut out);
+        s.spawn(move |_| {
+            let _done = Done(done);
+            *out = Some(work());
+        });
+        while !done.load(Ordering::Acquire) {
+            meanwhile();
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    });
+    out.expect("the work ran to the end")
+}
+
+/// The live view as a click shows it pictures (see [`screen::View`]).
+struct LiveView<'a> {
+    live: &'a mut Live,
+    ctl: &'a Ctl,
+}
+
+/// While a click runs, a picture goes out up to this much early: its chances to take one (the
+/// click's own waits) are few and short.
+const CLICK_VIEW_EARLY: Duration = Duration::from_millis(23);
+
+impl screen::View for LiveView<'_> {
+    fn due(&self) -> bool {
+        !self.live.capture_failed
+            && self
+                .live
+                .sent
+                .is_none_or(|t| t.elapsed() + CLICK_VIEW_EARLY >= PREVIEW_EVERY)
+    }
+
+    fn show(&mut self, frame: &Frame) {
+        if self.due() {
+            self.live.sent = Some(Instant::now());
+            self.live.id += 1;
+            let p = frame_preview(self.live.id, frame, &self.live.seen, self.live.size);
+            publish_preview(self.ctl, p);
+        }
     }
 }
 
@@ -1997,14 +2041,26 @@ impl Recheck {
     /// `Ok` if the target still looks the same in `frame` and nothing costly is there, else
     /// why not.
     pub fn check(&self, frame: &Frame) -> Result<(), String> {
+        self.check_while(frame, &mut || {})
+    }
+
+    /// [`Recheck::check`], calling `meanwhile` every few ms while the fresh frame is read
+    /// (tens of ms, on the reading threads): the live view keeps moving.
+    pub fn check_while(&self, frame: &Frame, meanwhile: &mut dyn FnMut()) -> Result<(), String> {
         let around = Self::area(self.at, vision::COSTLY_REACH);
         let piece = work_crop(frame, self.size, around);
         let costly = vision::costly_at(&piece, (self.at.0 - around.x, self.at.1 - around.y));
         if costly && !self.buy.is_some_and(|b| b.gems) {
             return Err(COSTLY_HELD.into());
         }
-        let fresh = (self.target.is_some() || self.spend.is_some() || self.buy.is_some())
-            .then(|| vision::Library::get().read(&Canvas::from_frame_hud(frame, self.hud)));
+        let fresh =
+            (self.target.is_some() || self.spend.is_some() || self.buy.is_some()).then(|| {
+                let hud = self.hud;
+                busy_while(
+                    || vision::Library::get().read(&Canvas::from_frame_hud(frame, hud)),
+                    meanwhile,
+                )
+            });
         if fresh.as_ref().is_some_and(|r| r.size != self.size) {
             return Err("the window changed size".into());
         }

@@ -639,7 +639,7 @@ pub mod screen {
     //! borders), the same space as [`Frame`].
 
     use crate::types::PlayMode;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     /// One captured frame of the game window's client area, RGBA8.
     pub struct Frame {
@@ -738,12 +738,42 @@ pub mod screen {
     /// taken right before the press (the game changed while the click waited).
     pub const CLICK_STALE_ERR: &str = "Click skipped: the game changed before it was pressed.";
 
+    /// The live view, kept moving while a click runs (see [`Screen::click_viewed`]): a click
+    /// takes several of the game's frames (in Background mode: lining up with its frames,
+    /// lending the cursor, press, release), too long for the picture to stand still (live,
+    /// v0.5.0 dev: 100 to 150 ms gaps at every click).
+    pub trait View {
+        /// A picture is wanted now (each costs a capture).
+        fn due(&self) -> bool;
+        fn show(&mut self, frame: &Frame);
+    }
+
+    /// No live view.
+    pub struct NoView;
+
+    impl View for NoView {
+        fn due(&self) -> bool {
+            false
+        }
+        fn show(&mut self, _: &Frame) {}
+    }
+
+    /// A pause within a click takes a picture for the live view only with this much of it left
+    /// (a capture takes a few ms; a pause never runs over).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    const VIEW_PAUSE_MIN: Duration = Duration::from_millis(5);
+
+    /// A click's check of the frame taken right before the press, given a way to keep the live
+    /// view moving while it reads.
+    type FrameCheck<'a> = dyn FnMut(&Frame, &mut dyn FnMut()) -> bool + 'a;
+
     /// What a click checks on its way to the press: whether it was called off, and a check of
-    /// a fresh frame.
+    /// a fresh frame; and the live view to show pictures meanwhile.
     #[derive(Default)]
     struct Guard<'a> {
         cancel: Option<&'a dyn Fn() -> bool>,
-        check: Option<&'a mut dyn FnMut(&Frame) -> bool>,
+        check: Option<&'a mut FrameCheck<'a>>,
+        view: Option<&'a mut dyn View>,
     }
 
     impl Guard<'_> {
@@ -755,21 +785,57 @@ pub mod screen {
             }
         }
 
+        /// A picture for the live view, if it wants one now.
+        #[cfg_attr(not(windows), allow(dead_code))]
+        fn show(&mut self, capture: impl FnOnce() -> Result<Frame, String>) {
+            show_in(&mut self.view, capture);
+        }
+
+        /// Sleep `d`, showing the live view pictures meanwhile (never past `d`).
+        #[cfg_attr(not(windows), allow(dead_code))]
+        fn pause(&mut self, d: Duration, mut capture: impl FnMut() -> Result<Frame, String>) {
+            let end = Instant::now() + d;
+            loop {
+                let left = end.saturating_duration_since(Instant::now());
+                if left < VIEW_PAUSE_MIN {
+                    std::thread::sleep(left);
+                    return;
+                }
+                self.show(&mut capture);
+                let left = end.saturating_duration_since(Instant::now());
+                std::thread::sleep(left.min(Duration::from_millis(4)));
+            }
+        }
+
         /// Right before the press: not called off, and the caller's check passes on a frame
-        /// captured now.
+        /// captured now (also shown in the live view, which the check keeps moving).
         fn confirm(
             &mut self,
-            capture: impl FnOnce() -> Result<Frame, String>,
+            mut capture: impl FnMut() -> Result<Frame, String>,
         ) -> Result<(), String> {
             self.cancelled()?;
             if let Some(check) = self.check.as_mut() {
                 let frame = capture()?;
-                if !check(&frame) {
+                if let Some(view) = self.view.as_mut() {
+                    view.show(&frame);
+                }
+                let view = &mut self.view;
+                if !check(&frame, &mut || show_in(view, &mut capture)) {
                     return Err(CLICK_STALE_ERR.into());
                 }
                 self.cancelled()?;
             }
             Ok(())
+        }
+    }
+
+    /// A picture for `view`, if there is one and it wants one now.
+    fn show_in(view: &mut Option<&mut dyn View>, capture: impl FnOnce() -> Result<Frame, String>) {
+        if let Some(view) = view.as_mut()
+            && view.due()
+            && let Ok(frame) = capture()
+        {
+            view.show(&frame);
         }
     }
 
@@ -826,9 +892,24 @@ pub mod screen {
             cancel: impl Fn() -> bool,
             mut still_valid: impl FnMut(&Frame) -> bool,
         ) -> Result<(), String> {
+            self.click_viewed(x, y, cancel, |f, _| still_valid(f), &mut NoView)
+        }
+
+        /// [`Self::click_checked`] that keeps `view` (the live view) moving while it runs: it
+        /// is shown the frame checked before the press, and pictures taken during the click's
+        /// waits.
+        pub fn click_viewed(
+            &mut self,
+            x: u32,
+            y: u32,
+            cancel: impl Fn() -> bool,
+            mut still_valid: impl FnMut(&Frame, &mut dyn FnMut()) -> bool,
+            view: &mut dyn View,
+        ) -> Result<(), String> {
             let guard = Guard {
                 cancel: Some(&cancel),
                 check: Some(&mut still_valid),
+                view: Some(view),
             };
             self.click_with(x, y, guard)
         }
@@ -1188,7 +1269,7 @@ pub mod screen {
                             .into(),
                     );
                 }
-                wait_until_mouse_still(target, guard)?;
+                wait_until_mouse_still(target, guard, || self.capture())?;
                 // The wait can be long: last look before pressing.
                 guard.confirm(|| self.capture())?;
                 // Out of the user's sight: a stand-in shows their cursor where it rests while
@@ -1216,6 +1297,8 @@ pub mod screen {
                 // a frame, so the next pump is a full frame away. The cursor is lent shortly
                 // before it, which keeps the loan short.
                 game.notify(WM_ACTIVATE, WA_ACTIVE as usize, 0)?;
+                // (Lining up takes two of the game's frames: a picture for the live view first.)
+                guard.show(|| self.capture());
                 let synced = game.next_frame(SLOW_FRAME).and_then(|()| {
                     let start = Instant::now();
                     game.next_frame(SLOW_FRAME).map(|()| start.elapsed())
@@ -1227,7 +1310,12 @@ pub mod screen {
                         return Err(e);
                     }
                 };
-                std::thread::sleep(frame.saturating_sub(Duration::from_millis(5)));
+                // A picture for the live view now (taken out of the wait before the loan: the
+                // loan and what comes after it are too short for one).
+                let synced_at = Instant::now();
+                guard.show(|| self.capture());
+                let wait = frame.saturating_sub(Duration::from_millis(5));
+                guard.pause(wait.saturating_sub(synced_at.elapsed()), || self.capture());
                 if let Err(e) = guard.cancelled() {
                     deactivate();
                     return Err(e);
@@ -1255,7 +1343,6 @@ pub mod screen {
                 // `next_frame` can return while that pump is still draining messages, so after
                 // each one wait half a frame: the pump is over (the next message waits for the
                 // next frame) and the update has read the cursor.
-                let settle = || std::thread::sleep(frame / 2);
                 // The user's mouse is held while the cursor is lent: if the game stalls, give
                 // up on this click rather than make them wait.
                 let in_loan =
@@ -1264,7 +1351,7 @@ pub mod screen {
                     .notify(WM_MOUSEMOVE, 0, lp)
                     .and_then(|()| game.notify(WM_LBUTTONDOWN, MK_LBUTTON, lp))
                     .and_then(|()| game.next_frame(in_loan))
-                    .inspect(|()| settle());
+                    .inspect(|()| guard.pause(frame / 2, || self.capture()));
                 // Always release, even if something failed after the press was queued.
                 let released = game
                     .notify(WM_LBUTTONUP, 0, lp)
@@ -1278,7 +1365,7 @@ pub mod screen {
                             game.next_frame(STALL_GRACE).map_err(|_| e)
                         })
                     })
-                    .inspect(|()| settle());
+                    .inspect(|()| guard.pause(frame / 2, || self.capture()));
                 drop(loan); // cursor back where the user had it, their input replayed
                 deactivate();
                 pressed.and(released)
@@ -1440,7 +1527,11 @@ pub mod screen {
 
         /// Wait up to [`super::BACKGROUND_STILL_WAIT`] for [`mouse_still`]; gives up early once
         /// the guard's stop flag is set.
-        fn wait_until_mouse_still(target: POINT, guard: &Guard) -> Result<(), String> {
+        fn wait_until_mouse_still(
+            target: POINT,
+            guard: &mut Guard,
+            mut capture: impl FnMut() -> Result<Frame, String>,
+        ) -> Result<(), String> {
             let deadline = Instant::now() + super::BACKGROUND_STILL_WAIT;
             loop {
                 guard.cancelled()?;
@@ -1450,7 +1541,7 @@ pub mod screen {
                 if Instant::now() >= deadline {
                     return Err(super::USER_BUSY_ERR.into());
                 }
-                std::thread::sleep(Duration::from_millis(15));
+                guard.pause(Duration::from_millis(15), &mut capture);
             }
         }
 

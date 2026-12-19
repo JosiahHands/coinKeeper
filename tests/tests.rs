@@ -10124,7 +10124,8 @@ mod live_settings {
             _x: u32,
             _y: u32,
             cancel: &dyn Fn() -> bool,
-            still_valid: &mut dyn FnMut(&Frame) -> bool,
+            still_valid: &mut dyn FnMut(&Frame, &mut dyn FnMut()) -> bool,
+            _view: &mut dyn screen::View,
         ) -> Result<(), String> {
             // Like Background mode waiting for the user's mouse to be still: a moment in which
             // the click can still be called off.
@@ -10136,7 +10137,7 @@ mod live_settings {
                 std::thread::sleep(Duration::from_millis(5));
             }
             let fresh = self.capture()?;
-            if !still_valid(&fresh) {
+            if !still_valid(&fresh, &mut || {}) {
                 return Err(screen::CLICK_STALE_ERR.into());
             }
             let fake = self.fake.clone();
