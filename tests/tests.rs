@@ -2765,6 +2765,228 @@ mod bot {
         );
     }
 
+    /// `img` moved `dx`, `dy` whole pixels (the edge it leaves repeated).
+    fn moved(img: &Image, dx: i32, dy: i32) -> Image {
+        let mut o = img.clone();
+        for y in 0..img.h as i32 {
+            for x in 0..img.w as i32 {
+                let (sx, sy) = (
+                    (x - dx).clamp(0, img.w as i32 - 1),
+                    (y - dy).clamp(0, img.h as i32 - 1),
+                );
+                o.px[(y as u32 * img.w + x as u32) as usize] =
+                    img.px[(sy as u32 * img.w + sx as u32) as usize];
+            }
+        }
+        o
+    }
+
+    /// `img` half a pixel off: each pixel the mean of itself and the one `dx`, `dy` before it.
+    fn half_off(img: &Image, dx: i32, dy: i32) -> Image {
+        let before = moved(img, dx, dy);
+        let mut o = img.clone();
+        for (p, q) in o.px.iter_mut().zip(&before.px) {
+            *p = [0, 1, 2].map(|k| ((u16::from(p[k]) + u16::from(q[k])) / 2) as u8);
+        }
+        o
+    }
+
+    /// `img` at half its size (each pixel the mean of four).
+    fn halved(img: &Image) -> Image {
+        let (w, h) = (img.w / 2, img.h / 2);
+        let px = (0..h)
+            .flat_map(|y| (0..w).map(move |x| (x, y)))
+            .map(|(x, y)| {
+                let p = |dx: u32, dy: u32| img.px[((2 * y + dy) * img.w + 2 * x + dx) as usize];
+                [0, 1, 2].map(|k| {
+                    let sum: u16 = [p(0, 0), p(1, 0), p(0, 1), p(1, 1)]
+                        .iter()
+                        .map(|q| u16::from(q[k]))
+                        .sum();
+                    (sum / 4) as u8
+                })
+            })
+            .collect();
+        Image { w, h, px }
+    }
+
+    /// `img` (960x540) in a 4:3 window: the same picture with 90 rows more above and below.
+    fn four_by_three(img: &Image) -> Image {
+        let mut px = vec![[40, 30, 20]; 960 * 90];
+        px.extend_from_slice(&img.px);
+        px.extend(std::iter::repeat_n([40, 30, 20], 960 * 90));
+        Image { w: 960, h: 720, px }
+    }
+
+    /// The Gambeson card of `sell_gambeson_big_hud_960x540` as the next customer wanting one
+    /// too would show it: one fewer in stock (its stock count's digit gone dark like its
+    /// ring), or another price (its "290" made "292").
+    fn gambeson_for_the_next_customer(price: bool) -> Image {
+        let mut img = fixture("sell_gambeson_big_hud_960x540");
+        let at = |x: u32, y: u32| (y * 960 + x) as usize;
+        for y in 126..156 {
+            for x in 0..15 {
+                if price {
+                    img.px[at(541 + x, y)] = img.px[at(510 + x, y)];
+                }
+            }
+        }
+        if !price {
+            let ring = img.px[at(400, 100)];
+            for y in 102..115 {
+                for x in 406..416 {
+                    img.px[at(x, y)] = ring;
+                }
+            }
+        }
+        img
+    }
+
+    #[test]
+    fn tells_one_customers_dialog_from_the_next_ones() {
+        // The card over the counter (the item, how many in stock, its price) is each
+        // customer's own. Found on its cream face wherever the counter is, at either HUD size.
+        let large = |img: Image| vision::sale_card(&Canvas::with_hud(img, vision::HUD_SIZES[1]));
+        let gambeson_img = fixture("sell_gambeson_big_hud_960x540");
+        let gambeson = large(gambeson_img.clone()).expect("a card");
+        let cards = [
+            read("sell_1280x673.png").sale_card,
+            read("sell_discounted_1280x673.png").sale_card,
+            read("sell_out_of_stock_1280x673.png").sale_card,
+            Some(gambeson.clone()),
+            big("sell_arrows_big_hud_960x540").sale_card,
+        ]
+        .map(|c| c.expect("a card"));
+        for c in &cards {
+            let cream =
+                c.px.iter()
+                    .filter(|p| p[0] >= 225 && p[1] >= 212 && p[2] >= 175)
+                    .count();
+            assert!(cream * 2 >= c.px.len(), "{}x{}: {cream} cream", c.w, c.h);
+        }
+        // Another item, or the same knife at another price (Discount): another card.
+        for (i, a) in cards.iter().enumerate() {
+            assert!(!vision::other_card(a, a), "{i}");
+            for (j, b) in cards.iter().enumerate().skip(i + 1) {
+                assert!(vision::other_card(a, b), "{i} {j}");
+            }
+        }
+        // The same card read again: a few whole pixels off, in another light, or with the shop
+        // behind the dialog changed (here painted over outside the card): the same customer.
+        let mut painted = gambeson_img.clone();
+        for y in 0..540 {
+            for x in 0..960 {
+                if !(380..580).contains(&x) || !(85..180).contains(&y) {
+                    painted.px[(y * 960 + x) as usize] = [90, 60, 40];
+                }
+            }
+        }
+        let mut lighter = gambeson_img.clone();
+        lighter
+            .px
+            .iter_mut()
+            .for_each(|p| *p = p.map(|c| c.saturating_add(12)));
+        for (what, img) in [
+            ("half a pixel off", half_off(&gambeson_img, 1, 1)),
+            ("moved", moved(&gambeson_img, 3, -2)),
+            ("moved back", moved(&gambeson_img, -5, 4)),
+            ("lighter", lighter),
+            ("painted", painted),
+        ] {
+            let again = large(img).expect(what);
+            assert!(!vision::other_card(&gambeson, &again), "{what}");
+        }
+        // The next customer wanting a Gambeson too: one fewer in stock, or another price.
+        for price in [false, true] {
+            let next = large(gambeson_for_the_next_customer(price)).expect("a card");
+            assert!(vision::other_card(&gambeson, &next), "price {price}");
+        }
+        // The same in a 4:3 window, and in a window half the size.
+        for (what, resize) in [
+            ("4:3", four_by_three as fn(&Image) -> Image),
+            ("half the size", halved),
+        ] {
+            let same = large(resize(&gambeson_img)).expect(what);
+            let again = large(resize(&half_off(&gambeson_img, 1, 0))).expect(what);
+            assert!(!vision::other_card(&same, &again), "{what}");
+            let next = large(resize(&gambeson_for_the_next_customer(false))).expect(what);
+            assert!(vision::other_card(&same, &next), "{what}");
+        }
+        // A gift's card is yellow (its dialog is judged as before), and no dialog has none.
+        assert!(read("gift_960x540.png").sale_card.is_none());
+        assert!(big("gift_offer_big_hud_960x540").sale_card.is_none());
+        assert!(big("craft_slots_free_big_hud_960x540").sale_card.is_none());
+    }
+
+    #[test]
+    fn a_queue_sold_at_the_asking_price_isnt_turned_away() {
+        // Live (v0.4.5, gold at 36M): each sale's dialog made way straight for the next
+        // customer's, at the asking price (no price button greyed out) and the gold as shown
+        // the same (36.87M). Three such sales in a row passed for Sell not working, and the
+        // next customer was turned away. The card over the counter tells the customers apart,
+        // even ones wanting the same item: one fewer is in stock, or it is priced otherwise.
+        let asking = |img: Image| {
+            let mut r = Library::get().read(&Canvas::with_hud(img, vision::HUD_SIZES[1]));
+            // (Its price buttons greyed out, as after a price change or at low energy.)
+            r.buttons
+                .retain(|(k, _)| matches!(k, Button::Sell | Button::Refuse));
+            r
+        };
+        let queue = [
+            asking(fixture("sell_gambeson_big_hud_960x540")),
+            asking(gambeson_for_the_next_customer(false)),
+            asking(gambeson_for_the_next_customer(true)),
+        ];
+        let mut b = real_brain(Settings::default());
+        let t0 = Instant::now();
+        for n in 0..6u64 {
+            let now = t0 + Duration::from_secs(2 * n);
+            let dialog = &queue[n as usize % 3];
+            if n > 0 {
+                // (A look at the next customer's dialog before: a card that changed counts once
+                // it shows the same twice running.)
+                let look = b.decide(dialog, now - Duration::from_millis(500));
+                assert!(matches!(look, Action::Wait(_)), "{n}: {look:?}");
+            }
+            let (_, intent) = act(&mut b, dialog, now);
+            assert_eq!(intent, Intent::Sell, "customer {n}");
+            if n > 0 {
+                assert_eq!(b.take_done(), Some(Intent::Sell), "customer {n}");
+            }
+        }
+        assert!(b.take_notes().is_empty(), "{:?}", b.take_notes());
+        // The same customer's dialog after Sell (nothing changed on it) still counts as Sell
+        // not working.
+        let first = &queue[0];
+        let mut b = real_brain(Settings::default());
+        let intents: Vec<_> = (0..4u64)
+            .map(|n| {
+                let now = t0 + Duration::from_secs(6 * n);
+                let intent = act(&mut b, first, now).1;
+                b.decide(first, now + Duration::from_secs(1));
+                intent
+            })
+            .collect();
+        assert_eq!(
+            intents,
+            [Intent::Sell, Intent::Sell, Intent::Sell, Intent::Refuse]
+        );
+        // A card that changes at every look (still moving) isn't taken for the next customer.
+        let mut b = real_brain(Settings::default());
+        act(&mut b, first, t0);
+        for k in 1..=6u64 {
+            let look = b.decide(
+                &queue[1 + k as usize % 2],
+                t0 + Duration::from_millis(500 * k),
+            );
+            assert!(
+                matches!(look, Action::Wait(ref w) if w.contains("sale")),
+                "{k}: {look:?}"
+            );
+        }
+        assert_eq!(b.take_done(), None);
+    }
+
     #[test]
     fn a_collect_that_only_opens_a_popup_is_left_alone() {
         // E.g. a finished craft that can't be collected: tapping "Ready" brings up a popup with
@@ -6709,6 +6931,123 @@ missing_requirements_960x540 1.6 |
         assert_eq!(r.allow(&shop, m(6)), Err(None));
         assert_eq!(r.allow(&pet, m(14)), Ok(()));
         assert_eq!(r.allow(&shop, m(16)), Err(Some(RESTART_HOLD_FIRST * 2)));
+        // A restart for nothing done in ten minutes (which asks no one) counts like any other:
+        // the screen it didn't get past holds off the other reasons to restart.
+        let mut r = Restarts::default();
+        r.note(&pet);
+        assert_eq!(r.allow(&pet, m(2)), Err(Some(RESTART_HOLD_FIRST)));
+        assert_eq!(r.allow(&shop, m(3)), Ok(()));
+        // One during a hold: the hold under way spaced restarts from the one before, so the
+        // next reason to restart waits a new hold from this one, not just the old hold's end.
+        let mut r = Restarts::default();
+        assert_eq!(r.allow(&pet, m(0)), Ok(()));
+        assert_eq!(r.allow(&pet, m(2)), Err(Some(RESTART_HOLD_FIRST)));
+        r.note(&pet);
+        assert_eq!(r.allow(&pet, m(12)), Err(Some(RESTART_HOLD_FIRST * 2)));
+        assert_eq!(r.allow(&pet, m(20)), Err(None));
+        assert_eq!(r.allow(&pet, m(32)), Ok(()));
+    }
+
+    #[test]
+    fn ten_minutes_with_nothing_done_restarts_the_game() {
+        use coinkeeper::bot::{IDLE_LOOK_GAP, IDLE_RESTART_AFTER, NoProgress};
+        assert_eq!(IDLE_RESTART_AFTER, Duration::from_secs(10 * 60));
+        let on = Settings::default();
+        assert!(on.stuck_restart_secs > 0);
+        let shop = Reading {
+            size: (960, 540),
+            shop: true,
+            ..Reading::default()
+        };
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        // Looking at the game every 10 s from `from` up to `to` s, as the bot loop does: due
+        // at the last look?
+        let watch = |idle: &mut NoProgress, from: u64, to: u64, s_: &Settings, r: &Reading| {
+            let mut due = false;
+            for n in (from..=to).step_by(10) {
+                due = idle.due(s(n), s_, Some(r));
+            }
+            due
+        };
+        let mut idle = NoProgress::new(t0);
+        assert!(!watch(&mut idle, 0, 590, &on, &shop));
+        assert!(watch(&mut idle, 600, 600, &on, &shop));
+        assert!(watch(&mut idle, 610, 3_600, &on, &shop));
+        // Something done (or time the bot couldn't play) starts the count over.
+        idle.reset(s(3_600));
+        assert!(!watch(&mut idle, 3_610, 4_190, &on, &shop));
+        assert_eq!(idle.left(s(4_190)), Duration::from_secs(10));
+        assert!(watch(&mut idle, 4_200, 4_200, &on, &shop));
+        assert_eq!(idle.left(s(4_200)), Duration::ZERO);
+
+        // "Restart the game if stuck" set to 0: never.
+        let off = Settings {
+            stuck_restart_secs: 0,
+            ..Settings::default()
+        };
+        let mut idle = NoProgress::new(t0);
+        assert!(!watch(&mut idle, 0, 7_200, &off, &shop));
+
+        // The bot not looking for a while (the PC asleep) is no idle time: the count starts
+        // over at the first look after.
+        let mut idle = NoProgress::new(t0);
+        assert!(!watch(&mut idle, 0, 300, &on, &shop));
+        let back = 300 + IDLE_LOOK_GAP.as_secs() + 3_600;
+        assert!(!watch(&mut idle, back, back + 590, &on, &shop));
+        assert!(watch(&mut idle, back + 600, back + 600, &on, &shop));
+        // Nor is the time before the first look.
+        let mut idle = NoProgress::new(t0);
+        assert!(idle.due(s(700), &on, Some(&shop)));
+    }
+
+    #[test]
+    fn waiting_on_a_game_setting_is_no_idle_time() {
+        use coinkeeper::bot::{IDLE_LOOK_GAP, NoProgress};
+        let on = Settings::default();
+        let shop = Reading {
+            size: (960, 540),
+            shop: true,
+            ..Reading::default()
+        };
+        assert!(!shop.needs_setting());
+        // A HUD set bigger than the bot reads, or a portrait window: only the player can fix
+        // those, and restarting the game wouldn't.
+        let big = Reading {
+            hud_too_big: true,
+            ..shop.clone()
+        };
+        assert!(big.needs_setting());
+        let tall = Reading {
+            size: (540, 960),
+            ..Reading::default()
+        };
+        assert!(tall.too_tall() && tall.needs_setting());
+
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        for wait in [&big, &tall] {
+            // An hour waiting on the setting, looking every 10 s: no restart.
+            let mut idle = NoProgress::new(t0);
+            for n in (0..=3_600).step_by(10) {
+                assert!(!idle.due(s(n), &on, Some(wait)), "{n} s");
+            }
+            // Fixed: ten minutes from then on.
+            for n in (3_610..4_200).step_by(10) {
+                assert!(!idle.due(s(n), &on, Some(&shop)), "{n} s");
+            }
+            assert!(idle.due(s(4_200), &on, Some(&shop)));
+            // Waiting on the setting, then the PC asleep for an hour: the first look after
+            // (last having read the setting screen) restarts nothing.
+            let mut idle = NoProgress::new(t0);
+            assert!(!idle.due(s(10), &on, Some(wait)));
+            assert!(!idle.due(s(3_610), &on, Some(wait)));
+            // ... even with looks closer together than a sleep would leave.
+            let mut idle = NoProgress::new(t0);
+            for n in (0..=3_600).step_by(IDLE_LOOK_GAP.as_secs() as usize / 2) {
+                assert!(!idle.due(s(n), &on, Some(wait)), "{n} s");
+            }
+        }
     }
 
     #[test]
