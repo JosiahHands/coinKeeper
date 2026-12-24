@@ -395,7 +395,7 @@ impl Test {
     fn verdict(&self) -> Option<(bool, Option<f64>, Option<f64>, &'static str)> {
         let (a, b) = (self.rates(Arm::A), self.rates(Arm::B));
         let (ma, mb) = (mean(&a), mean(&b));
-        let gain = (ma > 0.0).then(|| (mb - ma) / ma);
+        let gain = (ma > 0.0).then_some((mb - ma) / ma);
         if a.len() >= 2 && b.len() >= 2 && mb < GIVE_UP_BELOW * ma {
             return Some((false, gain, None, "earned much less, stopped early"));
         }
@@ -838,7 +838,7 @@ impl History {
         let (sum, secs) = self
             .within(from, to)
             .fold((0.0, 0u64), |(v, t), s| (v + m.of(s), t + s.secs));
-        (secs > 0).then(|| sum * 3600.0 / secs as f64)
+        (secs > 0).then_some(sum * 3600.0 / secs as f64)
     }
 
     /// `m` per hour of play in each `bucket` seconds of `from..to` that had play: (bucket
