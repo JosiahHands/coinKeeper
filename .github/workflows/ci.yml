@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
+        os: [blacksmith-4vcpu-windows-2025, blacksmith-6vcpu-macos-latest, blacksmith-4vcpu-ubuntu-2404]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
@@ -45,12 +45,12 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - os: windows-latest
+          - os: blacksmith-4vcpu-windows-2025
             package: nsis
-          - os: macos-latest
+          - os: blacksmith-6vcpu-macos-latest
             package: dmg
           # Oldest supported Ubuntu runner: the binary then runs on any glibc >= 2.35.
-          - os: ubuntu-22.04
+          - os: blacksmith-4vcpu-ubuntu-2204
             package: deb
     runs-on: ${{ matrix.os }}
     defaults:
@@ -120,7 +120,7 @@ jobs:
 
   publish:
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     steps:
       - uses: actions/download-artifact@v7
         with:
