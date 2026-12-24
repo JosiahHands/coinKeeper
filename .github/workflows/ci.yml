@@ -1,5 +1,6 @@
-# Every push and PR: fmt, clippy and tests on Windows, macOS and Linux.
-# A tag like v0.2.0 (matching Cargo.toml's version) also publishes a GitHub release with:
+# Every push to main and PR: fmt, clippy and tests on Windows, macOS and Linux.
+# A tag like v0.2.0 (matching Cargo.toml's version) publishes a GitHub release with the
+# commit as it is: it was tested on its PR and on main already, so a tag only builds:
 #   click-to-install  coinKeeper-windows-x86_64-setup.exe, coinKeeper-macos.dmg, coinKeeper-linux-x86_64.deb
 #   one-line installs install.sh (macOS/Linux), install.ps1 (Windows)
 #   in-app updater    coinkeeper-<target> bare binaries (names must match update::asset_name) + SHA256SUMS.txt
@@ -17,9 +18,12 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Line numbers in a panic are all the tests need: much less to build, link and cache.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
   test:
+    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
     strategy:
       fail-fast: false
       matrix:
@@ -36,10 +40,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      # The bot:: tests are the screen reading and the bot's decisions on screenshots: the
+      # same pure code everywhere, so Linux runs them alone. The rest (settings, updater,
+      # the bot loop, screen capture) is checked on every system.
+      - name: Test
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then cargo test; else cargo test -- --skip bot::; fi
 
   build:
-    needs: test
     if: startsWith(github.ref, 'refs/tags/v')
     strategy:
       fail-fast: true

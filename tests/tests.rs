@@ -1694,16 +1694,71 @@ mod bot {
         img
     }
 
-    /// Reading a frame is slowish in debug builds, so each fixture is read once.
+    /// Runs `check` on every screenshot at every HUD size, side by side on every core.
+    fn each_screen(check: impl Fn(&'static str, f32) + Sync) {
+        let jobs: Vec<(&str, f32)> = SCREENS
+            .iter()
+            .map(|s| s.0)
+            .chain(PIECES.iter().map(|p| p.0))
+            .flat_map(|n| vision::HUD_SIZES.map(|h| (n, h)))
+            .collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        std::thread::scope(|sc| {
+            for _ in 0..threads {
+                sc.spawn(|| {
+                    while let Some(&(name, hud)) =
+                        jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                    {
+                        check(name, hud);
+                    }
+                });
+            }
+        });
+    }
+
+    /// Every screenshot as read at each HUD size. Most of the time the tests take goes into
+    /// reading screenshots, and a dozen of them look through all of them: each is read once,
+    /// all of them at the first ask, side by side on every core.
+    pub(super) fn read_hud(name: &str, hud: f32) -> &'static Reading {
+        static ALL: OnceLock<HashMap<(String, u32), Reading>> = OnceLock::new();
+        let all = ALL.get_or_init(|| {
+            let mut names: Vec<&str> = SCREENS
+                .iter()
+                .map(|s| s.0)
+                .chain(PIECES.iter().map(|p| p.0))
+                .collect();
+            names.sort_unstable();
+            names.dedup();
+            let jobs: Vec<(&str, f32)> = names
+                .iter()
+                .flat_map(|&n| vision::HUD_SIZES.map(|h| (n, h)))
+                .collect();
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let done = Mutex::new(HashMap::new());
+            let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+            std::thread::scope(|sc| {
+                for _ in 0..threads {
+                    sc.spawn(|| {
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(n, h)) = jobs.get(i) else { break };
+                            let r = Library::get().read(&Canvas::with_hud(fixture(n), h));
+                            done.lock().unwrap().insert((n.to_string(), h.to_bits()), r);
+                        }
+                    });
+                }
+            });
+            done.into_inner().unwrap()
+        });
+        let stem = name.trim_end_matches(".png");
+        all.get(&(stem.to_string(), hud.to_bits()))
+            .unwrap_or_else(|| panic!("no screenshot {stem} at HUD {hud}"))
+    }
+
+    /// A screenshot as read at the usual HUD size.
     fn read(name: &str) -> Reading {
-        static CACHE: OnceLock<Mutex<HashMap<String, Reading>>> = OnceLock::new();
-        let cache = CACHE.get_or_init(Default::default);
-        if let Some(r) = cache.lock().unwrap().get(name) {
-            return r.clone();
-        }
-        let r = Library::get().read(&Canvas::new(fixture(name)));
-        cache.lock().unwrap().insert(name.into(), r.clone());
-        r
+        read_hud(name, 1.0).clone()
     }
 
     fn near(a: (u32, u32), b: (u32, u32), tol: u32) -> bool {
@@ -3594,7 +3649,7 @@ mod bot {
         // Nowhere else, at either HUD size.
         for &(name, ..) in SCREENS {
             for hud in vision::HUD_SIZES {
-                let r = Library::get().read(&Canvas::with_hud(fixture(name), hud));
+                let r = read_hud(name, hud).clone();
                 let here = name == "finish_first_big_hud_960x540" && hud > 1.0;
                 assert_eq!(
                     r.button(Button::FinishFirstNo).is_some(),
@@ -3642,7 +3697,7 @@ mod bot {
             ("shop_big_hud_960x540", 1.6, 0),
             ("upgrade_complete_shop_big_hud_960x540", 1.6, 1),
         ] {
-            let r = Library::get().read(&Canvas::with_hud(fixture(name), hud));
+            let r = read_hud(name, hud).clone();
             assert!(r.shop, "{name}");
             assert_eq!(r.crafts_ready, n, "{name}");
         }
@@ -4869,14 +4924,7 @@ mod bot {
 
     /// A large-HUD market screenshot as read, cached.
     fn big(name: &str) -> Reading {
-        static CACHE: OnceLock<Mutex<HashMap<String, Reading>>> = OnceLock::new();
-        let cache = CACHE.get_or_init(Default::default);
-        if let Some(r) = cache.lock().unwrap().get(name) {
-            return r.clone();
-        }
-        let r = at_big(name);
-        cache.lock().unwrap().insert(name.into(), r.clone());
-        r
+        at_big(name)
     }
 
     /// The listings with their finished trade taken away (collected first, see
@@ -5004,7 +5052,7 @@ mod bot {
             .chain(PIECES.iter().map(|p| p.0));
         for name in names {
             for hud in vision::HUD_SIZES {
-                let r = Library::get().read(&Canvas::with_hud(fixture(name), hud));
+                let r = read_hud(name, hud).clone();
                 let usual = matches!(name, "offer_quantity_960x540" | "offer_confirm_960x540");
                 let large = name.starts_with("offer_")
                     && name.ends_with("_big_hud_960x540")
@@ -5773,28 +5821,22 @@ mod bot {
             clicked(buying.decide(&full, s(0)));
             [fresh, offering, buying]
         };
-        let names = SCREENS
-            .iter()
-            .map(|s| s.0)
-            .chain(PIECES.iter().map(|p| p.0));
-        for name in names {
-            for hud in vision::HUD_SIZES {
-                let c = Canvas::with_hud(fixture(name), hud);
-                let r = Library::get().read(&c);
-                // (Buy From Market's gem price is read, but only ever pressed when the gem
-                // settings allow it: see trades_only_by_its_settings.)
-                for (b, at) in r.buttons.iter().filter(|(b, _)| *b != Button::BuyGems) {
-                    assert!(!vision::costly_at(c.image(), *at), "{name} {hud}: {b:?}");
-                }
-                for mut b in brains() {
-                    b.observe(&r);
-                    b.observe(&r);
-                    if let Action::Click { at, why, .. } = b.decide(&r, s(2_000)) {
-                        assert!(!vision::costly_at(c.image(), at), "{name} {hud}: {why}");
-                    }
+        each_screen(|name, hud| {
+            let c = Canvas::with_hud(fixture(name), hud);
+            let r = read_hud(name, hud);
+            // (Buy From Market's gem price is read, but only ever pressed when the gem
+            // settings allow it: see trades_only_by_its_settings.)
+            for (b, at) in r.buttons.iter().filter(|(b, _)| *b != Button::BuyGems) {
+                assert!(!vision::costly_at(c.image(), *at), "{name} {hud}: {b:?}");
+            }
+            for mut b in brains() {
+                b.observe(r);
+                b.observe(r);
+                if let Action::Click { at, why, .. } = b.decide(r, s(2_000)) {
+                    assert!(!vision::costly_at(c.image(), at), "{name} {hud}: {why}");
                 }
             }
-        }
+        });
     }
 
     #[test]
@@ -5842,20 +5884,18 @@ mod bot {
             "the HUD's gem icon"
         );
         // ...and nothing the bot clicks on any screenshot is.
-        let names = SCREENS
-            .iter()
-            .map(|s| s.0)
-            .chain(PIECES.iter().map(|p| p.0));
-        for name in names {
+        each_screen(|name, hud| {
+            if hud != 1.0 {
+                return;
+            }
             let c = Canvas::new(fixture(name));
-            let r = Library::get().read(&c);
-            for (b, at) in &r.buttons {
+            for (b, at) in &read_hud(name, 1.0).buttons {
                 assert!(
                     !vision::costly_at(c.image(), *at),
                     "{name}: {b:?} at {at:?}"
                 );
             }
-        }
+        });
     }
 
     #[test]
@@ -5995,8 +6035,7 @@ mod bot {
             "guild_gift_big_hud_960x540",
             "guild_gift_finish_big_hud_960x540",
         ] {
-            let c = Canvas::with_hud(fixture(name), big);
-            let r = Library::get().read(&c);
+            let r = read_hud(name, big).clone();
             let (at, why) = clicked(real_brain(Settings::default()).decide(&r, Instant::now()));
             assert!(why.contains("guild gift"), "{name}: {why}");
             assert!(near(px(at), (800, 730), 30), "{name}: {:?}", px(at));
@@ -6035,7 +6074,7 @@ mod bot {
             .chain(PIECES.iter().map(|p| p.0));
         for name in names.filter(|n| !n.starts_with("masterpiece")) {
             for hud in vision::HUD_SIZES {
-                let r = Library::get().read(&Canvas::with_hud(fixture(name), hud));
+                let r = read_hud(name, hud).clone();
                 assert!(r.button(Button::Masterpiece).is_none(), "{name} at {hud}");
             }
         }
@@ -6046,18 +6085,12 @@ mod bot {
         // Looking for the shop at another HUD size, the bot first checks only for its bottom
         // bar: wherever a whole read finds the shop, so does that check.
         let lib = Library::get();
-        let names = SCREENS
-            .iter()
-            .map(|s| s.0)
-            .chain(PIECES.iter().map(|p| p.0));
-        for name in names {
-            for hud in vision::HUD_SIZES {
+        each_screen(|name, hud| {
+            if read_hud(name, hud).shop {
                 let c = Canvas::with_hud(fixture(name), hud);
-                if lib.read(&c).shop {
-                    assert!(lib.shop_bar(&c), "{name} at {hud}");
-                }
+                assert!(lib.shop_bar(&c), "{name} at {hud}");
             }
-        }
+        });
         let big = Canvas::with_hud(fixture("shop_big_hud_960x540"), vision::HUD_SIZES[1]);
         assert!(lib.shop_bar(&big));
         assert!(!lib.shop_bar(&Canvas::new(fixture("shop_big_hud_960x540"))));
@@ -6072,7 +6105,7 @@ mod bot {
             .chain(PIECES.iter().map(|p| p.0));
         for name in names.filter(|n| !n.starts_with("guild_gift")) {
             for hud in vision::HUD_SIZES {
-                let r = Library::get().read(&Canvas::with_hud(fixture(name), hud));
+                let r = read_hud(name, hud).clone();
                 assert!(r.button(Button::GiftConfirm).is_none(), "{name} at {hud}");
             }
         }
@@ -6083,7 +6116,7 @@ mod bot {
     #[test]
     fn reads_the_building_screens_with_a_bigger_hud() {
         let big = vision::HUD_SIZES[1];
-        let at_big = |name: &str| Library::get().read(&Canvas::with_hud(fixture(name), big));
+        let at_big = |name: &str| read_hud(name, big).clone();
         let px = |r: &Reading, p: (u32, u32)| (p.0 * 1600 / r.size.0, p.1 * 900 / r.size.1);
         let decide =
             |r: &Reading| clicked(real_brain(Settings::default()).decide(r, Instant::now()));
@@ -6184,7 +6217,7 @@ mod bot {
     // ---- Screens it once got stuck on all night ----
 
     fn at_big(name: &str) -> Reading {
-        Library::get().read(&Canvas::with_hud(fixture(name), vision::HUD_SIZES[1]))
+        read_hud(name, vision::HUD_SIZES[1]).clone()
     }
 
     /// Where vision taps the scene `img` (taken at the large HUD), in `img`'s pixels.
@@ -6955,7 +6988,7 @@ missing_requirements_960x540 1.6 |
         let mut got = std::collections::BTreeMap::new();
         for name in names {
             for hud in vision::HUD_SIZES {
-                let r = Library::get().read(&Canvas::with_hud(fixture(name), hud));
+                let r = read_hud(name, hud).clone();
                 let pet = name.starts_with("pet_view") && hud > 1.0;
                 assert_eq!(r.pet, pet, "{name} at {hud}");
                 let mut buttons: Vec<String> = r
@@ -6984,7 +7017,7 @@ missing_requirements_960x540 1.6 |
     fn retries_the_steam_sign_in_instead_of_closing_its_error() {
         // Read at either HUD size (whichever the bot was using when the game restarted).
         for hud in vision::HUD_SIZES {
-            let r = Library::get().read(&Canvas::with_hud(fixture("steam_error_960x540"), hud));
+            let r = read_hud("steam_error_960x540", hud).clone();
             let retry = r.button(Button::Retry).expect("Retry");
             assert!(
                 near(px_of(&r, retry), (800, 630), 30),
@@ -7017,7 +7050,7 @@ missing_requirements_960x540 1.6 |
             .chain(PIECES.iter().map(|p| p.0));
         for name in names.filter(|n| !n.starts_with("steam_error")) {
             for hud in vision::HUD_SIZES {
-                let r = Library::get().read(&Canvas::with_hud(fixture(name), hud));
+                let r = read_hud(name, hud).clone();
                 assert!(r.button(Button::Retry).is_none(), "{name} at {hud}");
             }
         }
@@ -7306,7 +7339,7 @@ missing_requirements_960x540 1.6 |
             .chain(PIECES.iter().map(|p| p.0));
         for name in names.filter(|n| !n.contains("market") && !n.contains("fulfill")) {
             for hud in vision::HUD_SIZES {
-                let r = Library::get().read(&Canvas::with_hud(fixture(name), hud));
+                let r = read_hud(name, hud).clone();
                 assert!(
                     !r.market && !r.requests_tab && r.request.is_none(),
                     "{name} at {hud}"
@@ -7320,36 +7353,42 @@ missing_requirements_960x540 1.6 |
     fn reads_long_trade_amounts_at_any_window_size() {
         // The amount is printed flush right on the card, so a longer one starts further left:
         // its "x" (which the amount must follow) used to fall outside the row read.
-        for (amount, want) in [
-            ("x18k", 18_000),
-            ("x8", 8),
-            ("x81", 81),
-            ("x1.8k", 1_800),
-            ("x188k", 188_000),
-            ("x18.8k", 18_800),
-            ("x1.88k", 1_880),
-            ("x18.18k", 18_180),
-        ] {
-            for (w, h) in [
-                (960, 540),
-                (1280, 720),
-                (1366, 768),
-                (1600, 900),
-                (1920, 1080),
+        // One thread per amount: the 40 full reads one after another took half a minute.
+        std::thread::scope(|sc| {
+            for (amount, want) in [
+                ("x18k", 18_000),
+                ("x8", 8),
+                ("x81", 81),
+                ("x1.8k", 1_800),
+                ("x188k", 188_000),
+                ("x18.8k", 18_800),
+                ("x1.88k", 1_880),
+                ("x18.18k", 18_180),
             ] {
-                let img = trade_card_showing(amount).resize(w, h);
-                let r = Library::get().read(&Canvas::with_hud(img, vision::HUD_SIZES[1]));
-                assert!(
-                    r.button(Button::CollectMarket).is_some(),
-                    "{amount} at {w}x{h}"
-                );
-                assert_eq!(
-                    (r.trade_gold, r.trade_unread),
-                    (Some(want), false),
-                    "{amount} at {w}x{h}"
-                );
+                sc.spawn(move || {
+                    let card = trade_card_showing(amount);
+                    for (w, h) in [
+                        (960, 540),
+                        (1280, 720),
+                        (1366, 768),
+                        (1600, 900),
+                        (1920, 1080),
+                    ] {
+                        let img = card.resize(w, h);
+                        let r = Library::get().read(&Canvas::with_hud(img, vision::HUD_SIZES[1]));
+                        assert!(
+                            r.button(Button::CollectMarket).is_some(),
+                            "{amount} at {w}x{h}"
+                        );
+                        assert_eq!(
+                            (r.trade_gold, r.trade_unread),
+                            (Some(want), false),
+                            "{amount} at {w}x{h}"
+                        );
+                    }
+                });
             }
-        }
+        });
     }
 
     /// market_collect_big_hud_960x540 with its "x18k" card showing `amount` instead, built
@@ -7737,7 +7776,7 @@ missing_requirements_960x540 1.6 |
             "market_collect_big_hud_960x540",
         ] {
             let c = Canvas::with_hud(fixture(name), 1.6);
-            let r = Library::get().read(&c);
+            let r = read_hud(name, 1.6);
             for &(b, at) in r.buttons.iter() {
                 assert!(!vision::costly_at(c.image(), at), "{name}: {b:?}");
             }
@@ -7781,7 +7820,7 @@ missing_requirements_960x540 1.6 |
             .chain(PIECES.iter().map(|p| p.0));
         for name in names.filter(|n| !building(n)) {
             for hud in vision::HUD_SIZES {
-                let r = Library::get().read(&Canvas::with_hud(fixture(name), hud));
+                let r = read_hud(name, hud).clone();
                 for b in [
                     Button::UpgradeGold,
                     Button::ExpandGold,
@@ -9278,7 +9317,7 @@ missing_requirements_960x540 1.6 |
         let mut got = Vec::new();
         for name in names {
             for hud in vision::HUD_SIZES {
-                let r = Library::get().read(&Canvas::with_hud(fixture(name), hud));
+                let r = read_hud(name, hud).clone();
                 for b in r.bubbles.iter().filter(|b| b.score == 0.0) {
                     assert!(r.shop, "{name} at {hud}: {b:?}");
                     let (x, y) = px_of(&r, b.center);
@@ -9589,7 +9628,7 @@ missing_requirements_960x540 1.6 |
             names.filter(|n| !n.contains("market") && !n.contains("offer") && !n.contains("buy_"))
         {
             for hud in vision::HUD_SIZES {
-                let r = Library::get().read(&Canvas::with_hud(fixture(name), hud));
+                let r = read_hud(name, hud).clone();
                 assert!(
                     !r.offers_tab && r.offer_items.is_empty() && r.buy.is_none(),
                     "{name} at {hud}"

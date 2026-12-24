@@ -94,7 +94,46 @@ installer-mode = "currentUser"
 [profile.dev]
 opt-level = 1
 
-[profile.dev.package."*"]
+# Test and dev builds: the window's libraries (Tauri, the web view, tokio...) aren't
+# optimized, which roughly halves a fresh build. The crates the screen is decoded and read
+# with are, or the tests (and a dev build's bot) crawl.
+[profile.dev.package.image]
+opt-level = 3
+
+[profile.dev.package.png]
+opt-level = 3
+
+[profile.dev.package.fdeflate]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
+[profile.dev.package.simd-adler32]
+opt-level = 3
+
+[profile.dev.package.crc32fast]
+opt-level = 3
+
+[profile.dev.package.rayon]
+opt-level = 3
+
+[profile.dev.package.rayon-core]
+opt-level = 3
+
+[profile.dev.package.crossbeam-deque]
+opt-level = 3
+
+[profile.dev.package.crossbeam-epoch]
+opt-level = 3
+
+[profile.dev.package.crossbeam-utils]
+opt-level = 3
+
+[profile.dev.package.zune-core]
+opt-level = 3
+
+[profile.dev.package.zune-jpeg]
 opt-level = 3
 
 [profile.release]
