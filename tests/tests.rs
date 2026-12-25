@@ -3087,20 +3087,18 @@ mod bot {
         assert_eq!(b.take_done(), Some(Intent::Surcharge));
         let mut b = real_brain(surcharge());
         act(&mut b, &lit, s(0));
-        let mut next = b.decide(&lit, s(1));
-        for n in 2..20 {
-            next = b.decide(&lit, s(n));
-        }
-        assert!(
-            matches!(
-                &next,
-                Action::Click {
-                    intent: Intent::Sell,
-                    ..
+        let mut presses = Vec::new();
+        for n in 1..20 {
+            if let Action::Click { at, intent, .. } = b.decide(&lit, s(n)) {
+                presses.push(intent);
+                b.clicked(at, s(n));
+                b.reacted(at);
+                if intent == Intent::Sell {
+                    break;
                 }
-            ),
-            "{next:?}"
-        );
+            }
+        }
+        assert_eq!(presses, [Intent::Surcharge, Intent::Sell]);
         assert_eq!(b.take_done(), None);
 
         // A sale whose screen after never makes sense doesn't count.
@@ -3110,6 +3108,102 @@ mod bot {
             b.decide(&blank, s(n));
         }
         assert_eq!(b.take_done(), None);
+    }
+
+    #[test]
+    fn a_price_press_the_game_dropped_is_made_once_more() {
+        // Live: 5 of 805 Surcharge and Discount presses never greyed the button out, and each
+        // was waited on for 5 s; the other 800 did within 449 ms.
+        let lit = read("sell_1280x673.png");
+        let grey = read("sell_discounted_1280x673.png");
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let surcharge = || {
+            real_brain(Settings {
+                surcharge_at_energy_pct: 10,
+                ..Settings::default()
+            })
+        };
+        // Looks at the lit button until something is pressed: when, and what.
+        let next = |b: &mut Brain, from: u64| {
+            (from..from + 8000)
+                .step_by(50)
+                .find_map(|t| match b.decide(&lit, ms(t)) {
+                    Action::Click { at, intent, .. } => {
+                        b.clicked(at, ms(t));
+                        b.reacted(at);
+                        Some((t - from, intent))
+                    }
+                    _ => None,
+                })
+                .expect("nothing was pressed")
+        };
+        let mut b = surcharge();
+        assert_eq!(act(&mut b, &lit, ms(0)).1, Intent::Surcharge);
+        let (waited, intent) = next(&mut b, 50);
+        assert_eq!(intent, Intent::Surcharge);
+        assert!((600..=1000).contains(&waited), "{waited} ms");
+        // That one is taken: counted once, and sold at the new price.
+        assert!(matches!(b.decide(&lit, ms(3000)), Action::Wait(_)));
+        assert_eq!(act(&mut b, &grey, ms(3150)).1, Intent::Sell);
+        assert_eq!(b.take_done(), Some(Intent::Surcharge));
+        assert_eq!(b.take_done(), None);
+
+        // Dropped again: no third press, sold at the asking price.
+        let mut b = surcharge();
+        act(&mut b, &lit, ms(0));
+        assert_eq!(next(&mut b, 50).1, Intent::Surcharge);
+        let (waited, intent) = next(&mut b, 2000);
+        assert_eq!(intent, Intent::Sell);
+        assert!((600..=1000).contains(&waited), "{waited} ms");
+        assert_eq!(b.take_done(), None);
+
+        // The first greying out as late as it ever did: no second press.
+        let mut b = surcharge();
+        act(&mut b, &lit, ms(0));
+        for t in (20..=460).step_by(40) {
+            assert!(matches!(b.decide(&lit, ms(t)), Action::Wait(_)), "{t} ms");
+        }
+        assert_eq!(act(&mut b, &grey, ms(500)).1, Intent::Sell);
+        assert_eq!(b.take_done(), Some(Intent::Surcharge));
+    }
+
+    #[test]
+    fn a_refusal_the_game_dropped_is_pressed_again_at_once() {
+        // Live: Refuse did nothing (1 of 158), and the customer sat there 5.3 s more.
+        let oos = read("sell_out_of_stock_1280x673.png");
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let refuse = |b: &mut Brain, r: &Reading, t: u64| {
+            let (at, intent) = click_of(b.decide(r, ms(t)));
+            assert_eq!(intent, Intent::Refuse, "at {t} ms");
+            b.clicked(at, ms(t));
+            b.no_reaction(at, ms(t + 700));
+        };
+        let mut b = real_brain(Settings::default());
+        b.decide(&oos, ms(0));
+        refuse(&mut b, &oos, 400);
+        refuse(&mut b, &oos, 1150);
+        // Only once: after that its spot cools as before.
+        assert!(matches!(b.decide(&oos, ms(1900)), Action::Wait(_)));
+        assert!(matches!(b.decide(&oos, ms(6000)), Action::Wait(_)));
+        refuse(&mut b, &oos, 7200);
+
+        // Sell showing by then: sold to, not refused.
+        let mut b = real_brain(Settings::default());
+        b.decide(&oos, ms(0));
+        refuse(&mut b, &oos, 400);
+        let sell = read("sell_hero_960x540.png");
+        assert_eq!(click_of(b.decide(&sell, ms(1150))).1, Intent::Sell);
+
+        // A customer the game won't sell to, their dialog showing Sell as the next one's may:
+        // no quick second press.
+        let mut b = real_brain(Settings::default());
+        act(&mut b, &sell, ms(0));
+        act(&mut b, &read("missing_requirements_960x540.png"), ms(500));
+        refuse(&mut b, &sell, 1000);
+        assert!(matches!(b.decide(&sell, ms(1750)), Action::Wait(_)));
+        refuse(&mut b, &sell, 7100);
     }
 
     #[test]

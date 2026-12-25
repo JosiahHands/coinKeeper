@@ -2957,6 +2957,13 @@ const OUTCOME_WAIT: Duration = Duration::from_secs(5);
 /// that didn't take: pressed again (measured live: after a sale, Sell was gone within 250 ms
 /// every time).
 const SALE_RETRY_AFTER: Duration = Duration::from_millis(1200);
+/// A Surcharge or Discount whose button is still lit this long after wasn't taken: pressed once
+/// more, then the customer is sold to at the asking price. (Measured live: of 805 such presses,
+/// 800 greyed the button out within 449 ms, half of them within 133; the other 5 never did, and
+/// each was waited on for 5 s. All 805 passed for a reaction, most within 10 ms: too soon to
+/// say anything about the price.) If the first was taken after all, the button is greyed out by
+/// the second, which then does nothing: no price is changed twice.
+const PRICE_RETRY_AFTER: Duration = Duration::from_millis(900);
 /// A click that opened a popup instead of getting its thing done, wanted again at the same
 /// spot this soon after (the popup closed, the same button back): it only ever opens that
 /// popup. Leave the spot alone this long.
@@ -3781,8 +3788,14 @@ pub struct Brain {
     /// The card the screen showed last time it was judged (see [`Brain::judge`]): a card
     /// that changed counts once it shows the same twice running (not while it moves).
     card_last: Option<vision::CardCrop>,
-    /// Surcharge or Discount didn't change the open dialog's price: just Sell.
+    /// Surcharge or Discount didn't change the open dialog's price once: it is pressed again
+    /// (see [`PRICE_RETRY_AFTER`]).
+    price_missed: bool,
+    /// ...nor the second time: just Sell.
     plain_price: bool,
+    /// Refuse did nothing at all on the open dialog and is pressed again without waiting for
+    /// its spot to cool, once (see [`Brain::no_reaction`]).
+    refuse_missed: bool,
     /// Building (see [`Brain::build`]): the look under way, not before these, spots on the
     /// shop floor that opened a piece of furniture (and its kind), the build the last click
     /// is to pay for, the gold it then did spend ([`Brain::take_spent`]), and the gold on hand.
@@ -4036,7 +4049,9 @@ impl Brain {
             sale_tries: 0,
             sell_card: None,
             card_last: None,
+            price_missed: false,
             plain_price: false,
+            refuse_missed: false,
             build: None,
             upgrade_next: None,
             expand_next: None,
@@ -4562,6 +4577,19 @@ impl Brain {
         {
             self.recent.retain(|&(q, _)| q != at);
         }
+        // A Refuse that did nothing at all is pressed once more at once (live: 5.3 s waiting for
+        // its spot to cool; the other 157 presses were answered within 237 ms). Only where the
+        // dialog shows no Sell: that press is held back if a customer who can be sold to has
+        // taken this one's place (see `Recheck::out_of_stock`).
+        if !self.unsellable
+            && !self.refuse_missed
+            && self
+                .decided
+                .is_some_and(|d| d.at == at && d.intent == Intent::Refuse)
+        {
+            self.refuse_missed = true;
+            self.recent.retain(|&(q, _)| q != at);
+        }
         if self
             .decided
             .is_some_and(|d| d.at == at && d.intent == Intent::Read)
@@ -4709,6 +4737,7 @@ impl Brain {
         if d.intent == Intent::Refuse {
             // The next customer's dialog, straight in this one's place, gets its own time.
             self.no_sell_since = None;
+            self.refuse_missed = false;
         }
         if d.intent == Intent::ConfirmRefuse {
             // That customer is leaving; the next one (whose dialog may open straight away,
@@ -4864,7 +4893,9 @@ impl Brain {
     /// about them.
     fn next_customer(&mut self) {
         self.unsellable = false;
+        self.price_missed = false;
         self.plain_price = false;
+        self.refuse_missed = false;
         self.sale_tries = 0;
         self.no_sell_since = None;
     }
@@ -4927,7 +4958,9 @@ impl Brain {
         self.blocked.clear();
         self.unsellable = false;
         self.sale_tries = 0;
+        self.price_missed = false;
         self.plain_price = false;
+        self.refuse_missed = false;
         self.requests = None;
         self.collect_try = None;
         self.ready_seen.clear();
@@ -5266,11 +5299,14 @@ impl Brain {
             return;
         }
         if unsettled {
-            if !late {
+            let price = matches!(a.intent, Intent::Surcharge | Intent::Discount);
+            let missed = price && r.recognized() && now.duration_since(since) >= PRICE_RETRY_AFTER;
+            if !late && !missed {
                 self.attempt = Some(a);
-            } else if matches!(a.intent, Intent::Surcharge | Intent::Discount) {
-                // The price didn't change: sell this customer at the asking price.
-                self.plain_price = true;
+            } else if price {
+                // The price didn't change: once more, then sell at the asking price.
+                self.plain_price = self.price_missed;
+                self.price_missed = true;
             }
             return;
         }
