@@ -4762,6 +4762,108 @@ mod bot {
     }
 
     #[test]
+    fn a_round_whose_first_click_was_not_sent_is_as_due_as_before() {
+        // Live, 143 of 439 presses on Craft were dropped for the bottom bar still sliding in,
+        // and the next came 8 s later: only a click that went in starts a round's timer.
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let off = || Settings {
+            use_market: false,
+            ..no_build()
+        };
+        let mut craft = big("craft_slots_free_big_hud_960x540");
+        craft.craft_slots = Some(1);
+        // (With crafts under way the mark hides how many slots are left.)
+        let mut notice = big("craft_notice_big_hud_960x540");
+        (notice.craft_slot_free, notice.craft_slots) = (false, None);
+        let mut quiet = read("crafts_ready_960x540.png");
+        quiet.buttons.retain(|(b, _)| *b != Button::CollectCraft);
+        quiet.bubbles.clear();
+        quiet.craft_slot_free = false;
+        let mut no_goals = quiet.clone();
+        no_goals.buttons.retain(|(b, _)| *b != Button::Goals);
+        let sale = read("sell_1280x673.png");
+        for (shop, button, settings) in [
+            (&craft, Button::Craft, off()),
+            (&notice, Button::Craft, off()),
+            (&quiet, Button::Goals, off()),
+            (&no_goals, Button::City, off()),
+        ] {
+            let want = shop.button(button).unwrap();
+            let mut b = real_brain(settings);
+            let (at, why) = clicked(b.decide(shop, t0));
+            assert_eq!(at, want, "{why}");
+            b.click_failed();
+            // A customer's sale in between doesn't lose it either.
+            act(&mut b, &sale, ms(400));
+            let (at, why) = clicked(b.decide(shop, ms(800)));
+            assert_eq!(at, want, "{button:?}: {why}");
+            // Sent, it counts: not again at once (the sale drops the round).
+            b.clicked(at, ms(800));
+            b.reacted(at);
+            act(&mut b, &sale, ms(1_200));
+            let a = b.decide(shop, ms(1_600));
+            assert!(
+                !matches!(a, Action::Click { at, .. } if at == want),
+                "{button:?}: {a:?}"
+            );
+        }
+        // A look into expanding the shop.
+        let shop = Reading {
+            shop_level: Some(20),
+            ..build_shop(30_000_000)
+        };
+        let mut b = build_brain(Settings {
+            build_upgrades: false,
+            ..Settings::default()
+        });
+        let expands = |a: &Action| matches!(a, Action::Click { why, .. } if why.contains("expand"));
+        let a = b.decide(&shop, t0);
+        assert!(expands(&a), "{a:?}");
+        b.click_failed();
+        act(&mut b, &sale, ms(400));
+        let a = b.decide(&shop, ms(800));
+        assert!(expands(&a), "{a:?}");
+    }
+
+    #[test]
+    fn a_recentring_whose_first_click_was_not_sent_has_not_begun() {
+        // Live, 7 times: Design's click dropped for the bar sliding in, a finished upgrade's
+        // "COMPLETE" tapped next, which opens design mode, and there 3 s waited for Design.
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let quiet = build_shop(30_000_000);
+        let design = Reading {
+            size: (600, 338),
+            buttons: vec![
+                (Button::EditShop, (566, 313)),
+                (Button::DesignDone, (301, 304)),
+            ],
+            ..Reading::default()
+        };
+        let mut b = build_brain(no_build());
+        // The shop read every 5 s until a re-centring is wanted: when.
+        let next = |b: &mut Brain, from: u64| {
+            (from..from + 2_000)
+                .step_by(5)
+                .find(|&n| recenters(&b.decide(&quiet, s(n))))
+        };
+        assert_eq!(next(&mut b, 0), Some(180));
+        b.click_failed();
+        let (at, why) = clicked(b.decide(&design, s(181)));
+        assert_eq!(at, (301, 304), "{why}");
+        b.clicked(at, s(181));
+        b.reacted(at);
+        // Still due, back in the shop; and the wait for the next is doubled once, not twice.
+        let a = b.decide(&quiet, s(182));
+        assert!(recenters(&a), "{a:?}");
+        let (at, _) = clicked(a);
+        b.clicked(at, s(182));
+        finish_recentre(&mut b, s(182));
+        assert_eq!(next(&mut b, 192), Some(182 + 360));
+    }
+
+    #[test]
     fn gives_up_a_crafting_card_held_back_for_something_costly() {
         let mut b = real_brain(Settings {
             use_market: false,

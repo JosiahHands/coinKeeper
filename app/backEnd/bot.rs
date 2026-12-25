@@ -3314,6 +3314,8 @@ impl GoldWatch {
 #[derive(Clone, Copy, Debug)]
 enum Timer {
     Craft,
+    /// The next look at what is new in the crafting menu (`craft_peek_next`).
+    Peek,
     Goals,
     City,
     Quest,
@@ -3323,6 +3325,20 @@ enum Timer {
     Slot,
     Requests,
 }
+
+impl Timer {
+    /// Its round begins with a click on the shop's bottom bar (see [`Button::on_bar`]).
+    fn on_bar(self) -> bool {
+        matches!(
+            self,
+            Timer::Craft | Timer::Peek | Timer::Goals | Timer::City | Timer::Expand
+        )
+    }
+}
+
+/// What says whether a re-centring is due: `customer_seen`, `counter_lost_after`,
+/// `recenter_soon` and `camera_reset` (see [`Brain`]).
+type RecenterDue = (Option<Instant>, Duration, bool, bool);
 
 /// A click decided on, and the close button (X) showing when it was: once the game reacts,
 /// the screen after it tells whether it got its thing done (see [`Brain::judge`]).
@@ -3424,6 +3440,9 @@ pub struct Brain {
     offer_next: Option<Instant>,
     /// The timer the last decision moved on, and its value before (see [`Brain::held`]).
     armed: Option<(Timer, Option<Instant>)>,
+    /// What called for the re-centring the last decision began, as it was before (see
+    /// [`Brain::unstart`]).
+    recenter_undo: Option<RecenterDue>,
     /// The last click decided on, until the game reacts to it.
     decided: Option<Try>,
     /// A click meant to get something done that the game reacted to, until the screen after
@@ -3706,6 +3725,7 @@ impl Brain {
             shop_last: None,
             recenter_soon: false,
             camera_reset: false,
+            recenter_undo: None,
             recenter_fails: 0,
             last_customer: None,
             steady_since: None,
@@ -3892,9 +3912,11 @@ impl Brain {
         self.settings = settings;
     }
 
-    /// The click just decided on couldn't be sent (the user was busy with the mouse): an
-    /// errand repeats that step instead of moving past it.
+    /// The click just decided on couldn't be sent (the user was busy with the mouse, the
+    /// bottom bar still sliding in): an errand repeats that step instead of moving past it, and
+    /// one it was to begin hasn't begun.
     pub fn click_failed(&mut self) {
+        self.unstart();
         if let (Some(i), Some(e)) = (self.errand_undo.take(), self.errand.as_mut()) {
             e.next = i;
         }
@@ -3911,6 +3933,36 @@ impl Brain {
         self.tapped_bubble = None;
         self.decided = None;
         self.spending = None;
+    }
+
+    /// The click on the bottom bar that was to begin a round (crafting, Goals, the city, a look
+    /// into expanding, a re-centring) wasn't sent: it is as due as it was before. (Live, 143 of
+    /// 439 presses on Craft were dropped for the bar sliding in, and its timer kept: the next
+    /// came 8 s later, a dropped look in Goals 10 minutes later. A re-centring left half begun
+    /// waited 3 s for Design when a finished upgrade opened design mode first, 7 times.)
+    fn unstart(&mut self) {
+        let first = self.errand_undo == Some(0);
+        if let Some((t, before)) = self.armed.take_if(|(t, _)| t.on_bar()) {
+            *self.timer(t) = before;
+            if first {
+                self.errand = None;
+            }
+            if matches!(t, Timer::Expand) {
+                self.build = None;
+            }
+        }
+        if let Some(due) = self.recenter_undo.take()
+            && first
+            && self.errand.as_ref().is_some_and(|e| e.steps == RECENTER)
+        {
+            (
+                self.customer_seen,
+                self.counter_lost_after,
+                self.recenter_soon,
+                self.camera_reset,
+            ) = due;
+            self.errand = None;
+        }
     }
 
     /// The click decided on for `at` was held back (the spot changed, or something costly is
@@ -4325,6 +4377,12 @@ impl Brain {
     /// no customer showing (not for a tap that may have moved the camera), the next wait is
     /// twice as long (up to [`COUNTER_LOST_MAX`]) until a customer shows.
     fn recentering(&mut self, now: Instant) {
+        self.recenter_undo = Some((
+            self.customer_seen,
+            self.counter_lost_after,
+            self.recenter_soon,
+            self.camera_reset,
+        ));
         if !self.recenter_soon && !self.camera_reset {
             self.counter_lost_after = (self.counter_lost_after * 2).min(COUNTER_LOST_MAX);
         }
@@ -4822,6 +4880,7 @@ impl Brain {
     fn timer(&mut self, t: Timer) -> &mut Option<Instant> {
         match t {
             Timer::Craft => &mut self.craft_next,
+            Timer::Peek => &mut self.craft_peek_next,
             Timer::Goals => &mut self.goals_next,
             Timer::City => &mut self.city_next,
             Timer::Quest => &mut self.quest_next,
@@ -4998,6 +5057,7 @@ impl Brain {
         self.listing_undo = None;
         self.unask_request();
         self.armed = None;
+        self.recenter_undo = None;
         // A build's price and gold are checked again before its own press only: whatever is
         // decided next (closing the dialog after the purchase...) isn't held to them.
         self.spending = None;
@@ -5330,7 +5390,7 @@ impl Brain {
                 && let Some(at) = r.button(Button::Craft)
                 && !self.cooling(at, now)
             {
-                self.craft_peek_next = Some(now + NOTHING_TO_CRAFT_WAIT);
+                self.arm(Timer::Peek, Some(now + NOTHING_TO_CRAFT_WAIT));
                 self.start_crafting(now, true);
                 return click(
                     at,
