@@ -2138,8 +2138,10 @@ pub mod screen {
             }
         }
 
-        /// How long putting the stand-in up waits for the real cursor to go blank over it.
-        const VEIL_WAIT: Duration = Duration::from_millis(30);
+        /// How long putting the stand-in up waits for the real cursor to go blank over it. Past
+        /// it the click goes ahead in sight, so it's generous: as long as v0.5.1 waited. Free
+        /// as a rule (live, 0.5.2 dev: not one of 4,996 clicks took even 30 ms).
+        const VEIL_WAIT: Duration = Duration::from_millis(60);
 
         /// Ask the hook thread to put up the stand-in cursor (`WM_VEIL_ON`) or take it down.
         const WM_VEIL_ON: u32 = WM_APP + 3;
