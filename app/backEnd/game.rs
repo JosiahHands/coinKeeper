@@ -2189,7 +2189,8 @@ pub mod screen {
             fn finish(mut self) -> Option<Veil> {
                 let up = await_hooks(self.asked).is_ok() && lock(&VEIL).blank_seen;
                 self.done = up;
-                up.then_some(Veil)
+                // (Not `then_some`: a `Veil` made and dropped here would ask for it down twice.)
+                up.then(|| Veil)
             }
         }
 
