@@ -1668,6 +1668,10 @@ mod bot {
         // Bracers." across its title (live, v0.5.1).
         ("craft_begun_big_hud_960x540", 63973, 300, 60, 660, 80),
         ("craft_begun_big_hud_960x540", 64053, 0, 260, 960, 280),
+        // An NPC's dialog at the start of a session (live, v0.5.1 dev): its first line with the
+        // "more" marker, then its next line.
+        ("dialog_line_one_big_hud_960x540", 64333, 0, 330, 960, 210),
+        ("dialog_line_two_big_hud_960x540", 64543, 0, 330, 960, 210),
     ];
 
     pub(super) fn fixture(name: &str) -> Image {
@@ -2114,9 +2118,12 @@ mod bot {
         let (first, why) = clicked(brain.decide(&r, now));
         assert!(why.contains("customer"));
         assert!(r.bubbles.iter().any(|b| b.center == first));
-        // The same customer isn't clicked twice in a row while the game reacts.
+        // The same customer isn't clicked twice in a row while the game reacts, nor another
+        // while their dialog may be opening.
         brain.clicked(first, now);
-        let (second, _) = clicked(brain.decide(&r, now + Duration::from_millis(500)));
+        let soon = brain.decide(&r, now + Duration::from_millis(500));
+        assert!(matches!(soon, Action::Wait(_)), "{soon:?}");
+        let (second, _) = clicked(brain.decide(&r, now + Duration::from_millis(700)));
         assert_ne!(first, second);
     }
 
@@ -3197,7 +3204,11 @@ mod bot {
                 b.reacted(at);
                 match intent {
                     Intent::CollectCraft => taps += 1,
-                    Intent::Customer => served += 1,
+                    Intent::Customer => {
+                        served += 1;
+                        // (Their dialog opens, and they are served.)
+                        b.decide(&sell_dialog(Some(50)), now + Duration::from_millis(200));
+                    }
                     other => panic!("{other:?}"),
                 }
             }
@@ -3769,6 +3780,37 @@ mod bot {
         assert!(heavy.reacted(&swords, at) && heavy.cards_changed(&swords, at));
     }
 
+    #[test]
+    fn a_dialogs_next_line_counts_as_its_tap_taken() {
+        // Live: the tap on the "more" marker showed the next line, but around the small marker
+        // little changed, so it counted as no reaction (and was tapped again 6 s later).
+        let thumb = |name: &str| {
+            let img = fixture(name);
+            Thumb::new(&Frame {
+                width: img.w,
+                height: img.h,
+                rgba: img
+                    .px
+                    .iter()
+                    .flat_map(|p| [p[0], p[1], p[2], 255])
+                    .collect(),
+            })
+        };
+        let r = at_big("dialog_line_one_big_hud_960x540");
+        let more = r.more.expect("the more marker");
+        let at = (
+            more.0 as f32 / r.size.0 as f32,
+            more.1 as f32 / r.size.1 as f32,
+        );
+        let (one, two) = (
+            thumb("dialog_line_one_big_hud_960x540"),
+            thumb("dialog_line_two_big_hud_960x540"),
+        );
+        assert!(!two.reacted(&one, at), "(the check it used to miss)");
+        assert!(two.line_changed(&one, at));
+        assert!(!one.line_changed(&one, at));
+    }
+
     /// What the shipped templates make of `name`: where it clicks and what for.
     fn real_click(name: &str) -> ((u32, u32), Intent) {
         match real_brain(Settings::default()).decide(&read(name), Instant::now()) {
@@ -3944,6 +3986,60 @@ mod bot {
             intent(b.decide(&read("market_1280x673.png"), t0)),
             Intent::Close
         );
+    }
+
+    #[test]
+    fn the_next_customers_dialog_without_sell_is_no_sale_still_going_through() {
+        // Live: after a sale the next customer's dialog took its place, Sell gone but Refuse
+        // still there (a dialog closing after a sale loses both together), its item card not
+        // telling them apart. The bot took it for the sale still going through and waited
+        // 1.2 s (5 s when the card moved) before turning them away.
+        let mut b = brain_with(settings(80), ALL);
+        let t0 = Instant::now();
+        let (_, intent) = act(&mut b, &sell_dialog(Some(50)), t0);
+        assert_eq!(intent, Intent::Sell);
+        let mut next = sell_dialog(Some(50));
+        next.buttons = vec![(Button::Refuse, (300, 450))];
+        for ms in [100, 300] {
+            b.observe(&next);
+            assert!(matches!(
+                b.decide(&next, t0 + Duration::from_millis(ms)),
+                Action::Wait(_)
+            ));
+        }
+        let done: Vec<_> = std::iter::from_fn(|| b.take_done()).collect();
+        assert!(done.contains(&Intent::Sell), "the sale counted: {done:?}");
+        // Turned away 300 ms after their dialog first showed without Sell.
+        let (at, why) = clicked(b.decide(&next, t0 + Duration::from_millis(400)));
+        assert_eq!(at, (300, 450), "{why}");
+    }
+
+    #[test]
+    fn a_sell_misread_on_a_look_is_no_sale_gone_through() {
+        // Sell missing from the dialog on one look and back on the next is the same customer,
+        // not yet sold to: no sale counted, no second press while it goes through.
+        let mut b = brain_with(settings(80), ALL);
+        let t0 = Instant::now();
+        let mut dialog = sell_dialog(Some(50));
+        dialog.buttons.push((Button::Refuse, (300, 450)));
+        let (_, intent) = act(&mut b, &dialog, t0);
+        assert_eq!(intent, Intent::Sell);
+        let mut misread = dialog.clone();
+        misread.buttons.retain(|&(b, _)| b != Button::Sell);
+        for (ms, r) in [
+            (100, &misread),
+            (200, &dialog),
+            (300, &misread),
+            (400, &dialog),
+        ] {
+            b.observe(r);
+            match b.decide(r, t0 + Duration::from_millis(ms)) {
+                Action::Wait(_) => {}
+                Action::Click { at, why, .. } => panic!("{ms} ms: {at:?} {why}"),
+            }
+        }
+        let done: Vec<_> = std::iter::from_fn(|| b.take_done()).collect();
+        assert!(!done.contains(&Intent::Sell), "{done:?}");
     }
 
     #[test]
@@ -4396,6 +4492,149 @@ mod bot {
         assert_eq!(menu.tab, 1, "{whys:#?}");
         assert_eq!(menu.taps, [(464, 194)], "{whys:#?}");
         assert_eq!(whys.len(), 3, "weapons, the card, close: {whys:#?}");
+    }
+
+    #[test]
+    fn waits_for_the_crafting_menu_to_finish_coming_in() {
+        // Live: the menu's tab bar read on its first frame, before its X, its kinds and its
+        // cards; the tab tapped then was held back (the menu still moving) and its spot left
+        // alone for a second. Taps wait for the X.
+        let mut b = real_brain(Settings {
+            use_market: false,
+            ..Settings::default()
+        });
+        let shop = big("craft_slots_free_big_hud_960x540");
+        let t0 = Instant::now();
+        open_craft_menu(&mut b, &shop, t0);
+        let menu = CraftMenu::on(3);
+        let mut coming = menu.screen();
+        coming.buttons.retain(|(b, _)| *b != Button::Close);
+        coming.craft_kinds.clear();
+        coming.craft_kind = None;
+        coming.craft_cards.clear();
+        match b.decide(&coming, t0 + Duration::from_millis(150)) {
+            Action::Wait(why) => assert!(why.contains("Opening"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        let (_, why) = clicked(b.decide(&menu.screen(), t0 + Duration::from_millis(200)));
+        assert!(why.starts_with("Looking"), "{why}");
+        // A menu whose X never reads is gone through all the same, a moment later.
+        let mut b = real_brain(Settings {
+            use_market: false,
+            ..Settings::default()
+        });
+        open_craft_menu(&mut b, &shop, t0);
+        let mut no_x = menu.screen();
+        no_x.buttons.retain(|(b, _)| *b != Button::Close);
+        assert!(matches!(
+            b.decide(&no_x, t0 + Duration::from_secs(1)),
+            Action::Wait(_)
+        ));
+        let (_, why) = clicked(b.decide(&no_x, t0 + Duration::from_secs(4)));
+        assert!(why.starts_with("Looking"), "{why}");
+    }
+
+    #[test]
+    fn a_locked_kind_stays_locked_for_the_next_look() {
+        // Live: the enchantments past the ones unlocked don't react to a tap. They were tapped
+        // twice on every look through the menu (some 3 s each time): the selected kind doesn't
+        // read there, the bot took the one it had asked for as showing, and forgot the lock.
+        let mut b = real_brain(Settings {
+            use_market: false,
+            ..Settings::default()
+        });
+        let shop = big("craft_slots_free_big_hud_960x540");
+        let locked = (4, 2);
+        let trip = |b: &mut Brain, menu: &mut CraftMenu, t0: Instant| -> Vec<(u32, u32)> {
+            open_craft_menu(b, &shop, t0);
+            let mut taps = Vec::new();
+            for i in 1..200 {
+                let mut r = menu.screen();
+                if menu.tab == 4 {
+                    r.craft_kind = None;
+                }
+                let now = t0 + Duration::from_secs(i);
+                match b.decide(&r, now) {
+                    Action::Click { at, .. } => {
+                        b.clicked(at, now);
+                        if menu.tab == locked.0
+                            && r.craft_kinds.iter().position(|&p| p == at) == Some(locked.1)
+                        {
+                            taps.push(at);
+                            b.no_reaction(at, now + Duration::from_millis(700));
+                        } else {
+                            b.reacted(at);
+                            menu.press(&r, at);
+                        }
+                    }
+                    Action::Wait(why) => panic!("expected a click, got a wait ({why})"),
+                }
+                if menu.closed {
+                    return taps;
+                }
+            }
+            panic!("never closed the menu");
+        };
+        let t0 = Instant::now();
+        let mut menu = CraftMenu::on(0);
+        assert_eq!(
+            trip(&mut b, &mut menu, t0).len(),
+            2,
+            "tapped, and once more"
+        );
+        // A look through it all again later (the last one too old to go by): not tapped.
+        let mut menu = CraftMenu::on(0);
+        let taps = trip(&mut b, &mut menu, t0 + Duration::from_secs(15 * 60));
+        assert!(taps.is_empty(), "{taps:?}");
+    }
+
+    #[test]
+    fn a_kind_selected_already_is_no_locked_kind() {
+        // The enchantments' selected kind doesn't read: the bot taps their first kind, selected
+        // already, and nothing changes. That is no lock: the others are looked at too, and it
+        // is looked at again next time.
+        let mut b = real_brain(Settings {
+            use_market: false,
+            ..Settings::default()
+        });
+        let shop = big("craft_slots_free_big_hud_960x540");
+        let trip = |b: &mut Brain, menu: &mut CraftMenu, t0: Instant| -> Vec<usize> {
+            open_craft_menu(b, &shop, t0);
+            let mut kinds = Vec::new();
+            for i in 1..200 {
+                let mut r = menu.screen();
+                if menu.tab == 4 {
+                    r.craft_kind = None;
+                }
+                let now = t0 + Duration::from_secs(i);
+                match b.decide(&r, now) {
+                    Action::Click { at, .. } => {
+                        b.clicked(at, now);
+                        let kind = r.craft_kinds.iter().position(|&p| p == at);
+                        if menu.tab == 4
+                            && let Some(k) = kind
+                        {
+                            kinds.push(k);
+                        }
+                        if menu.tab == 4 && kind == Some(menu.kind[4]) {
+                            b.no_reaction(at, now + Duration::from_millis(700));
+                        } else {
+                            b.reacted(at);
+                            menu.press(&r, at);
+                        }
+                    }
+                    Action::Wait(why) => panic!("expected a click, got a wait ({why})"),
+                }
+                if menu.closed {
+                    return kinds;
+                }
+            }
+            panic!("never closed the menu");
+        };
+        let t0 = Instant::now();
+        assert_eq!(trip(&mut b, &mut CraftMenu::on(0), t0), [0, 1, 2]);
+        let later = t0 + Duration::from_secs(15 * 60);
+        assert_eq!(trip(&mut b, &mut CraftMenu::on(0), later), [0, 1, 2]);
     }
 
     #[test]
@@ -7027,6 +7266,10 @@ missing_requirements_960x540 1.6 |
                 "craft_begun_big_hud_960x540 1.6",
                 "Close@574,61 CraftAgain@258,194",
             ),
+            // v0.5.1: an NPC's dialog, its first line and its next (no button: its marker is
+            // read as `more`).
+            ("dialog_line_one_big_hud_960x540 1.6", ""),
+            ("dialog_line_two_big_hud_960x540 1.6", ""),
         ];
         let mut want: std::collections::BTreeMap<String, String> = V030_BUTTONS
             .lines()
@@ -9497,7 +9740,7 @@ missing_requirements_960x540 1.6 |
             .filter(|&tap| tap == at)
             .count();
         assert!(tries > 0, "never tried again");
-        // A tap that got a reaction in between starts the count again.
+        // A tap that opened a customer's dialog in between starts the count again...
         let mut b = real_brain(Settings::default());
         for n in 0..6 {
             let now = t0 + Duration::from_secs(10 * n);
@@ -9508,6 +9751,53 @@ missing_requirements_960x540 1.6 |
                 b.no_reaction(tap, now + Duration::from_secs(3));
             } else {
                 b.reacted(tap);
+                b.decide(&sell_dialog(Some(50)), now + Duration::from_millis(300));
+            }
+        }
+        // ...but not one the game seemed to react to with no dialog after (live: the
+        // shopkeeper's gift bubble bobs; tapped 13 times in a row, every 7 s): the bubble still
+        // there after it is a miss.
+        let mut b = real_brain(Settings::default());
+        let mut taps = 0;
+        for n in 0..12 {
+            let now = t0 + Duration::from_secs(10 * n);
+            if let Action::Click { at: tap, .. } = b.decide(&r, now) {
+                b.clicked(tap, now);
+                if tap == at {
+                    taps += 1;
+                    if n % 2 == 0 {
+                        b.no_reaction(tap, now + Duration::from_millis(400));
+                    } else {
+                        b.reacted(tap);
+                    }
+                }
+            }
+        }
+        assert_eq!(taps, 3, "then left alone");
+        // A bubble just tapped isn't tapped again while its dialog may still be opening.
+        let mut b = real_brain(Settings::default());
+        let (tap, _) = clicked(b.decide(&r, t0));
+        b.clicked(tap, t0);
+        b.reacted(tap);
+        assert!(matches!(
+            b.decide(&r, t0 + Duration::from_millis(100)),
+            Action::Wait(_)
+        ));
+        // Nor is another (its dialog would come in over the tap): with two bubbles each
+        // seeming to react, they were tapped by turns, neither ever a miss.
+        let mut many = at_big("shop_customers_under_bar_big_hud_960x540");
+        many.buttons
+            .retain(|(k, _)| !matches!(k, Button::CollectCraft | Button::FurnitureComplete));
+        assert!(many.bubbles.len() >= 2);
+        let mut b = real_brain(Settings::default());
+        let (tap, why) = clicked(b.decide(&many, t0));
+        assert!(many.bubbles.iter().any(|b| b.center == tap), "{why}");
+        b.clicked(tap, t0 + Duration::from_millis(100));
+        b.reacted(tap);
+        for ms in [200, 500] {
+            match b.decide(&many, t0 + Duration::from_millis(ms)) {
+                Action::Wait(_) => {}
+                Action::Click { at, why, .. } => panic!("{ms} ms: {at:?} {why}"),
             }
         }
         // Misses minutes apart (lag now and then) don't add up to a dead bubble either.
@@ -9536,9 +9826,10 @@ missing_requirements_960x540 1.6 |
         let at = r.bubbles[0].center;
         let t0 = Instant::now();
         let mut b = real_brain(Settings::default());
-        // Gives up on it from `from` (seconds), and returns when it is tapped next.
-        let give_up = |b: &mut Brain, from: u64| -> u64 {
-            let mut misses = 0;
+        // Gives up on it from `from` (seconds), `missed` taps on it already, and returns when it
+        // is tapped next (that tap a miss too, once the bubble is still there after it).
+        let give_up = |b: &mut Brain, from: u64, missed: u32| -> u64 {
+            let mut misses = missed;
             let mut s = from;
             while misses < 3 {
                 assert!(s < from + 10 * 60, "stopped tapping it ({misses} misses)");
@@ -9571,8 +9862,8 @@ missing_requirements_960x540 1.6 |
         };
         let mut from = 0;
         let mut gaps = vec![];
-        for _ in 0..4 {
-            let back = give_up(&mut b, from);
+        for n in 0..4 {
+            let back = give_up(&mut b, from, u32::from(n > 0));
             gaps.push((back - from) / 60);
             from = back;
         }
@@ -9583,7 +9874,7 @@ missing_requirements_960x540 1.6 |
             clicked(b.decide(&sell_dialog(Some(100)), t0 + Duration::from_secs(from + 2)));
         assert!(why.contains("customer"), "{why}");
         b.clicked(at, t0 + Duration::from_secs(from + 2));
-        let back = give_up(&mut b, from + 10);
+        let back = give_up(&mut b, from + 10, 0);
         assert_eq!((back - from - 10) / 60, 5);
     }
 

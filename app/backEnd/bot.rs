@@ -688,6 +688,29 @@ const WAIT_LOOK: Duration = Duration::from_millis(15);
 /// Give up waiting for the game to react to a click after this long. (Measured live: every
 /// click the game took reacted within 230 ms, loading screens included.)
 const REACT_TIMEOUT: Duration = Duration::from_millis(700);
+/// A tap the game answers at once or not at all ([`Pending::quick`]) is given up on sooner:
+/// at twice the second slowest of the last [`QUICK_KEPT`] answers to clicks the game answers at
+/// once ([`Pending::prompt`]; one slow one, as the crafting menu opening can be, is no slow
+/// game), plus a margin, never sooner than this (a game slowed down gets
+/// longer, up to [`REACT_TIMEOUT`]). Measured live: of some 3,600 customer and crafting menu
+/// taps answered, all but two within 310 ms; a customer's bubble that never answers (the
+/// shopkeeper's gift) and a locked kind of the menu are tapped again and again.
+const QUICK_REACT_MIN: Duration = Duration::from_millis(400);
+const QUICK_REACT_MARGIN: Duration = Duration::from_millis(100);
+const QUICK_KEPT: usize = 16;
+
+/// How long the game has to react to `p`, after the prompt answers `recent` (see
+/// [`QUICK_REACT_MIN`]).
+fn react_timeout(p: &Pending, recent: &std::collections::VecDeque<Duration>) -> Duration {
+    if p.quick() {
+        let mut slow: Vec<_> = recent.iter().copied().collect();
+        slow.sort_unstable();
+        let slowest = slow.iter().rev().nth(1).or(slow.last()).copied();
+        (slowest.unwrap_or_default() * 2 + QUICK_REACT_MARGIN).clamp(QUICK_REACT_MIN, REACT_TIMEOUT)
+    } else {
+        REACT_TIMEOUT
+    }
+}
 /// After a click Windows refused (not the user being busy), wait this long before the next.
 const CLICK_RETRY: Duration = Duration::from_secs(1);
 /// Buttons must hold still this long, over at least two looks, before one is clicked: a
@@ -743,6 +766,24 @@ struct Pending {
     /// A tap on the crafting menu's tabs or kinds: judged by its row of cards (see
     /// [`Thumb::cards_changed`]).
     cards: bool,
+    /// ...a second tap on a kind that didn't react to the first: given all of
+    /// [`REACT_TIMEOUT`], since no answer to it locks the kind.
+    retry: bool,
+    /// A tap on a dialog's "more" marker: judged by its text (see [`Thumb::line_changed`]).
+    line: bool,
+}
+
+impl Pending {
+    /// A tap the game answers quickly or not at all (see [`QUICK_REACT_MIN`]).
+    fn quick(&self) -> bool {
+        (self.cards && !self.retry) || self.intent == Intent::Customer
+    }
+
+    /// A click the game answers at once when it answers (no animation first, as a sale or a
+    /// collect has): how long it took says how fast the game is going.
+    fn prompt(&self) -> bool {
+        self.cards || self.quick() || matches!(self.intent, Intent::Navigate | Intent::Close)
+    }
 }
 
 /// The main loop. Returns `Err(status)` to end with that status.
@@ -787,6 +828,8 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
     let mut view_still_since = Instant::now();
     let mut moving_since: Option<Instant> = None;
     let mut pending: Option<Pending> = None;
+    // How long the last prompt clicks took to be answered (see `react_timeout`).
+    let mut quick_answers = std::collections::VecDeque::with_capacity(QUICK_KEPT);
     let mut last_click: Option<Instant> = None;
     let mut rate = Rate::default();
     let mut live = Live::default();
@@ -1041,11 +1084,19 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                 .is_some_and(|b| Patch::new(&frame, p.at).change(b) >= Patch::REACTED);
             let reacted = if p.cards {
                 thumb.cards_changed(&p.before, p.at)
+            } else if p.line {
+                thumb.line_changed(&p.before, p.at)
             } else {
                 thumb.reacted(&p.before, p.at)
                     || (p.intent == Intent::StartCraft && thumb.message_shown(&p.before))
             };
             if greyed || reacted {
+                if p.prompt() {
+                    if quick_answers.len() == QUICK_KEPT {
+                        quick_answers.pop_front();
+                    }
+                    quick_answers.push_back(seen_at.saturating_duration_since(p.sent));
+                }
                 // (The next customer's dialog can take this one's place without a frame in
                 // between: its lock starts now.)
                 if matches!(
@@ -1066,8 +1117,11 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                     }
                 }
                 pending = None;
-            } else if seen_at.duration_since(p.sent) >= REACT_TIMEOUT {
-                // (An arrow on the offer dialog is judged by its number instead.)
+            } else if brain.judges_by_number(p.work_at)
+                || seen_at.duration_since(p.sent) >= react_timeout(p, &quick_answers)
+            {
+                // (An arrow on the offer dialog is judged by its number instead, by the brain
+                // reading it every look: not waited on here, which took 700 ms a press, live.)
                 if !brain.judges_by_number(p.work_at) {
                     ctl.log(format!("No reaction to: {}", p.why));
                 }
@@ -1354,6 +1408,8 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                             work_at: at,
                             why,
                             cards: brain.judges_by_cards(at),
+                            retry: brain.retries_kind(at),
+                            line: intent == Intent::Read && reading.more == Some(at),
                             intent,
                             sent: now,
                         });
@@ -2217,6 +2273,10 @@ impl Recheck {
 /// fraction of its height); a tap there that shows other cards changes this share of it.
 const CARD_ROW_FROM: f32 = 0.5;
 const CARDS_CHANGED: f32 = 0.12;
+/// A dialog's text box (NPC chatter, its "more" marker in a corner) fills the picture from this
+/// far down; its next line changes this share of it (measured live: 8.5% for one line to two).
+const DIALOG_BOX_FROM: f32 = 0.75;
+const LINE_CHANGED: f32 = 0.04;
 
 /// A tiny picture of a frame (a grid of sampled pixels), for telling whether and where the
 /// screen changed without reading it.
@@ -2323,6 +2383,13 @@ impl Thumb {
     /// it (live, v0.4.2: "No reaction" to 26 such taps in 20 min, each waited out).
     pub fn cards_changed(&self, before: &Thumb, at: (f32, f32)) -> bool {
         self.reacted(before, at) || self.change_below(before, CARD_ROW_FROM) >= CARDS_CHANGED
+    }
+
+    /// Did a tap on a dialog's "more" marker show its next line? The marker is small and the
+    /// text away from it: [`Thumb::reacted`] missed it (live: the next line showing, and the
+    /// bot waited 6 s to tap again).
+    pub fn line_changed(&self, before: &Thumb, at: (f32, f32)) -> bool {
+        self.reacted(before, at) || self.change_below(before, DIALOG_BOX_FROM) >= LINE_CHANGED
     }
 }
 
@@ -2542,6 +2609,9 @@ pub const DISCOUNT_BELOW_PCT: u8 = 10;
 /// Don't click the same spot again for this long unless the game reacted to the last click
 /// there (see [`Brain::reacted`]).
 const CLICK_COOLDOWN: Duration = Duration::from_secs(6);
+/// ...but a tap to read on ([`Intent::Read`]) that did nothing is tried again this soon (live:
+/// a dialog sliding in at the start ignored the first tap, then sat there 6 s).
+const READ_RETRY: Duration = Duration::from_millis(1500);
 /// A click held back right before it was sent (the target moved away, a popup slid over it):
 /// leave that spot alone this long, enough for the screen to settle.
 const HELD_COOLDOWN: Duration = Duration::from_secs(1);
@@ -2549,8 +2619,12 @@ const HELD_COOLDOWN: Duration = Duration::from_secs(1);
 const TEXT_ADVANCE_AFTER: Duration = Duration::from_secs(2);
 /// A customer dialog without Sell (the item is out of stock; it offers Restock instead) is
 /// refused once it has shown this long (on screens already settled: see `UI_SETTLE`), so a
-/// Sell that misread on one look isn't taken for none.
-const REFUSE_AFTER: Duration = Duration::from_millis(700);
+/// Sell that misread on one look isn't taken for none: half a dozen looks or more. (Measured
+/// live: of 105 such dialogs waited on, none ever showed Sell.)
+const REFUSE_AFTER: Duration = Duration::from_millis(300);
+/// A Sell pressed, then its customer's dialog (or the next one's, in its place) showing Refuse
+/// without Sell this long, on every look: that is the next customer's, the sale gone through.
+const UNSOLD_FOR: Duration = Duration::from_millis(150);
 /// Confirm a refusal's "Are you sure?" warning only this soon after clicking Refuse ourselves.
 const CONFIRM_REFUSE_WITHIN: Duration = Duration::from_secs(10);
 /// On the refusal warning, "No" sits this far left of "Yes" (work-space pixels).
@@ -2605,6 +2679,12 @@ const NOT_A_CUSTOMER_WITHIN: Duration = Duration::from_secs(6);
 const DEAD_BUBBLE_AFTER: u32 = 3;
 /// ...each within this long of the one before (older misses were lag, not a dead bubble).
 const DEAD_BUBBLE_WITHIN: Duration = Duration::from_secs(60);
+/// After a tap on a bubble no other is tapped for this long (from when the tap went in): its
+/// customer's dialog opens by then (live: within 250 ms). Still there after, with no dialog:
+/// the tap served no
+/// one, whatever moved there (the shopkeeper's gift bubble bobs, and that passed for a
+/// reaction: live, tapped 13 times in a row, every 7 s).
+const BUBBLE_ANSWER: Duration = Duration::from_millis(600);
 /// A bubble given up on again at the same spot (the shopkeeper's gift bubble, back every time
 /// it was left alone: live, some 50 taps in ten minutes) is left alone twice as long each
 /// time, up to this long. (Not reset by a tap "reacting" there: the bubble's own bob passes
@@ -2776,8 +2856,10 @@ struct CraftTrip {
     tabs_seen: Vec<usize>,
     /// A tab or kind the survey gave up getting to (see [`CRAFT_NAV_TRIES`]).
     skipped: bool,
-    /// The view last asked for (when the selected kind doesn't read).
+    /// The view last asked for (when the selected kind doesn't read), and the one before
+    /// (back to it when the click for this one did nothing).
     view: Option<(usize, usize)>,
+    view_was: Option<(usize, usize)>,
     /// The card the click just decided on taps, and the recipe last tapped.
     tapping: Option<(u32, u32)>,
     tapped: Option<Recipe>,
@@ -3242,6 +3324,8 @@ struct Try {
     /// (A Sell or Accept:) the card over the counter has changed since (the screen still
     /// moving): no early second press (see [`SALE_RETRY_AFTER`]).
     moved: bool,
+    /// (A Sell:) the customer's dialog has shown without Sell since (see [`UNSOLD_FOR`]).
+    unsold: Option<Instant>,
     /// Gold showing when it was decided on: more since means a sale went through (the next
     /// customer's dialog can take the place of the last one's with nothing in between).
     gold: Option<u64>,
@@ -3297,8 +3381,10 @@ pub struct Brain {
     /// How long the whole picture has held still (the camera not moving: see
     /// [`Brain::view_still`]).
     view_still: Duration,
-    /// The bubble last tapped as a customer, and when.
+    /// The bubble last tapped as a customer, and when; and whether that tap counted as a miss
+    /// already (see [`BUBBLE_ANSWER`]).
     tapped_bubble: Option<((u32, u32), Instant)>,
+    bubble_missed: bool,
     /// Bubbles that turned out not to be customers, and until when they are left alone.
     not_customers: Vec<((u32, u32), Instant)>,
     /// Spots a bubble was given up on (no reaction), how many times, and when last.
@@ -3568,6 +3654,7 @@ impl Brain {
             no_sell_since: None,
             refuse_asked: None,
             tapped_bubble: None,
+            bubble_missed: false,
             not_customers: Vec::new(),
             dead_bubbles: Vec::new(),
             craft_locked: Vec::new(),
@@ -3872,6 +3959,12 @@ impl Brain {
     /// Record a click that was sent.
     pub fn clicked(&mut self, at: (u32, u32), now: Instant) {
         self.recent.push((at, now));
+        // A customer's bubble: its dialog is waited for from when the tap went in.
+        if let Some((p, t)) = self.tapped_bubble.as_mut()
+            && *p == at
+        {
+            *t = now;
+        }
         // An errand's next step waits from when this one was sent, not decided on: a click
         // waits out its delay first (up to two seconds), which left the camera half a second
         // to settle on the counter after Go back.
@@ -4002,12 +4095,26 @@ impl Brain {
         // and if that does nothing either it is locked: it counts as looked at (not as one the
         // trip couldn't get to), and isn't tapped again for a while.
         if let Some(trip) = self.crafting.as_mut().filter(|t| t.in_menu)
+            && let Some(((_, None), p)) = trip.nav_at
+            && p == at
+        {
+            // (A tab: the view didn't change.)
+            trip.view = trip.view_was;
+        }
+        if let Some(trip) = self.crafting.as_mut().filter(|t| t.in_menu)
             && let Some(((tab, Some(kind)), p)) = trip.nav_at
             && p == at
         {
             trip.nav_at = None;
             self.recent.retain(|&(q, _)| q != at);
-            if trip.nav_missed.contains(&(tab, kind)) {
+            if trip.view_was.is_none_or(|v| v.0 != tab) {
+                // Which kind showed didn't read (as a category opens on its first): this one may
+                // have been selected already, and a tap on it does nothing. Taken as showing.
+                trip.view = Some((tab, kind));
+            } else if trip.nav_missed.contains(&(tab, kind)) {
+                // The view is still the one before (not the one asked for: taking that for
+                // what shows would forget this lock, and file what shows under it).
+                trip.view = trip.view_was;
                 if !trip.seen.contains(&(tab, kind)) {
                     trip.seen.push((tab, kind));
                 }
@@ -4016,12 +4123,31 @@ impl Brain {
                 });
                 self.craft_locked.push(((tab, kind), now));
             } else {
+                trip.view = trip.view_was;
                 trip.nav_missed.push((tab, kind));
             }
         }
-        if !self.tapped_bubble.is_some_and(|(p, _)| p == at) {
+        if self
+            .decided
+            .is_some_and(|d| d.at == at && d.intent == Intent::Read)
+            && let Some(soon) = now.checked_sub(CLICK_COOLDOWN.saturating_sub(READ_RETRY))
+        {
+            for (p, t) in &mut self.recent {
+                if *p == at {
+                    *t = (*t).min(soon);
+                }
+            }
+        }
+        if !self.tapped_bubble.is_some_and(|(p, _)| p == at) || self.bubble_missed {
             return;
         }
+        self.bubble_missed = true;
+        self.missed_bubble(at, now);
+    }
+
+    /// A tap on the bubble at `at` served no one: after [`DEAD_BUBBLE_AFTER`] such taps in a
+    /// row, it is left alone a while.
+    fn missed_bubble(&mut self, at: (u32, u32), now: Instant) {
         self.bubble_misses
             .retain(|&(_, _, t)| now.saturating_duration_since(t) < DEAD_BUBBLE_WITHIN);
         let misses = match self
@@ -4079,12 +4205,22 @@ impl Brain {
                 .is_some_and(|d| d.at == at && d.intent == Intent::Navigate)
     }
 
+    /// The click at `at` taps a kind of the crafting menu a second time, the first tap having
+    /// done nothing: nothing again locks it (see [`Brain::no_reaction`]).
+    pub fn retries_kind(&self, at: (u32, u32)) -> bool {
+        self.crafting.as_ref().is_some_and(|t| {
+            t.in_menu
+                && t.nav_at.is_some_and(|((tab, kind), p)| {
+                    p == at && kind.is_some_and(|k| t.nav_missed.contains(&(tab, k)))
+                })
+        })
+    }
+
     /// The game reacted to the click at `at`: the same spot may be clicked again straight
     /// away (e.g. Sell for the next customer, the next line of a dialog). A click meant to get
     /// something done is judged by the next screen ([`Brain::decide`]).
     pub fn reacted(&mut self, at: (u32, u32)) {
         self.recent.retain(|&(p, _)| p != at);
-        self.bubble_misses.retain(|&(p, _, _)| !same_bubble(p, at));
         let Some(d) = self.decided.take().filter(|d| d.at == at) else {
             return;
         };
@@ -4134,6 +4270,14 @@ impl Brain {
             && (!r.selling() || a.paid(r))
         {
             a.gone = true;
+        }
+        // Sell (or Accept) showing on any look, settled or not: the dialog without it is waited
+        // on afresh (see `REFUSE_AFTER`, `UNSOLD_FOR`).
+        if r.button(Button::Sell).is_some() || r.button(Button::Accept).is_some() {
+            self.no_sell_since = None;
+            if let Some(a) = &mut self.attempt {
+                a.unsold = None;
+            }
         }
     }
 
@@ -4542,7 +4686,20 @@ impl Brain {
         }
         let since = *a.since.get_or_insert(now);
         let late = now.duration_since(since) >= OUTCOME_WAIT;
-        if !r.selling() || a.paid(r) || self.other_customer(&a, r, card_last.as_ref()) {
+        // (A dialog closing after a sale loses Sell and Refuse together, live every time; one
+        // that keeps Refuse is the next customer's, with nothing to sell them: 12 of 12. Not
+        // for a Sell misread on a look or two: see `UNSOLD_FOR`.)
+        let mut unsold_since = None;
+        if a.intent == Intent::Sell && r.selling() && r.button(Button::Sell).is_none() {
+            let t = *a.unsold.get_or_insert(now);
+            unsold_since = Some(t).filter(|&t| now.saturating_duration_since(t) >= UNSOLD_FOR);
+        }
+        let unsold_next = unsold_since.is_some();
+        if !r.selling()
+            || a.paid(r)
+            || self.other_customer(&a, r, card_last.as_ref())
+            || unsold_next
+        {
             // The dialog went away (a sale, or a popup over it), the gold went up, or the
             // dialog is the next customer's. It may open right after, without the shop in
             // between.
@@ -4608,6 +4765,9 @@ impl Brain {
         }
         if matches!(a.intent, Intent::Sell | Intent::Gift) {
             self.next_customer();
+            // (The next one, with nothing to sell them, is turned away once their dialog has
+            // shown without Sell for `REFUSE_AFTER` all told.)
+            self.no_sell_since = unsold_since;
         }
         if a.intent == Intent::Sell {
             self.sold_one(now);
@@ -4773,6 +4933,7 @@ impl Brain {
                 since: None,
                 gone: false,
                 moved: false,
+                unsold: None,
                 gold: r.gold,
                 priced: r.button(Button::Sell).is_some()
                     && r.button(Button::Surcharge).is_none()
@@ -4959,6 +5120,7 @@ impl Brain {
             // own bubble never gets this far).
             if let Some((at, _)) = self.tapped_bubble.take() {
                 self.dead_bubbles.retain(|&(p, _, _)| !same_bubble(p, at));
+                self.bubble_misses.retain(|&(p, _, _)| !same_bubble(p, at));
             }
             self.counter_in_view(now);
             return self.serve(r, now);
@@ -5071,6 +5233,18 @@ impl Brain {
                     waiting.len()
                 ));
             }
+            // A bubble just tapped: its customer's dialog may be on its way (that takes
+            // `tapped_bubble`), no other is tapped meanwhile. Still there after, no dialog: see
+            // `BUBBLE_ANSWER`.
+            if let Some((p, t)) = self.tapped_bubble {
+                if now.saturating_duration_since(t) < BUBBLE_ANSWER {
+                    return Action::Wait("Waiting for the customer's dialog".into());
+                }
+                if !self.bubble_missed && waiting.iter().any(|b| same_bubble(b.center, p)) {
+                    self.bubble_missed = true;
+                    self.missed_bubble(p, now);
+                }
+            }
             let mut customers: Vec<&Bubble> = waiting
                 .into_iter()
                 .filter(|b| !self.cooling(b.center, now) && self.maybe_customer(b))
@@ -5079,6 +5253,7 @@ impl Brain {
             if let Some(b) = customers.first() {
                 self.text_since = None;
                 self.tapped_bubble = Some((b.center, now));
+                self.bubble_missed = false;
                 return click(b.center, "Serving a customer", Intent::Customer);
             }
 
@@ -6666,6 +6841,7 @@ impl Brain {
             tabs_seen,
             skipped: false,
             view: None,
+            view_was: None,
             tapping: None,
             tapped: None,
             tries: Vec::new(),
@@ -6723,6 +6899,7 @@ impl Brain {
         }
         trip.tries[i].1 += 1;
         trip.nav_at = Some((key, at));
+        trip.view_was = trip.view;
         Nav::Click {
             first: trip.tries[i].1 == 1,
         }
@@ -6828,6 +7005,13 @@ impl Brain {
             trip.in_menu = true;
             // The Craft press opened the menu: the trip's own click.
             self.forgive_trip_click();
+        }
+        // Still coming in: its tab bar reads before its X and its kinds do, and a tap then lands
+        // on a menu still moving (held back, and its spot left alone a second: live, every
+        // trip). Wait for its X (not for ever: see `CRAFT_MENU_GRACE`).
+        if r.button(Button::Close).is_none() && now.duration_since(trip.since) < CRAFT_MENU_GRACE {
+            self.crafting = Some(trip);
+            return Some(Action::Wait("Opening the crafting menu...".into()));
         }
         if trip.close.is_none() {
             trip.close = r.button(Button::Close);
