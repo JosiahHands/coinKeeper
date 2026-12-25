@@ -1046,6 +1046,14 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                     || (p.intent == Intent::StartCraft && thumb.message_shown(&p.before))
             };
             if greyed || reacted {
+                // (The next customer's dialog can take this one's place without a frame in
+                // between: its lock starts now.)
+                if matches!(
+                    p.intent,
+                    Intent::Sell | Intent::Refuse | Intent::ConfirmRefuse | Intent::Gift
+                ) {
+                    dialog_opened = seen_at;
+                }
                 brain.reacted(p.work_at);
                 // A sale or collect counts only once the brain saw it go through (a popup
                 // saying no is a reaction too); see `Brain::take_done`.
@@ -1143,11 +1151,11 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
         reading.energy_pct = recent_energy(reading.energy_pct, &mut energy_seen, seen_at);
         brain.observe(&reading);
         live.offer(ctl, &frame);
-        let settled = still_looks >= 1
-            && seen_at.duration_since(ui_since) >= UI_SETTLE
-            && (!reading.selling() || seen_at.duration_since(dialog_opened) >= SALE_DIALOG_LOCK);
+        // (A dialog's lock holds however restless the screen.)
+        let locked = reading.selling() && seen_at.duration_since(dialog_opened) < SALE_DIALOG_LOCK;
+        let settled = still_looks >= 1 && seen_at.duration_since(ui_since) >= UI_SETTLE;
         let restless = moving_since.is_some_and(|t| seen_at.duration_since(t) >= MAX_UNSTABLE);
-        if !settled && !restless {
+        if (!settled && !restless) || locked {
             // Buttons just appeared or still moving (a dialog sliding in): look again before
             // acting (the live view moving meanwhile). The read took longer than a game frame,
             // so the next picture is already there: a moment only, not to spin.
@@ -1256,13 +1264,19 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                     ctl.record_screen(&frame, "trade-gold");
                 }
                 ctl.set(BotStatus::Running(why.clone()));
-                // A click on the bottom bar while it slides in waits for it to come to rest.
-                if reading.buttons.iter().any(|&(b, p)| b.on_bar() && p == at) {
-                    let rest = bar_moved + BAR_SLIDE;
+                // A click on the bottom bar while it slides in waits for it to come to rest,
+                // then looks again: only then is the button where it will be pressed. (Nothing
+                // was pressed: the step decided on is undone.)
+                let rest = bar_moved + BAR_SLIDE;
+                if Instant::now() < rest
+                    && reading.buttons.iter().any(|&(b, p)| b.on_bar() && p == at)
+                {
                     while Instant::now() < rest && !ctl.stopped() {
                         live.refresh(ctl, &mut screen);
                         std::thread::sleep(Duration::from_millis(4));
                     }
+                    brain.click_failed();
+                    continue;
                 }
                 // Click no faster than a person would, with a little randomness.
                 let mode = screen.mode();
@@ -2263,12 +2277,16 @@ impl Thumb {
         if self.cells.len() != before.cells.len() {
             return false;
         }
+        // Its text is yellow: a cell counts only if it got yellower (a message fading out, after
+        // an earlier craft, is no reaction).
+        let yellow = |[r, g, b]: [u8; 3]| i32::from(r.min(g)) - i32::from(b);
         let (rows, cols) = (7..=10, 33..=62);
         let (mut changed, mut n) = (0u32, 0u32);
         for y in rows {
             for x in cols.clone() {
                 let i = (y * Self::W + x) as usize;
-                changed += Self::differs(self.cells[i], before.cells[i]) as u32;
+                let (now, was) = (self.cells[i], before.cells[i]);
+                changed += (Self::differs(now, was) && yellow(now) > yellow(was) + 12) as u32;
                 n += 1;
             }
         }
@@ -7659,6 +7677,15 @@ pub mod vision {
             debug_assert!(x0 + cols + t.w - 1 <= self.w && y0 + rows + t.h - 1 <= self.h);
             let w = self.w;
             let sq: &[Vec<f32>] = if t.masked { self.sq() } else { &[] };
+            // (The kernel's loads rely on these: every point's channel is there, as long as
+            // the plane.)
+            let len = w * self.h;
+            assert!(
+                self.ch.iter().chain(sq).all(|c| c.len() >= len)
+                    && t.pts
+                        .iter()
+                        .all(|p| p.0 < self.ch.len() && (!t.masked || p.0 < sq.len()))
+            );
             let k = Kernel {
                 ch: &self.ch,
                 sq,

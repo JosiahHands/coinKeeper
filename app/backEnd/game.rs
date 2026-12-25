@@ -1291,52 +1291,44 @@ pub mod screen {
                 // dropped); press and release must be handled in different frames; and the
                 // game reads the cursor in the frame update that follows each message pump.
                 //
-                // Tell the game it's active, and line up with its message pump (once per frame)
-                // while the last look before pressing is read (the wait can be long; the look
-                // takes tens of ms, about the frame the activation needs anyway): right after
-                // the sync (the pump that handled the activation) the game has just started a
-                // frame, so the next pump is a full frame away. The cursor is lent shortly
-                // before it, which keeps the loan short. The frame's length comes from the last
+                // Tell the game it's active, then take the last look before pressing (the wait
+                // can be long) while it handles that; then line up with its message pump (once
+                // per frame): right after the sync the game has just started a frame, so the
+                // next pump is a full frame away, and the activation was handled by then (it
+                // was queued before the sync). The cursor is lent shortly before that next
+                // pump, which keeps the loan short. The frame's length comes from the last
                 // click; the first click measures it with a second sync.
-                //
-                // Meanwhile, out of the user's sight: a stand-in shows their cursor where it
-                // rests while the real one is lent (dropped after the loan, so the cursor is back
-                // first). Putting it up waits for the screen (tens of ms), so it goes up during
-                // the look too.
                 game.notify(WM_ACTIVATE, WA_ACTIVE as usize, 0)?;
-                let handle = self.hwnd;
-                let (synced, looked, _veil) = std::thread::scope(|s| {
-                    let sync = s.spawn(move || {
-                        Game(HWND(handle as *mut _))
-                            .next_frame(SLOW_FRAME)
-                            .map(|()| Instant::now())
-                    });
-                    let veil = s.spawn(move || Veil::put(target));
-                    let looked = guard.confirm(|| self.capture());
-                    let synced = sync
-                        .join()
-                        .unwrap_or_else(|_| Err("Couldn't line up with Shop Titans.".into()));
-                    (synced, looked, veil.join().ok().flatten())
-                });
-                let lined_up = looked
-                    .and(synced)
-                    .and_then(|pumped| match self.click_frame {
-                        Some(f) => Ok((f, pumped)),
+                if let Err(e) = guard.confirm(|| self.capture()) {
+                    deactivate();
+                    return Err(e);
+                }
+                // Out of the user's sight: a stand-in shows their cursor where it rests while
+                // the real one is lent (dropped after the loan, so the cursor is back first).
+                // Putting it up waits for the screen: asked for now, it goes up while the click
+                // lines up.
+                let veil = Veil::start(target);
+                let lined_up = game
+                    .next_frame(SLOW_FRAME)
+                    .and_then(|()| match self.click_frame {
+                        Some(f) => Ok(f),
                         None => {
                             let start = Instant::now();
-                            game.next_frame(SLOW_FRAME)
-                                .map(|()| (start.elapsed(), Instant::now()))
+                            game.next_frame(SLOW_FRAME).map(|()| start.elapsed())
                         }
                     });
-                let (frame, mut pumped) = match lined_up {
-                    Ok((f, at)) => (f.clamp(CLICK_FRAME_MIN, CLICK_FRAME_MAX), at),
+                let mut pumped = Instant::now();
+                let frame = match lined_up {
+                    Ok(f) => f.clamp(CLICK_FRAME_MIN, CLICK_FRAME_MAX),
                     Err(e) => {
+                        drop(veil);
                         deactivate();
                         return Err(e);
                     }
                 };
+                let _veil = veil.and_then(PendingVeil::finish);
                 let wait = frame.saturating_sub(Duration::from_millis(5));
-                // A look that took past the next pump: line up again.
+                // The stand-in took past the next pump: line up again.
                 if pumped.elapsed() >= wait {
                     if let Err(e) = game.next_frame(SLOW_FRAME) {
                         deactivate();
@@ -1377,8 +1369,10 @@ pub mod screen {
                 // next frame) and the update has read the cursor.
                 // The user's mouse is held while the cursor is lent: if the game stalls, give
                 // up on this click rather than make them wait.
+                // (Not under 100 ms: the frame is the last click's, and the game can have slowed
+                // down since; a press given up on too soon would go in with its release.)
                 let in_loan =
-                    (frame * 3).clamp(Duration::from_millis(50), Duration::from_millis(150));
+                    (frame * 3).clamp(Duration::from_millis(100), Duration::from_millis(150));
                 let pressed = game
                     .notify(WM_MOUSEMOVE, 0, lp)
                     .and_then(|()| game.notify(WM_LBUTTONDOWN, MK_LBUTTON, lp))
@@ -2073,21 +2067,32 @@ pub mod screen {
         /// Send `msg` to the hook thread and wait (up to 2 s) until it's handled. True if both
         /// hooks are in afterwards.
         fn ask_hooks(msg: u32) -> Result<bool, String> {
+            await_hooks(post_hooks(msg)?)
+        }
+
+        /// Send `msg` to the hook thread without waiting: the request's number, for
+        /// [`await_hooks`].
+        fn post_hooks(msg: u32) -> Result<u64, String> {
             let id = hook_thread()?;
-            let (m, cv) = &HOOKS_DONE;
-            let done = lock(m);
             let want = HOOKS_ASKED.fetch_add(1, Ordering::SeqCst) + 1;
             // SAFETY: posting to our own thread, which has a message queue.
             if let Err(e) = unsafe { PostThreadMessageW(id, msg, WPARAM(want as usize), LPARAM(0)) }
             {
                 // The thread is gone: start a new one next time.
-                drop(done);
                 let mut known = lock(&HOOK_THREAD);
                 if *known == Some(id) {
                     *known = None;
                 }
                 return Err(format!("Couldn't reach the input watcher: {e}"));
             }
+            Ok(want)
+        }
+
+        /// Wait (up to 2 s) until request `want` (see [`post_hooks`]) is handled. True if both
+        /// hooks are in afterwards.
+        fn await_hooks(want: u64) -> Result<bool, String> {
+            let (m, cv) = &HOOKS_DONE;
+            let done = lock(m);
             let (done, _) = cv
                 .wait_timeout_while(done, Duration::from_secs(2), |d| d.0 < want)
                 .unwrap_or_else(|e| e.into_inner());
@@ -2138,16 +2143,35 @@ pub mod screen {
         struct Veil;
 
         impl Veil {
-            /// Put the stand-in up where the cursor is now, and the blank spot at `target`.
-            /// Waits until the stand-in is on screen and the real cursor is blank.
-            fn put(target: POINT) -> Option<Self> {
+            /// Have the stand-in put up where the cursor is now, and the blank spot at
+            /// `target`, without waiting for it (see [`PendingVeil::finish`]).
+            fn start(target: POINT) -> Option<PendingVeil> {
                 lock(&VEIL).target = target;
-                match ask_hooks(WM_VEIL_ON) {
-                    Ok(_) if lock(&VEIL).blank_seen => Some(Self),
-                    _ => {
-                        let _ = ask_hooks(WM_VEIL_OFF);
-                        None
-                    }
+                post_hooks(WM_VEIL_ON)
+                    .ok()
+                    .map(|asked| PendingVeil { asked, done: false })
+            }
+        }
+
+        /// A stand-in asked for (see [`Veil::start`]); taken down again if dropped unfinished.
+        struct PendingVeil {
+            asked: u64,
+            done: bool,
+        }
+
+        impl PendingVeil {
+            /// Wait until the stand-in is on screen and the real cursor is blank.
+            fn finish(mut self) -> Option<Veil> {
+                let up = await_hooks(self.asked).is_ok() && lock(&VEIL).blank_seen;
+                self.done = up;
+                up.then_some(Veil)
+            }
+        }
+
+        impl Drop for PendingVeil {
+            fn drop(&mut self) {
+                if !self.done {
+                    let _ = ask_hooks(WM_VEIL_OFF);
                 }
             }
         }
