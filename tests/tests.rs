@@ -10339,6 +10339,8 @@ mod live_settings {
         launches: u32,
         /// For every press, how long its screen had been showing.
         since_shown: Vec<Duration>,
+        /// For every press but the first, how long after the last one its look and it came.
+        since_press: Vec<(Duration, Duration)>,
         closes: u32,
     }
 
@@ -10361,6 +10363,8 @@ mod live_settings {
         user_idle: Mutex<Duration>,
         /// A new frame at most this often, like a real game's frame rate (zero: at once).
         frame_gap: Mutex<Duration>,
+        /// How long each press waits before its look (as for the user's mouse to be still).
+        still_wait: Mutex<Duration>,
     }
 
     #[derive(Clone)]
@@ -10383,6 +10387,7 @@ mod live_settings {
                 flicker: AtomicBool::new(false),
                 user_idle: Mutex::new(Duration::MAX),
                 frame_gap: Mutex::new(Duration::ZERO),
+                still_wait: Mutex::new(Duration::from_millis(100)),
             }))
         }
 
@@ -10435,6 +10440,7 @@ mod live_settings {
                 blank_until: None,
                 shown_at: Instant::now(),
                 last_frame: None,
+                pressed_at: None,
             })
         }
 
@@ -10459,6 +10465,7 @@ mod live_settings {
         /// When the screen showing now appeared (after the blank following a press).
         shown_at: Instant,
         last_frame: Option<Instant>,
+        pressed_at: Option<Instant>,
     }
 
     impl GameWindow for FakeWindow {
@@ -10523,13 +10530,14 @@ mod live_settings {
         ) -> Result<(), String> {
             // Like Background mode waiting for the user's mouse to be still: a moment in which
             // the click can still be called off.
-            let until = Instant::now() + Duration::from_millis(100);
+            let until = Instant::now() + *self.fake.still_wait.lock().unwrap();
             while Instant::now() < until {
                 if cancel() {
                     return Err(screen::CLICK_CANCELLED_ERR.into());
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
+            let looked = Instant::now();
             let fresh = self.capture()?;
             if !still_valid(&fresh, &mut || {}) {
                 return Err(screen::CLICK_STALE_ERR.into());
@@ -10543,6 +10551,10 @@ mod live_settings {
             let mut seen = fake.seen.lock().unwrap();
             seen.clicks.push(self.mode);
             seen.since_shown.push(shown);
+            let now = Instant::now();
+            if let Some(last) = self.pressed_at.replace(now) {
+                seen.since_press.push((looked - last, now - last));
+            }
             drop(seen);
             fake.shown.fetch_add(1, Ordering::SeqCst);
             self.blank_until = Some(Instant::now() + Duration::from_millis(300));
@@ -10798,6 +10810,39 @@ mod live_settings {
             assert!(
                 shown >= Duration::from_millis(340),
                 "pressed after {shown:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_last_look_runs_within_the_click_delay() {
+        // The look right before a press doesn't come on top of the click delay; the press
+        // itself still waits for all of it.
+        let fake = FakeGame::showing("sell_1280x673");
+        *fake.0.still_wait.lock().unwrap() = Duration::ZERO;
+        // (Pictures at a game's pace, not as fast as the bot asks: less work for the machine.)
+        *fake.0.frame_gap.lock().unwrap() = Duration::from_millis(16);
+        let delay = Duration::from_millis(1000);
+        let bot = Bot::start_with(
+            Settings {
+                click_delay_ms: 1000,
+                ..quick()
+            },
+            fake.clone(),
+        );
+        // (Any one of them: a busy CI machine can be late for a look now and then.)
+        wait_for("a look within the delay", || {
+            fake.seen()
+                .since_press
+                .iter()
+                .any(|&(look, _)| look < delay)
+        });
+        bot.stop();
+        for (look, press) in fake.seen().since_press {
+            assert!(press >= delay, "pressed {press:?} after the last press");
+            assert!(
+                look + coinkeeper::bot::PRESS_LOOK >= delay,
+                "looked at {look:?}"
             );
         }
     }
