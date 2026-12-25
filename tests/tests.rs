@@ -2164,6 +2164,39 @@ mod bot {
         assert!(why.contains("shop"), "{why}");
     }
 
+    #[test]
+    fn one_press_leaves_the_city() {
+        // Live (28 of 34 returns): the city moving passed for a reaction to Shop within
+        // milliseconds, Shop still showing, and it was pressed again 234 to 490 ms later.
+        let mut city = read("city_958x1000.png");
+        city.buttons
+            .retain(|(b, _)| matches!(b, Button::Shop | Button::Market));
+        let mut brain = brain_with(Settings::default(), BASIC);
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut sent = 0;
+        // Twice over: a press that really did nothing is made again, a second later.
+        for _ in 0..2 {
+            let (at, why) = clicked(brain.decide(&city, ms(sent)));
+            assert!(why.contains("shop"), "{why}");
+            brain.clicked(at, ms(sent));
+            brain.reacted(at);
+            for n in [5, 250, 500, 990] {
+                let a = brain.decide(&city, ms(sent + n));
+                assert!(matches!(a, Action::Wait(_)), "{n} ms: {a:?}");
+            }
+            sent += 1_000;
+        }
+        // The shop itself waits for nothing.
+        let shop = read("shop_958x1000.png");
+        let mut brain = real_brain(Settings::default());
+        let (at, _) = clicked(brain.decide(&city, t0));
+        brain.clicked(at, t0);
+        brain.reacted(at);
+        let (_, why) = clicked(brain.decide(&shop, ms(300)));
+        assert!(why.contains("customer"), "{why}");
+    }
+
     /// A brain that knows exactly what the shipped templates can see.
     fn real_brain(settings: Settings) -> Brain {
         Brain::new(settings, |b| Library::get().knows(b))

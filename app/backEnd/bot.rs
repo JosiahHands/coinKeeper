@@ -2656,6 +2656,11 @@ const READ_RETRY: Duration = Duration::from_millis(1500);
 /// A click held back right before it was sent (the target moved away, a popup slid over it):
 /// leave that spot alone this long, enough for the screen to settle.
 const HELD_COOLDOWN: Duration = Duration::from_secs(1);
+/// The city's Shop, pressed, is pressed again only if the city still shows this long after
+/// (live, the city moving passed for a reaction within milliseconds with Shop still showing,
+/// and 28 of 34 returns pressed it twice; where the second press never went in, Shop was gone
+/// 230 to 290 ms after the first, and it was within 500 ms every time).
+const SHOP_RETRY: Duration = Duration::from_secs(1);
 /// Advance a tutorial text box that has no arrow after it has sat this long.
 const TEXT_ADVANCE_AFTER: Duration = Duration::from_secs(2);
 /// A customer dialog without Sell (the item is out of stock; it offers Restock instead) is
@@ -3395,6 +3400,8 @@ struct Try {
     /// The build it pays for (an `Upgrade`, `Expand` or `BuySlot` click): its gold counts as
     /// spent once it went through.
     spend: Option<Spend>,
+    /// The city's Shop, back to the shop (see [`SHOP_RETRY`]).
+    to_shop: bool,
 }
 
 impl Try {
@@ -4312,8 +4319,16 @@ impl Brain {
     /// away (e.g. Sell for the next customer, the next line of a dialog). A click meant to get
     /// something done is judged by the next screen ([`Brain::decide`]).
     pub fn reacted(&mut self, at: (u32, u32)) {
-        self.recent.retain(|&(p, _)| p != at);
-        let Some(d) = self.decided.take().filter(|d| d.at == at) else {
+        let decided = self.decided.take().filter(|d| d.at == at);
+        if decided.is_some_and(|d| d.to_shop) {
+            // (Its spot cools for [`SHOP_RETRY`] from the press.)
+            for (_, t) in self.recent.iter_mut().filter(|(p, _)| *p == at) {
+                *t = t.checked_sub(CLICK_COOLDOWN - SHOP_RETRY).unwrap_or(*t);
+            }
+        } else {
+            self.recent.retain(|&(p, _)| p != at);
+        }
+        let Some(d) = decided else {
             return;
         };
         // What may bring items into stock (see `NothingSpare`). A finished trade that isn't
@@ -5047,6 +5062,7 @@ impl Brain {
                     _ => None,
                 },
                 spend: self.spending,
+                to_shop: r.button(Button::Shop) == Some(at),
             }),
             Action::Wait(_) => None,
         };
