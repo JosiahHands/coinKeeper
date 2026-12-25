@@ -1415,7 +1415,7 @@ mod bot {
         self, Bubble, BubbleKind, Button, Canvas, Dir, Image, Library, OfferForm, OfferStep,
         Reading, Rect, parse_amount, parse_energy, work_size,
     };
-    use coinkeeper::bot::{Action, Brain, Intent, Rng, Thumb, to_window};
+    use coinkeeper::bot::{Action, Brain, Intent, Repriced, Rng, Thumb, to_window};
     use coinkeeper::game::screen::Frame;
     use coinkeeper::types::{Furniture, Settings};
     use std::collections::HashMap;
@@ -4012,6 +4012,83 @@ mod bot {
         // Turned away 300 ms after their dialog first showed without Sell.
         let (at, why) = clicked(b.decide(&next, t0 + Duration::from_millis(400)));
         assert_eq!(at, (300, 450), "{why}");
+    }
+
+    #[test]
+    fn a_dialog_without_sell_counts_from_its_first_look() {
+        // Live: the 300 ms a dialog must show without Sell were counted only once it could be
+        // pressed (380 ms after it opened), one wait after the other.
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let mut with_sell = sell_dialog(Some(50));
+        with_sell.buttons = vec![(Button::Sell, (480, 450)), (Button::Refuse, (300, 450))];
+        let mut without = with_sell.clone();
+        without.buttons.remove(0);
+        // The looks while it opens, then the first one decided on.
+        let decide = |looks: &[(u64, &Reading)]| {
+            let mut b = brain_with(settings(80), ALL);
+            for &(ms, r) in looks {
+                b.observe(r);
+                b.watch_unsold(r, at(ms));
+            }
+            b.decide(&without, at(looks.last().unwrap().0))
+        };
+        let (spot, why) = clicked(decide(&[(0, &without), (200, &without), (390, &without)]));
+        assert_eq!(spot, (300, 450), "{why}");
+        // Sell showing on a look, or the dialog gone, starts the count over.
+        for r in [&with_sell, &Reading::default()] {
+            assert!(matches!(
+                decide(&[(0, &without), (200, r), (230, &without), (390, &without)]),
+                Action::Wait(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_new_price_is_in_once_both_price_buttons_greyed_out() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let lit = sell_dialog(Some(90));
+        let without = |gone: &[Button]| {
+            let mut r = lit.clone();
+            r.buttons.retain(|(b, _)| !gone.contains(b));
+            r
+        };
+        let one = without(&[Button::Surcharge]);
+        let both = without(&[Button::Surcharge, Button::Discount]);
+        let pressed = |intent, on: &Reading| {
+            let mut p = Repriced::default();
+            p.look(None, on, at(0));
+            p.pressed(intent, on);
+            p
+        };
+        // The pressed one drops out of a look, comes back, then both go: only that is it, and
+        // at once.
+        let mut p = pressed(Intent::Surcharge, &lit);
+        let mut before = &lit;
+        for (ms, r, settled) in [
+            (150, &lit, false),
+            (180, &one, false),
+            (210, &lit, false),
+            (240, &both, true),
+        ] {
+            p.look(Some(before), r, at(ms));
+            assert_eq!(p.settled(r, at(ms)), settled, "{ms} ms");
+            before = r;
+        }
+        // Sell itself moving waits for it to hold still.
+        let mut moved = both.clone();
+        moved.buttons[0].1.1 += 9;
+        p.look(Some(&both), &moved, at(270));
+        assert!(!p.settled(&moved, at(270)));
+        assert!(p.settled(&moved, at(350)));
+        // Neither showing says nothing with no price pressed (the dialog may still be opening,
+        // its price buttons yet to come), nor when only one was offered to begin with.
+        for (intent, on) in [(Intent::Customer, &lit), (Intent::Surcharge, &one)] {
+            let mut p = pressed(intent, on);
+            p.look(Some(on), &both, at(240));
+            assert!(!p.settled(&both, at(240)), "{intent:?}");
+        }
     }
 
     #[test]
@@ -10339,6 +10416,8 @@ mod live_settings {
         launches: u32,
         /// For every press, how long its screen had been showing.
         since_shown: Vec<Duration>,
+        /// ...and how many looks at it the bot loop took (Idle mode only).
+        looks: Vec<u32>,
         closes: u32,
     }
 
@@ -10361,6 +10440,8 @@ mod live_settings {
         user_idle: Mutex<Duration>,
         /// A new frame at most this often, like a real game's frame rate (zero: at once).
         frame_gap: Mutex<Duration>,
+        /// How long the screen is black after a press.
+        blank: Mutex<Duration>,
     }
 
     #[derive(Clone)]
@@ -10383,6 +10464,7 @@ mod live_settings {
                 flicker: AtomicBool::new(false),
                 user_idle: Mutex::new(Duration::MAX),
                 frame_gap: Mutex::new(Duration::ZERO),
+                blank: Mutex::new(Duration::from_millis(300)),
             }))
         }
 
@@ -10435,6 +10517,7 @@ mod live_settings {
                 blank_until: None,
                 shown_at: Instant::now(),
                 last_frame: None,
+                looks: Default::default(),
             })
         }
 
@@ -10459,6 +10542,9 @@ mod live_settings {
         /// When the screen showing now appeared (after the blank following a press).
         shown_at: Instant,
         last_frame: Option<Instant>,
+        /// Looks since the last press: in Idle mode the bot loop asks once each whether the user
+        /// is there (frames don't tell: the live view takes some of its own).
+        looks: std::cell::Cell<u32>,
     }
 
     impl GameWindow for FakeWindow {
@@ -10510,6 +10596,7 @@ mod live_settings {
         }
 
         fn user_idle_for(&self) -> Duration {
+            self.looks.set(self.looks.get() + 1);
             *self.fake.user_idle.lock().unwrap()
         }
 
@@ -10543,10 +10630,11 @@ mod live_settings {
             let mut seen = fake.seen.lock().unwrap();
             seen.clicks.push(self.mode);
             seen.since_shown.push(shown);
+            seen.looks.push(self.looks.take());
             drop(seen);
             fake.shown.fetch_add(1, Ordering::SeqCst);
-            self.blank_until = Some(Instant::now() + Duration::from_millis(300));
-            self.shown_at = Instant::now() + Duration::from_millis(300);
+            self.shown_at = Instant::now() + *fake.blank.lock().unwrap();
+            self.blank_until = Some(self.shown_at);
             Ok(())
         }
     }
@@ -10800,6 +10888,34 @@ mod live_settings {
                 "pressed after {shown:?}"
             );
         }
+    }
+
+    #[test]
+    fn sells_at_the_new_price_without_waiting_for_the_greyed_price_buttons() {
+        // Discount greys out both price buttons, Sell where it was: pressed from the first look
+        // at that, not after another for the buttons to hold still. (Looks, not time: a busy
+        // machine reads too slowly to tell 80 ms.)
+        let fake = FakeGame::script(&[
+            "sell_1280x673",
+            "sell_discounted_1280x673",
+            "craft_running_1280x673",
+        ]);
+        *fake.0.blank.lock().unwrap() = Duration::ZERO;
+        let bot = Bot::start_with(
+            Settings {
+                mode: PlayMode::Idle,
+                surcharge_at_energy_pct: 0,
+                discount_below_energy_pct: 50,
+                ..quick()
+            },
+            fake.clone(),
+        );
+        wait_for("two sales", || bot.stats().customers_served >= 2);
+        // (Presses go Discount, Sell, a tap in the shop.)
+        let looks = fake.seen().looks;
+        assert_eq!((looks[1], looks[4]), (1, 1), "{looks:?}");
+        assert!(bot.stats().discounted >= 2, "{:?}", bot.log());
+        bot.stop();
     }
 
     #[test]

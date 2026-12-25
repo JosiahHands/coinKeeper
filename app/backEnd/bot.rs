@@ -722,6 +722,45 @@ const UI_SETTLE: Duration = Duration::from_millis(80);
 /// some 450 ms after, none in 33 did). Its buttons changing once it is open (a price button
 /// greying out) don't start this over.
 const SALE_DIALOG_LOCK: Duration = Duration::from_millis(380);
+/// Surcharge or Discount pressed on a customer's dialog that offered both: once both have greyed
+/// out the new price is in, and Sell, which never moved, needn't wait [`UI_SETTLE`] for them
+/// (measured live: that held back Sell some 90 ms after 400 of 401 such presses). One of them
+/// gone alone is no sign of it: the one pressed drops out of a look and comes back before both
+/// go. Once both had gone neither came back (740 presses).
+#[derive(Default)]
+pub struct Repriced {
+    pressed: bool,
+    /// Since when the rest of the dialog (all but those two) has held still.
+    still_since: Option<Instant>,
+}
+
+impl Repriced {
+    /// `intent` was pressed on the screen read as `r`.
+    pub fn pressed(&mut self, intent: Intent, r: &Reading) {
+        self.pressed = matches!(intent, Intent::Surcharge | Intent::Discount)
+            && r.button(Button::Surcharge).is_some()
+            && r.button(Button::Discount).is_some();
+    }
+
+    /// The screen, read as `before` on the look before, read as `r` at `now`.
+    pub fn look(&mut self, before: Option<&Reading>, r: &Reading, now: Instant) {
+        if self.still_since.is_none() || !before.is_some_and(|b| b.same_but_prices(r)) {
+            self.still_since = Some(now);
+        }
+    }
+
+    /// The new price is in, and Sell (on `r`, the last look) may be pressed.
+    pub fn settled(&self, r: &Reading, now: Instant) -> bool {
+        self.pressed
+            && r.button(Button::Sell).is_some()
+            && r.button(Button::Surcharge).is_none()
+            && r.button(Button::Discount).is_none()
+            && self
+                .still_since
+                .is_some_and(|t| now.duration_since(t) >= UI_SETTLE)
+    }
+}
+
 /// The shop's bottom bar slides back in when a dialog or menu closes (measured live: some
 /// 260 ms): a click on it waits until this long after it began to move. Clicks elsewhere
 /// don't wait for it.
@@ -820,6 +859,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
     let mut still_looks = 0u32;
     // When a customer's dialog last opened (see `SALE_DIALOG_LOCK`).
     let mut dialog_opened = Instant::now();
+    let mut repriced = Repriced::default();
     // When the bottom bar last began to move (see `BAR_SLIDE`).
     let mut bar_moved = Instant::now();
     let mut bar_still = true;
@@ -1184,6 +1224,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                 bar_moved = seen_at;
             }
             bar_still = bar;
+            repriced.look(last.as_ref().map(|(_, r)| r), &reading, seen_at);
             if stable {
                 still_looks += 1;
             } else {
@@ -1204,10 +1245,12 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
         // moment ago, so a sale isn't priced as if energy were unknown.
         reading.energy_pct = recent_energy(reading.energy_pct, &mut energy_seen, seen_at);
         brain.observe(&reading);
+        brain.watch_unsold(&reading, seen_at);
         live.offer(ctl, &frame);
         // (A dialog's lock holds however restless the screen.)
         let locked = reading.selling() && seen_at.duration_since(dialog_opened) < SALE_DIALOG_LOCK;
-        let settled = still_looks >= 1 && seen_at.duration_since(ui_since) >= UI_SETTLE;
+        let settled = (still_looks >= 1 && seen_at.duration_since(ui_since) >= UI_SETTLE)
+            || repriced.settled(&reading, seen_at);
         let restless = moving_since.is_some_and(|t| seen_at.duration_since(t) >= MAX_UNSTABLE);
         if (!settled && !restless) || locked {
             // Buttons just appeared or still moving (a dialog sliding in): look again before
@@ -1387,6 +1430,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                     Ok(()) => {
                         let now = Instant::now();
                         brain.clicked(at, now);
+                        repriced.pressed(intent, &reading);
                         // (A buy's charge is saved at once: a stop right after keeps it.)
                         if brain.take_trades_changed()
                             && let Some(dir) = &ctl.shared.record
@@ -2618,9 +2662,11 @@ const HELD_COOLDOWN: Duration = Duration::from_secs(1);
 /// Advance a tutorial text box that has no arrow after it has sat this long.
 const TEXT_ADVANCE_AFTER: Duration = Duration::from_secs(2);
 /// A customer dialog without Sell (the item is out of stock; it offers Restock instead) is
-/// refused once it has shown this long (on screens already settled: see `UI_SETTLE`), so a
-/// Sell that misread on one look isn't taken for none: half a dozen looks or more. (Measured
-/// live: of 105 such dialogs waited on, none ever showed Sell.)
+/// refused once it has shown this long, on every look, so a Sell that misread on one look isn't
+/// taken for none: half a dozen looks or more. Counted from its first look, also those before
+/// the screen settled (see [`Brain::watch_unsold`]). (Measured live: of 105 such dialogs waited
+/// on, none ever showed Sell; one that slid in after Refuse showed within 135 ms, 77 of 79
+/// within 41 ms.)
 const REFUSE_AFTER: Duration = Duration::from_millis(300);
 /// A Sell pressed, then its customer's dialog (or the next one's, in its place) showing Refuse
 /// without Sell this long, on every look: that is the next customer's, the sale gone through.
@@ -4278,6 +4324,21 @@ impl Brain {
             if let Some(a) = &mut self.attempt {
                 a.unsold = None;
             }
+        }
+    }
+
+    /// A customer's dialog without Sell counts towards [`REFUSE_AFTER`] from its first look, while
+    /// it opens too: waiting out [`SALE_DIALOG_LOCK`] first and only then counting turned them
+    /// away some 740 ms after it opened (measured live), not 400. (`r`: every screen read. A
+    /// sale still being judged has its own count: see [`UNSOLD_FOR`].)
+    pub fn watch_unsold(&mut self, r: &Reading, now: Instant) {
+        if !r.selling() {
+            self.no_sell_since = None;
+        } else if self.attempt.is_none()
+            && r.button(Button::Sell).is_none()
+            && r.button(Button::Accept).is_none()
+        {
+            self.no_sell_since.get_or_insert(now);
         }
     }
 
@@ -9082,6 +9143,14 @@ pub mod vision {
         /// The shop's bottom bar where it was in `other` (see [`Button::on_bar`]).
         pub fn same_bar(&self, other: &Reading) -> bool {
             self.same_buttons(other, Button::on_bar)
+        }
+
+        /// The same as in `other`, as [`Reading::same_ui`] has it, but for Surcharge and Discount
+        /// (see [`super::Repriced`]).
+        pub fn same_but_prices(&self, other: &Reading) -> bool {
+            self.same_buttons(other, |b| {
+                !b.floats() && !b.on_bar() && !matches!(b, Button::Surcharge | Button::Discount)
+            })
         }
 
         /// The buttons `which` picks the same, in the same places (within 2 px), as `other`'s.
