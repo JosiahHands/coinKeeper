@@ -5109,43 +5109,6 @@ mod bot {
     }
 
     #[test]
-    fn a_recentring_whose_first_click_was_not_sent_has_not_begun() {
-        // Live, 7 times: Design's click dropped for the bar sliding in, a finished upgrade's
-        // "COMPLETE" tapped next, which opens design mode, and there 3 s waited for Design.
-        let t0 = Instant::now();
-        let s = |n: u64| t0 + Duration::from_secs(n);
-        let quiet = build_shop(30_000_000);
-        let design = Reading {
-            size: (600, 338),
-            buttons: vec![
-                (Button::EditShop, (566, 313)),
-                (Button::DesignDone, (301, 304)),
-            ],
-            ..Reading::default()
-        };
-        let mut b = build_brain(no_build());
-        // The shop read every 5 s until a re-centring is wanted: when.
-        let next = |b: &mut Brain, from: u64| {
-            (from..from + 2_000)
-                .step_by(5)
-                .find(|&n| recenters(&b.decide(&quiet, s(n))))
-        };
-        assert_eq!(next(&mut b, 0), Some(180));
-        b.click_failed();
-        let (at, why) = clicked(b.decide(&design, s(181)));
-        assert_eq!(at, (301, 304), "{why}");
-        b.clicked(at, s(181));
-        b.reacted(at);
-        // Still due, back in the shop; and the wait for the next is doubled once, not twice.
-        let a = b.decide(&quiet, s(182));
-        assert!(recenters(&a), "{a:?}");
-        let (at, _) = clicked(a);
-        b.clicked(at, s(182));
-        finish_recentre(&mut b, s(182));
-        assert_eq!(next(&mut b, 192), Some(182 + 360));
-    }
-
-    #[test]
     fn a_crafting_card_that_did_not_react_is_tapped_again_but_never_past_the_free_slots() {
         // Live: a card tap that did nothing was waited on for 5.2 s before the next.
         let t0 = Instant::now();
@@ -9673,6 +9636,14 @@ missing_requirements_960x540 1.6 |
         let a = b.decide(&design_mode(), ms(3_500));
         assert!(recenters(&a), "{a:?}");
         assert_eq!(clicked(a).0, (566, 313));
+        // Still the shop: Design again at once.
+        let mut b = back_from_city(no_build(), t0);
+        let shop = build_shop(30_000_000);
+        assert!(recenters(&b.decide(&shop, ms(3_000))));
+        b.click_failed();
+        let a = b.decide(&shop, ms(3_500));
+        assert!(recenters(&a), "{a:?}");
+        assert_eq!(Some(clicked(a).0), shop.button(Button::Design));
     }
 
     #[test]
