@@ -698,18 +698,33 @@ const REACT_TIMEOUT: Duration = Duration::from_millis(700);
 const QUICK_REACT_MIN: Duration = Duration::from_millis(400);
 const QUICK_REACT_MARGIN: Duration = Duration::from_millis(100);
 const QUICK_KEPT: usize = 16;
+/// ...never sooner than this for a kind of the crafting menu known to work ([`Brain::knows_kind`]),
+/// where a tap too many does no harm (it is selected already). Measured live, runs 20 to 26: of
+/// 1,338 menu taps answered, all but two within 250 ms; an ignored one was waited on for 400 ms,
+/// and one ignored twice in a row for 700 ms more.
+const KNOWN_REACT_MIN: Duration = Duration::from_millis(200);
 
-/// How long the game has to react to `p`, after the prompt answers `recent` (see
-/// [`QUICK_REACT_MIN`]).
+/// How long the game has to react to `p`, after the prompt answers `recent`.
 fn react_timeout(p: &Pending, recent: &std::collections::VecDeque<Duration>) -> Duration {
     if p.quick() {
-        let mut slow: Vec<_> = recent.iter().copied().collect();
-        slow.sort_unstable();
-        let slowest = slow.iter().rev().nth(1).or(slow.last()).copied();
-        (slowest.unwrap_or_default() * 2 + QUICK_REACT_MARGIN).clamp(QUICK_REACT_MIN, REACT_TIMEOUT)
+        quick_timeout(p.known, recent)
     } else {
         REACT_TIMEOUT
     }
+}
+
+/// How long the game has to answer a tap it answers at once or not at all, after the prompt
+/// answers `recent` (see [`QUICK_REACT_MIN`]; `known`: see [`KNOWN_REACT_MIN`]).
+pub fn quick_timeout(known: bool, recent: &std::collections::VecDeque<Duration>) -> Duration {
+    let mut slow: Vec<_> = recent.iter().copied().collect();
+    slow.sort_unstable();
+    let slowest = slow.iter().rev().nth(1).or(slow.last()).copied();
+    let least = if known {
+        KNOWN_REACT_MIN
+    } else {
+        QUICK_REACT_MIN
+    };
+    (slowest.unwrap_or_default() * 2 + QUICK_REACT_MARGIN).clamp(least, REACT_TIMEOUT)
 }
 /// After a click Windows refused (not the user being busy), wait this long before the next.
 const CLICK_RETRY: Duration = Duration::from_secs(1);
@@ -801,6 +816,8 @@ struct Pending {
     /// ...a second tap on a kind that didn't react to the first: given all of
     /// [`REACT_TIMEOUT`], since no answer to it locks the kind.
     retry: bool,
+    /// ...on a kind known to work (see [`KNOWN_REACT_MIN`]).
+    known: bool,
     /// ...on a kind not selected yet (the size of the work space it was read in): also judged by
     /// the box that selects it (see [`kind_selected`]).
     kind: Option<(u32, u32)>,
@@ -1447,6 +1464,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                             why,
                             cards: brain.judges_by_cards(at),
                             retry: brain.retries_kind(at),
+                            known: brain.knows_kind(at),
                             kind: (reading.craft_kinds.contains(&at)
                                 && !kind_selected(&frame, reading.size, at))
                             .then_some(reading.size),
@@ -2342,6 +2360,13 @@ const CARDS_CHANGED: f32 = 0.12;
 /// far down; its next line changes this share of it (measured live: 8.5% for one line to two).
 const DIALOG_BOX_FROM: f32 = 0.75;
 const LINE_CHANGED: f32 = 0.04;
+/// ...or, in a box this much of which is cream, at least this many cells of it turn from cream to
+/// dark text or back (its "more" marker, blinking, is neither). The game types a line out letter
+/// by letter: a tap finishes the line, the next one moves on. (Measured live, runs 20 to 26: all
+/// 27 such taps taken for no reaction had been taken by the game, a short line changing only 1 to
+/// 3% of the box; each cost 0.7 s, and most 1.5 s more before the next tap.)
+const LINE_BOX_CREAM: f32 = 1.0 / 3.0;
+const LINE_CELLS: usize = 3;
 
 /// A tiny picture of a frame (a grid of sampled pixels), for telling whether and where the
 /// screen changed without reading it.
@@ -2454,7 +2479,29 @@ impl Thumb {
     /// text away from it: [`Thumb::reacted`] missed it (live: the next line showing, and the
     /// bot waited 6 s to tap again).
     pub fn line_changed(&self, before: &Thumb, at: (f32, f32)) -> bool {
-        self.reacted(before, at) || self.change_below(before, DIALOG_BOX_FROM) >= LINE_CHANGED
+        self.reacted(before, at)
+            || self.change_below(before, DIALOG_BOX_FROM) >= LINE_CHANGED
+            || self.text_changed(before)
+    }
+
+    /// Did letters appear in, or go from, a dialog's cream text box (see [`LINE_CELLS`])?
+    fn text_changed(&self, before: &Thumb) -> bool {
+        if self.cells.len() != before.cells.len() {
+            return false;
+        }
+        let cream = |c: &[u8; 3]| vision::is_box_cream(*c);
+        let ink = |c: &[u8; 3]| c.iter().all(|&v| v < 120);
+        let start = (DIALOG_BOX_FROM * Self::H as f32) as usize * Self::W as usize;
+        let (now, was) = (&self.cells[start..], &before.cells[start..]);
+        let boxed = |cells: &[[u8; 3]]| {
+            cells.iter().filter(|c| cream(c)).count() as f32 >= LINE_BOX_CREAM * cells.len() as f32
+        };
+        let flipped = now
+            .iter()
+            .zip(was)
+            .filter(|(a, b)| cream(a) && ink(b) || ink(a) && cream(b))
+            .count();
+        boxed(now) && boxed(was) && flipped >= LINE_CELLS
     }
 }
 
@@ -2674,8 +2721,9 @@ pub const DISCOUNT_BELOW_PCT: u8 = 10;
 /// Don't click the same spot again for this long unless the game reacted to the last click
 /// there (see [`Brain::reacted`]).
 const CLICK_COOLDOWN: Duration = Duration::from_secs(6);
-/// ...but a tap to read on ([`Intent::Read`]) that did nothing is tried again this soon (live:
-/// a dialog sliding in at the start ignored the first tap, then sat there 6 s).
+/// ...but a tap to read on ([`Intent::Read`]) that did nothing is tried again at once (it may
+/// have finished a line all but typed out, see [`LINE_CELLS`]), and after that this soon (live: a
+/// dialog sliding in at the start ignored the first tap, then sat there 6 s).
 const READ_RETRY: Duration = Duration::from_millis(1500);
 /// A click held back right before it was sent (the target moved away, a popup slid over it):
 /// leave that spot alone this long, enough for the screen to settle.
@@ -2881,6 +2929,10 @@ const CRAFT_MENU_GRACE: Duration = Duration::from_secs(3);
 /// Clicks on one tab or kind of the crafting menu (held back, or no reaction) before the trip
 /// gives up on getting there.
 const CRAFT_NAV_TRIES: u32 = 3;
+/// ...or on a kind known to work, each given up on sooner ([`KNOWN_REACT_MIN`]): as long in all.
+/// (Live: the seventh kind ignored two taps in a row in 7 of 13 cases, and took the third 1.35 s
+/// after the first.)
+const CRAFT_KNOWN_TRIES: u32 = 5;
 /// A kind of the crafting menu that didn't react to a tap is locked (greyed out: measured live,
 /// the enchantments past the ones unlocked): it isn't tapped again for this long...
 const CRAFT_LOCKED_FOR: Duration = Duration::from_secs(60 * 60);
@@ -3511,6 +3563,12 @@ pub struct Brain {
     craft_locked: Vec<((usize, usize), u32, Instant)>,
     /// Kinds that have read as selected this session: never locked.
     craft_shown: Vec<(usize, usize)>,
+    /// The last tap to read on did nothing (see [`READ_RETRY`]).
+    read_missed: bool,
+    /// When a press on Craft last did nothing: pressed again at once, but not twice within
+    /// [`CRAFT_RETRY`]. (Live, runs 20 to 26: 2 of 597 presses did nothing, the others answered
+    /// within 306 ms; the menu was then waited for, the next press 15 s after.)
+    craft_missed: Option<Instant>,
     /// Bubbles tapped as customers lately, and how many taps in a row the game didn't react to.
     bubble_misses: Vec<((u32, u32), u32, Instant)>,
     /// Since when nothing on screen has been recognized.
@@ -3778,6 +3836,8 @@ impl Brain {
             dead_bubbles: Vec::new(),
             craft_locked: Vec::new(),
             craft_shown: Vec::new(),
+            read_missed: false,
+            craft_missed: None,
             bubble_misses: Vec::new(),
             errand_undo: None,
             view_still: Duration::ZERO,
@@ -4237,9 +4297,27 @@ impl Brain {
                 ));
             }
         }
+        // Craft pressed, and the menu didn't open: no trip to wait on.
+        if self
+            .crafting
+            .as_ref()
+            .is_some_and(|t| !t.in_menu && !t.peek)
+            && self
+                .decided
+                .is_some_and(|d| d.at == at && d.intent == Intent::Navigate)
+            && self
+                .craft_missed
+                .replace(now)
+                .is_none_or(|t| now.saturating_duration_since(t) >= CRAFT_RETRY)
+        {
+            self.crafting = None;
+            self.craft_next = None;
+            self.recent.retain(|&(q, _)| q != at);
+        }
         // A kind of the crafting menu that didn't react: tapped once more (no cooldown), and if
         // that does nothing either it counts as looked at. It may be locked (see
-        // `CRAFT_LOCKED_LOOKS`): then it isn't tapped again for a while.
+        // `CRAFT_LOCKED_LOOKS`): then it isn't tapped again for a while. One known to work is
+        // tapped up to `CRAFT_KNOWN_TRIES` times instead.
         if let Some(trip) = self.crafting.as_mut().filter(|t| t.in_menu)
             && let Some(((_, None), p)) = trip.nav_at
             && p == at
@@ -4255,6 +4333,7 @@ impl Brain {
             self.recent.retain(|&(q, _)| q != at);
             let unknown = trip.view_was.is_none_or(|v| v.0 != tab);
             let again = trip.nav_missed.contains(&(tab, kind));
+            let known = self.craft_shown.contains(&(tab, kind));
             // The view is still the one before (not the one asked for: taking that for what
             // shows would forget a lock, and file what shows under it).
             trip.view = trip.view_was;
@@ -4271,18 +4350,15 @@ impl Brain {
                 if !trip.seen.contains(&(tab, kind)) {
                     trip.seen.push((tab, kind));
                 }
-            } else if again && !unknown {
+            } else if again && !unknown && !known {
                 if !trip.seen.contains(&(tab, kind)) {
                     trip.seen.push((tab, kind));
                 }
-                let locked = !self.craft_shown.contains(&(tab, kind)) && {
-                    let i = self.craft_locked.iter().position(|l| l.0 == (tab, kind));
-                    let looks = i.map_or(0, |i| self.craft_locked.swap_remove(i).1) + 1;
-                    self.craft_locked.push(((tab, kind), looks, now));
-                    looks >= CRAFT_LOCKED_LOOKS
-                };
+                let i = self.craft_locked.iter().position(|l| l.0 == (tab, kind));
+                let looks = i.map_or(0, |i| self.craft_locked.swap_remove(i).1) + 1;
+                self.craft_locked.push(((tab, kind), looks, now));
                 // (Not locked: one the trip couldn't get to.)
-                trip.skipped |= !locked;
+                trip.skipped |= looks < CRAFT_LOCKED_LOOKS;
             } else if !again {
                 trip.nav_missed.push((tab, kind));
             }
@@ -4302,11 +4378,14 @@ impl Brain {
         if self
             .decided
             .is_some_and(|d| d.at == at && d.intent == Intent::Read)
-            && let Some(soon) = now.checked_sub(CLICK_COOLDOWN.saturating_sub(READ_RETRY))
         {
-            for (p, t) in &mut self.recent {
-                if *p == at {
-                    *t = (*t).min(soon);
+            if !std::mem::replace(&mut self.read_missed, true) {
+                self.recent.retain(|&(q, _)| q != at);
+            } else if let Some(soon) = now.checked_sub(CLICK_COOLDOWN.saturating_sub(READ_RETRY)) {
+                for (p, t) in &mut self.recent {
+                    if *p == at {
+                        *t = (*t).min(soon);
+                    }
                 }
             }
         }
@@ -4377,12 +4456,26 @@ impl Brain {
     }
 
     /// The click at `at` taps a kind of the crafting menu a second time, the first tap having
-    /// done nothing: nothing again locks it (see [`Brain::no_reaction`]).
+    /// done nothing: nothing again locks it (see [`Brain::no_reaction`]), unless it is known to
+    /// work.
     pub fn retries_kind(&self, at: (u32, u32)) -> bool {
+        !self.knows_kind(at)
+            && self.crafting.as_ref().is_some_and(|t| {
+                t.in_menu
+                    && t.nav_at.is_some_and(|((tab, kind), p)| {
+                        p == at && kind.is_some_and(|k| t.nav_missed.contains(&(tab, k)))
+                    })
+            })
+    }
+
+    /// The click at `at` taps a kind of the crafting menu that has shown this session: it works,
+    /// so a tap on it that does nothing was ignored (live: one in five on the seventh kind, often
+    /// a few in a row, against 4 in some 1,000 on the others).
+    pub fn knows_kind(&self, at: (u32, u32)) -> bool {
         self.crafting.as_ref().is_some_and(|t| {
             t.in_menu
                 && t.nav_at.is_some_and(|((tab, kind), p)| {
-                    p == at && kind.is_some_and(|k| t.nav_missed.contains(&(tab, k)))
+                    p == at && kind.is_some_and(|k| self.craft_shown.contains(&(tab, k)))
                 })
         })
     }
@@ -4403,6 +4496,9 @@ impl Brain {
         let Some(d) = decided else {
             return;
         };
+        if d.intent == Intent::Read {
+            self.read_missed = false;
+        }
         // What may bring items into stock (see `NothingSpare`). A finished trade that isn't
         // known to pay gold may be an offer that didn't sell, its items back: any number.
         // Quest loot, a reward or a gift is any number of items (a quest brings back a
@@ -7074,7 +7170,7 @@ impl Brain {
     }
 
     /// A click at `at` to get to tab or kind `key` of the crafting menu on `trip`: never on a
-    /// spot left alone for good, at most [`CRAFT_NAV_TRIES`] in a row, and not while the spot
+    /// spot left alone for good, at most [`CRAFT_NAV_TRIES`] in a row ([`CRAFT_KNOWN_TRIES`]), and not while the spot
     /// cools (a click there a moment ago, with no reaction or held back).
     fn nav(
         &self,
@@ -7093,7 +7189,13 @@ impl Brain {
                 trip.tries.len() - 1
             }
         };
-        if trip.tries[i].1 >= CRAFT_NAV_TRIES {
+        let known = (key.1).is_some_and(|k| self.craft_shown.contains(&(key.0, k)));
+        let tries = if known {
+            CRAFT_KNOWN_TRIES
+        } else {
+            CRAFT_NAV_TRIES
+        };
+        if trip.tries[i].1 >= tries {
             return Nav::GiveUp;
         }
         if self.cooling(at, now) {
@@ -7441,7 +7543,10 @@ impl Brain {
                 continue;
             };
             match self.nav(&mut trip, key, at, now) {
-                Nav::GiveUp => drop(&mut trip),
+                Nav::GiveUp => {
+                    trip.skipped = true;
+                    drop(&mut trip);
+                }
                 Nav::Wait => {
                     action = Some(Action::Wait(
                         "Going to the best recipe there is everything for...".into(),
@@ -11935,6 +12040,11 @@ pub mod vision {
     /// [`Library::story_tap`]).
     pub const CONTINUE_LOOSE: f32 = 0.6;
 
+    /// The cream of a dialog's text box.
+    pub(super) fn is_box_cream([r, g, b]: [u8; 3]) -> bool {
+        r > 220 && g > 210 && b > 185 && r.saturating_sub(b) >= 15
+    }
+
     /// A story dialog: the game letterboxes the screen (black bars along the top and bottom)
     /// and shows its cream text box along the bottom. Its "more" marker blinks, so the dialog
     /// is recognized by this layout instead. Returns a spot in the box (a tap there shows the
@@ -11951,7 +12061,6 @@ pub mod vision {
             (1..16).filter(|&i| keep(img.get(w * i / 16, y))).count()
         };
         let black = |[r, g, b]: [u8; 3]| r.max(g).max(b) < 12;
-        let cream = |[r, g, b]: [u8; 3]| r > 220 && g > 210 && b > 185 && r >= b + 15;
         // (A screen fading to black is black all over: the scene shows between the bars.)
         let letterboxed = across(1, &black) == 15
             && across(h - 2, &black) == 15
@@ -11961,7 +12070,7 @@ pub mod vision {
         }
         // Below the text lines, above the box's bottom edge.
         let y = h * 94 / 100;
-        if across(y, &cream) >= 13 {
+        if across(y, &is_box_cream) >= 13 {
             return Some((w / 2, y));
         }
         let green = |[r, g, b]: [u8; 3]| {

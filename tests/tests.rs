@@ -2149,7 +2149,7 @@ mod bot {
     }
 
     #[test]
-    fn a_missed_dialog_tap_retries_from_when_the_game_gave_no_answer() {
+    fn a_missed_dialog_tap_retries_at_once_then_from_when_the_game_gave_no_answer() {
         let mut b = brain_with(Settings::default(), ALL);
         let t = Instant::now();
         let at = (900, 480);
@@ -2160,16 +2160,26 @@ mod bot {
         };
         assert_eq!(click_of(b.decide(&r, t)), (at, Intent::Read));
         b.clicked(at, t);
-        let missed = t + Duration::from_millis(700);
+        // It may have finished a line all but typed out: the next one moves on.
+        let first = t + Duration::from_millis(700);
+        b.no_reaction(at, first);
+        assert_eq!(click_of(b.decide(&r, first)), (at, Intent::Read));
+        b.clicked(at, first);
+        let missed = first + Duration::from_millis(700);
         b.no_reaction(at, missed);
         assert!(matches!(
             b.decide(&r, missed + Duration::from_millis(1499)),
             Action::Wait(_)
         ));
-        assert_eq!(
-            click_of(b.decide(&r, missed + Duration::from_millis(1500))),
-            (at, Intent::Read)
-        );
+        let again = missed + Duration::from_millis(1500);
+        assert_eq!(click_of(b.decide(&r, again)), (at, Intent::Read));
+        // An answer, and the next one missed is tapped again at once too.
+        b.clicked(at, again);
+        b.reacted(at);
+        assert_eq!(click_of(b.decide(&r, again)), (at, Intent::Read));
+        b.clicked(at, again);
+        b.no_reaction(at, again);
+        assert_eq!(click_of(b.decide(&r, again)), (at, Intent::Read));
     }
 
     #[test]
@@ -4167,6 +4177,90 @@ mod bot {
         assert!(!one.line_changed(&one, at));
     }
 
+    #[test]
+    fn a_dialogs_line_typing_out_counts_as_its_tap_taken() {
+        // Live: a tap finished the line the game was typing out, or moved on to a short one, and
+        // too little of the box changed for it: 2.2 s to the next tap, for each line.
+        let full = fixture("dialog_line_one_big_hud_960x540");
+        let r = at_big("dialog_line_one_big_hud_960x540");
+        let more = r.more.expect("the more marker");
+        let at = (
+            more.0 as f32 / r.size.0 as f32,
+            more.1 as f32 / r.size.1 as f32,
+        );
+        let thumb = |img: &Image| {
+            Thumb::new(&Frame {
+                width: img.w,
+                height: img.h,
+                rgba: img
+                    .px
+                    .iter()
+                    .flat_map(|p| [p[0], p[1], p[2], 255])
+                    .collect(),
+            })
+        };
+        // The line's dark letters, but for those left of `upto` (a share of the width), not
+        // typed yet.
+        let typed = |upto: f32| {
+            let mut img = full.clone();
+            let from = (img.w as f32 * upto) as u32;
+            for y in img.h * 3 / 4..img.h * 92 / 100 {
+                for x in from.max(img.w / 10)..img.w * 9 / 10 {
+                    let p = &mut img.px[(y * img.w + x) as usize];
+                    if p.iter().all(|&v| v < 200) {
+                        *p = [239, 230, 211];
+                    }
+                }
+            }
+            img
+        };
+        let (none, half) = (thumb(&typed(0.0)), thumb(&typed(0.4)));
+        let all = thumb(&full);
+        for (was, now) in [(&none, &half), (&half, &all), (&all, &half)] {
+            assert!(
+                now.change_below(was, 0.75) < 0.04,
+                "(the check that missed)"
+            );
+            assert!(now.line_changed(was, at));
+        }
+        // The "more" marker blinking, or a scene without the box, is no line.
+        let mut blink = full.clone();
+        let (cx, cy) = (full.w * 9 / 10, full.h * 9 / 10);
+        for y in cy - 12..cy + 12 {
+            for x in cx - 15..cx + 15 {
+                blink.px[(y * full.w + x) as usize] = [176, 165, 150];
+            }
+        }
+        assert!(!thumb(&blink).line_changed(&all, at));
+        let scene = |c: [u8; 3]| {
+            let mut img = full.clone();
+            img.px.fill([90, 90, 90]);
+            for x in 0..60 {
+                for y in 0..40 {
+                    img.px[((img.h - 100 + y) * img.w + 200 + x) as usize] = c;
+                }
+            }
+            thumb(&img)
+        };
+        assert!(!scene([40; 3]).line_changed(&scene([239, 230, 211]), at));
+    }
+
+    #[test]
+    fn a_kind_known_to_work_is_given_up_on_sooner() {
+        use coinkeeper::bot::quick_timeout;
+        let ms = Duration::from_millis;
+        let took = |t: u64| std::collections::VecDeque::from(vec![ms(t); 16]);
+        // Live: menu taps answered in 20 to 70 ms.
+        assert_eq!(quick_timeout(true, &took(20)), ms(200));
+        assert_eq!(quick_timeout(true, &took(60)), ms(220));
+        assert_eq!(quick_timeout(false, &took(60)), ms(400));
+        // A game slowed down gets longer all the same.
+        for known in [false, true] {
+            assert_eq!(quick_timeout(known, &took(250)), ms(600));
+            assert_eq!(quick_timeout(known, &took(500)), ms(700));
+        }
+    }
+
     /// What the shipped templates make of `name`: where it clicks and what for.
     fn real_click(name: &str) -> ((u32, u32), Intent) {
         match real_brain(Settings::default()).decide(&read(name), Instant::now()) {
@@ -4816,6 +4910,36 @@ mod bot {
         );
     }
 
+    #[test]
+    fn a_craft_press_the_game_ignored_is_made_again_at_once() {
+        let mut b = brain_with(no_build(), ALL);
+        let craft = (565, 315);
+        let shop = Reading {
+            size: (600, 338),
+            shop: true,
+            buttons: vec![(Button::Craft, craft)],
+            craft_slot_free: true,
+            ..Reading::default()
+        };
+        let t = Instant::now();
+        let missed = t + Duration::from_millis(700);
+        let press = |b: &mut Brain, now: Instant| {
+            let pressed = matches!(b.decide(&shop, now), Action::Click { at, .. } if at == craft);
+            if pressed {
+                b.clicked(craft, now);
+            }
+            pressed
+        };
+        assert!(press(&mut b, t));
+        b.no_reaction(craft, missed);
+        assert!(press(&mut b, missed), "at once");
+        // Not over and over: the menu is waited for after a second one.
+        let again = missed + Duration::from_millis(700);
+        b.no_reaction(craft, again);
+        assert!(!press(&mut b, again));
+        assert!(!press(&mut b, again + Duration::from_secs(5)));
+    }
+
     /// The bot's next move on the crafting menu showing `r` at `now`: a click (sent, and played
     /// on `menu`) and why, or why it waits.
     fn menu_step(
@@ -5185,12 +5309,12 @@ mod bot {
         }
         assert_eq!(menu.taps.len(), 1);
 
-        // The next trip: the first two taps on the second kind are ignored.
+        // The next trip: the first four taps on the second kind (known to work) are ignored.
         let mut menu = CraftMenu::on(1);
         open_craft_menu(&mut b, &shop, s(300));
         let second = screen(&menu, false).craft_kinds[1];
         let mut now = s(301);
-        for _ in 0..2 {
+        for _ in 0..4 {
             let (at, why) = clicked(b.decide(&screen(&menu, false), now));
             assert_eq!(at, second, "{why}");
             b.clicked(at, now);
@@ -5262,6 +5386,7 @@ mod bot {
         let mut b = real_brain(no_market());
         let shop = big("craft_slots_free_big_hud_960x540");
         let gloves = 6;
+        let first = Instant::now();
         // A look through it all, with every tap on that kind of armor ignored (or only those
         // from the kind before it): which kind showed when it was tapped.
         let trip = |b: &mut Brain, t0: Instant, ignored: &dyn Fn(usize) -> bool| {
@@ -5274,6 +5399,9 @@ mod bot {
                 let (at, _) = clicked(b.decide(&r, now));
                 b.clicked(at, now);
                 if menu.tab == 2 && r.craft_kinds.get(gloves) == Some(&at) {
+                    // Known to work once it has shown: no longer wait on a second miss.
+                    assert_eq!(b.knows_kind(at), t0 > first);
+                    assert_eq!(b.retries_kind(at), t0 == first && !from.is_empty());
                     from.push(menu.kind[2]);
                     if ignored(menu.kind[2]) {
                         b.no_reaction(at, now + Duration::from_millis(700));
@@ -5288,14 +5416,17 @@ mod bot {
             }
             panic!("never closed the menu: {from:?}");
         };
-        let t0 = Instant::now();
-        let look = |n: u64| t0 + Duration::from_secs(n * 15 * 60);
+        let look = |n: u64| first + Duration::from_secs(n * 15 * 60);
         assert_eq!(trip(&mut b, look(0), &|_| false), [5]);
         // It ignored one tap: tapped once more, after the others.
         assert_eq!(trip(&mut b, look(1), &|from| from == 5), [5, 9]);
-        // It ignores them all: tapped again on every look, never locked.
+        // It ignores them all: tapped a few times on every look, never locked.
         for n in 2..5 {
-            assert_eq!(trip(&mut b, look(n), &|_| true), [5, 9], "look {n}");
+            assert_eq!(
+                trip(&mut b, look(n), &|_| true),
+                [5, 9, 9, 9, 9],
+                "look {n}"
+            );
         }
         assert_eq!(trip(&mut b, look(5), &|_| false), [5]);
     }
