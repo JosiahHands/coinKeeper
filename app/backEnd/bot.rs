@@ -2282,6 +2282,9 @@ pub struct Recheck {
     /// An arrow, Next or Confirm of a new market offer: the fresh frame must read the same
     /// numbers (see [`offer_numbers`]).
     offer: Option<vision::OfferForm>,
+    /// Filling a buyer's request: the fresh frame must read the same one, with as many in stock
+    /// (a fill just made may show only now, and another would leave too few).
+    request: Option<vision::RequestDeal>,
 }
 
 /// What a click on a new offer's dialog is decided by, and must still read when it is pressed:
@@ -2348,6 +2351,9 @@ impl Recheck {
             spend: None,
             buy: None,
             offer: reading.offer.filter(|_| on_offer).map(offer_numbers),
+            request: reading
+                .request
+                .filter(|_| reading.button(Button::FillRequest) == Some(at)),
         }
     }
 
@@ -2375,11 +2381,14 @@ impl Recheck {
             return Err(COSTLY_HELD.into());
         }
         // Where the target's name is seen now. Paying, turning a customer away for want of Sell,
-        // and a market offer's numbers take the whole screen read; else only what decides that
-        // name is looked for, which finds it in the same places (measured live: a whole read
-        // here was 42 of the 87 ms a press takes).
-        let whole =
-            self.unsold || self.spend.is_some() || self.buy.is_some() || self.offer.is_some();
+        // and a market offer's or request's numbers take the whole screen read; else only what
+        // decides that name is looked for, which finds it in the same places (measured live: a
+        // whole read here was 42 of the 87 ms a press takes).
+        let whole = self.unsold
+            || self.spend.is_some()
+            || self.buy.is_some()
+            || self.offer.is_some()
+            || self.request.is_some();
         let label = self.target.as_ref().map(|(label, _)| label.as_str());
         let look = || {
             let lib = vision::Library::get();
@@ -2450,6 +2459,9 @@ impl Recheck {
             && fresh.as_ref().and_then(|r| r.offer).map(offer_numbers) != self.offer
         {
             return Err("the offer's numbers no longer read the same".into());
+        }
+        if self.request.is_some() && fresh.as_ref().and_then(|r| r.request) != self.request {
+            return Err("the request's numbers no longer read the same".into());
         }
         if let Some((label, rect)) = &self.target {
             let (cx, cy) = rect.center();
@@ -2984,6 +2996,9 @@ const BLOCKED_FOR: Duration = Duration::from_secs(5 * 60);
 /// Turn a customer away once this many Sell (or Accept) presses haven't closed their dialog
 /// (whatever came up instead, or nothing at all).
 const SALE_TRIES: u32 = 3;
+/// ...the last of them this long after the first: each is given up on within [`REACT_TIMEOUT`],
+/// and a game that answers late for two seconds is no reason to lose the sale.
+const SALE_TRIES_FOR: Duration = Duration::from_secs(5);
 /// Where the tutorial text box sits (work space, from the top middle); clicking it shows
 /// the next line.
 fn text_box(size: (u32, u32)) -> (u32, u32) {
@@ -3794,6 +3809,8 @@ pub struct Brain {
     unsellable: bool,
     /// Sell or Accept presses the game reacted to since the shop last showed.
     sale_tries: u32,
+    /// When the first of them had failed (see [`SALE_TRIES_FOR`]).
+    sale_missed: Option<Instant>,
     /// The card over the counter when the last Sell was decided on (see
     /// [`Reading::sale_card`]).
     sell_card: Option<vision::CardCrop>,
@@ -3861,6 +3878,8 @@ pub struct Brain {
     /// that click is held back or not sent), offers still to put up this visit, and a look at
     /// the price of another trade slot (when it started; not before `slot_next` again).
     listing: Option<Listing>,
+    /// Confirm pressed on a new offer: its dialog closes by itself.
+    offer_sent: Option<Leaving>,
     /// Items (by value) the game took fewer of in one offer than the shop could spare: the
     /// most the quantity step allowed, and when that was learned. The picker counts no more
     /// than that, so a stack that can't bring the minimum listing value in one offer isn't
@@ -4059,6 +4078,7 @@ impl Brain {
             blocked: Vec::new(),
             unsellable: false,
             sale_tries: 0,
+            sale_missed: None,
             sell_card: None,
             card_last: None,
             price_missed: false,
@@ -4085,6 +4105,7 @@ impl Brain {
             spent: None,
             gold: GoldWatch::default(),
             listing: None,
+            offer_sent: None,
             offer_caps: Vec::new(),
             listing_undo: None,
             offer_number: None,
@@ -4273,6 +4294,7 @@ impl Brain {
         if let Some(l) = self.listing_undo.take() {
             self.listing = l;
         }
+        self.offer_sent = None;
         self.unask_request();
         self.unpage();
         self.untap();
@@ -4324,6 +4346,7 @@ impl Brain {
         if let Some(l) = self.listing_undo.take() {
             self.listing = l;
         }
+        self.offer_sent = None;
         // A request card held back is tried again (once its spot cooled).
         self.unask_request();
         self.unpage();
@@ -4454,6 +4477,12 @@ impl Brain {
         {
             t.sent = Some(now);
         }
+        if let Some(t) = self.offer_sent.as_mut()
+            && t.at == at
+            && t.sent.is_none()
+        {
+            t.sent = Some(now);
+        }
         // A card on the market's Offers tab: opened (only now).
         if let Some(look) = self.trade_look.as_mut()
             && look.asked == Some(at)
@@ -4491,6 +4520,15 @@ impl Brain {
             .is_some_and(|p| p.at == at && p.sent.is_some())
     }
 
+    /// Sell (or Accept) was pressed for nothing once more: is it time to turn the customer away?
+    fn sale_failed(&mut self, now: Instant) -> bool {
+        self.sale_tries += 1;
+        let first = *self.sale_missed.get_or_insert(now);
+        let enough =
+            self.sale_tries >= SALE_TRIES && now.saturating_duration_since(first) >= SALE_TRIES_FOR;
+        enough && !std::mem::replace(&mut self.unsellable, true)
+    }
+
     /// The game didn't react to the click at `at` (within [`REACT_TIMEOUT`]). A customer's
     /// bubble that never reacts (the shopkeeper's own, over the counter) is left alone after
     /// [`DEAD_BUBBLE_AFTER`] such taps in a row, so the bot moves on to the others.
@@ -4502,12 +4540,11 @@ impl Brain {
             .decided
             .is_some_and(|d| d.at == at && matches!(d.intent, Intent::Sell | Intent::Gift))
         {
-            self.sale_tries += 1;
-            if self.sale_tries >= SALE_TRIES && !self.unsellable {
-                self.unsellable = true;
+            if self.sale_failed(now) {
                 self.give_up(format!(
-                    "Pressed Sell or Accept {SALE_TRIES} times and nothing happened (the \
-                     inventory may be full); turning the customer away"
+                    "Pressed Sell or Accept {} times and nothing happened (the \
+                     inventory may be full); turning the customer away",
+                    self.sale_tries
                 ));
             }
         }
@@ -4624,8 +4661,8 @@ impl Brain {
     }
 
     /// A tap on the bubble at `at` served no one: after [`DEAD_BUBBLE_AFTER`] such taps in a
-    /// row, it is left alone a while.
-    fn missed_bubble(&mut self, at: (u32, u32), now: Instant) {
+    /// row, it is left alone a while. Returns how many that makes.
+    fn missed_bubble(&mut self, at: (u32, u32), now: Instant) -> u32 {
         self.bubble_misses
             .retain(|&(_, _, t)| now.saturating_duration_since(t) < DEAD_BUBBLE_WITHIN);
         let misses = match self
@@ -4671,6 +4708,7 @@ impl Brain {
                 alone.as_secs() / 60
             ));
         }
+        misses
     }
 
     /// The click at `at` taps the crafting menu's tabs or kinds (with the menu open): whether the
@@ -4712,6 +4750,8 @@ impl Brain {
     /// something done is judged by the next screen ([`Brain::decide`]).
     pub fn reacted(&mut self, at: (u32, u32)) {
         let decided = self.decided.take().filter(|d| d.at == at);
+        let sent = self.recent.iter().rev().find(|(p, _)| *p == at);
+        let sent = sent.map_or_else(Instant::now, |&(_, t)| t);
         if decided.is_some_and(|d| d.to_shop) {
             // (Its spot cools for [`SHOP_RETRY`] from the press.)
             for (_, t) in self.recent.iter_mut().filter(|(p, _)| *p == at) {
@@ -4736,15 +4776,11 @@ impl Brain {
             Intent::Collect if d.market_gold.is_none() => self.nothing_spare = None,
             _ => {}
         }
-        if matches!(d.intent, Intent::Sell | Intent::Gift) {
-            self.sale_tries += 1;
-            if self.sale_tries >= SALE_TRIES && !self.unsellable {
-                self.unsellable = true;
-                self.give_up(format!(
-                    "Pressed Sell {SALE_TRIES} times and the customer is still there; turning \
-                     them away"
-                ));
-            }
+        if matches!(d.intent, Intent::Sell | Intent::Gift) && self.sale_failed(sent) {
+            self.give_up(format!(
+                "Pressed Sell {} times and the customer is still there; turning them away",
+                self.sale_tries
+            ));
         }
         if d.intent == Intent::Refuse {
             // The next customer's dialog, straight in this one's place, gets its own time.
@@ -4909,6 +4945,7 @@ impl Brain {
         self.plain_price = false;
         self.refuse_missed = false;
         self.sale_tries = 0;
+        self.sale_missed = None;
         self.no_sell_since = None;
     }
 
@@ -4970,6 +5007,7 @@ impl Brain {
         self.blocked.clear();
         self.unsellable = false;
         self.sale_tries = 0;
+        self.sale_missed = None;
         self.price_missed = false;
         self.plain_price = false;
         self.refuse_missed = false;
@@ -5807,7 +5845,11 @@ impl Brain {
                 }
                 if !self.bubble_missed && waiting.iter().any(|b| same_bubble(b.center, p)) {
                     self.bubble_missed = true;
-                    self.missed_bubble(p, now);
+                    // (Tapped again at once, the second time only once its spot has cooled: a
+                    // game slow for two seconds isn't a bubble to give up on.)
+                    if self.missed_bubble(p, now) > 1 {
+                        self.recent.push((p, t));
+                    }
                 }
             }
             let mut customers: Vec<&Bubble> = waiting
@@ -6264,6 +6306,14 @@ impl Brain {
     /// Confirm is decided on a reading of that very screen, and checked again on a fresh frame
     /// right before the press ([`Recheck`]).
     fn list_offer(&mut self, r: &Reading, now: Instant) -> Option<Action> {
+        // Confirm sent: its dialog is left to close by itself (its X would be pressed while the
+        // offer goes in).
+        if let Some(t) = self.offer_sent.and_then(|l| l.sent) {
+            if !r.market && now.saturating_duration_since(t) < OFFER_SCREEN_WAIT {
+                return Some(Action::Wait("Waiting for the offer to go up".into()));
+            }
+            self.offer_sent = None;
+        }
         let mut l = self.listing?;
         let on = offer_screen(r);
         let screen = on != OfferScreen::default();
@@ -6634,6 +6684,7 @@ impl Brain {
                     return self.stop_listing(now, "it would leave too few for customers");
                 }
                 let at = r.button(Button::Confirm)?;
+                self.offer_sent = Some(Leaving::new(on, at));
                 click(
                     self,
                     None,
@@ -6945,6 +6996,14 @@ impl Brain {
                 }
             }
         } else {
+            // A buy sent, and its dialog's prices gone for a moment (live, 223-447 ms): it is
+            // still open, and what came of the buy shows once they are back.
+            if !r.offers_tab
+                && let Some(sent) = self.trade_buy.and_then(|b| b.sent)
+                && now.saturating_duration_since(sent) < TRADE_BUY_WAIT
+            {
+                return Some(Action::Wait("Waiting for the purchase to show".into()));
+            }
             if let Some(look) = self.trade_look.as_mut() {
                 look.item = None;
                 look.unread = None;
@@ -7451,10 +7510,15 @@ impl Brain {
         });
     }
 
-    /// The crafting card the click decided on taps wasn't tapped.
+    /// The crafting card the click decided on taps wasn't tapped, or the kind (or tab) it was to
+    /// show still isn't the one showing.
     fn untap(&mut self) {
+        let at = self.decided.map(|d| d.at);
         if let Some(trip) = self.crafting.as_mut() {
             trip.tapping = None;
+            if trip.in_menu && trip.nav_at.is_some_and(|(_, p)| Some(p) == at) {
+                trip.view = trip.view_was;
+            }
         }
     }
 

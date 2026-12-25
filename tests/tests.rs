@@ -2234,6 +2234,30 @@ mod bot {
     }
 
     #[test]
+    fn a_bubble_that_opened_nothing_twice_cools_before_its_third_tap() {
+        // Three taps for nothing leave a bubble alone for minutes: not within the two seconds
+        // a game may be too busy to answer.
+        let mut b = brain_with(Settings::default(), ALL);
+        let t = Instant::now();
+        let mut shop = with_customer(&build_shop(0));
+        shop.buttons.clear();
+        let mut taps = vec![];
+        for ms in (0..60_000).step_by(50) {
+            let now = t + Duration::from_millis(ms);
+            if let Action::Click { at, intent, .. } = b.decide(&shop, now)
+                && intent == Intent::Customer
+            {
+                taps.push(ms);
+                b.clicked(at, now);
+                b.reacted(at);
+            }
+        }
+        assert!(taps.len() >= 3, "{taps:?}");
+        assert!(taps[1] <= 700, "the second tap comes at once: {taps:?}");
+        assert!(taps[2] - taps[1] >= 5_000, "{taps:?}");
+    }
+
+    #[test]
     fn a_still_camera_finishes_recentring_early_only_after_go_back_has_had_time() {
         let mut b = build_brain(no_build());
         let t = Instant::now();
@@ -3234,6 +3258,38 @@ mod bot {
         );
         assert_eq!(b.take_done(), None);
         assert!(!b.take_notes().is_empty());
+    }
+
+    #[test]
+    fn a_slow_game_gets_five_seconds_to_sell_before_the_customer_is_turned_away() {
+        // Sell pressed again every 1.2 s or so: three tries are over in 2.5 s, in which a game
+        // busy with something else may not have answered any.
+        let dialog = read("sell_hero_960x540.png");
+        for reacts in [true, false] {
+            let mut b = real_brain(Settings::default());
+            let t0 = Instant::now();
+            let (mut sells, mut refused) = (vec![], None);
+            for ms in (0..30_000).step_by(50) {
+                let now = t0 + Duration::from_millis(ms);
+                if let Action::Click { at, intent, .. } = b.decide(&dialog, now) {
+                    if intent != Intent::Sell {
+                        assert_eq!(intent, Intent::Refuse);
+                        refused = Some(ms);
+                        break;
+                    }
+                    sells.push(ms);
+                    b.clicked(at, now);
+                    if reacts {
+                        b.reacted(at);
+                    } else {
+                        b.no_reaction(at, now + Duration::from_millis(40));
+                    }
+                }
+            }
+            let refused = refused.expect("never turned away");
+            assert!(sells.len() >= 3, "{reacts}: {sells:?}");
+            assert!(refused >= 5_000, "{reacts}: {sells:?}, {refused}");
+        }
     }
 
     #[test]
@@ -5707,6 +5763,48 @@ mod bot {
     }
 
     #[test]
+    fn a_crafting_kind_whose_tap_was_not_sent_is_not_taken_for_the_one_showing() {
+        let mut b = real_brain(Settings {
+            use_market: false,
+            ..Settings::default()
+        });
+        let t0 = Instant::now();
+        let mut one = big("craft_slots_free_big_hud_960x540");
+        one.craft_slots = Some(1);
+        open_craft_menu(&mut b, &one, t0);
+        // A menu whose showing kind can't be read off the bar.
+        let mut menu = CraftMenu::on(1);
+        menu.bare = true;
+        let screen = |m: &CraftMenu| {
+            let mut r = m.screen();
+            r.craft_kind = None;
+            r
+        };
+        let mut unsent = 0;
+        for n in 1..60 {
+            let now = t0 + Duration::from_secs(n);
+            let r = screen(&menu);
+            let Action::Click { at, why, .. } = b.decide(&r, now) else {
+                continue;
+            };
+            if r.craft_kinds.contains(&at) {
+                // The user was busy with the mouse: the same kind is tapped next, not passed over.
+                b.click_failed();
+                let (again, why2) = clicked(b.decide(&r, now + Duration::from_millis(100)));
+                assert_eq!(again, at, "{n}: {why}, then {why2}");
+                unsent += 1;
+            }
+            b.clicked(at, now + Duration::from_millis(100));
+            b.reacted(at);
+            menu.press(&r, at);
+            if menu.closed {
+                break;
+            }
+        }
+        assert!(unsent >= 3, "{unsent}");
+    }
+
+    #[test]
     fn a_round_whose_first_click_was_not_sent_is_as_due_as_before() {
         // Live, 143 of 439 presses on Craft were dropped for the bottom bar still sliding in,
         // and the next came 8 s later: only a click that went in starts a round's timer.
@@ -7015,6 +7113,19 @@ mod bot {
         };
         assert_eq!((Some(at), intent), (confirm, Intent::ListOffer), "{why}");
         assert!(why.contains("6 at 4200 gold each"), "{why}");
+        // Sent: its dialog closes by itself. Its X isn't pressed meanwhile, whether the summary
+        // still shows or only the X does; a second later it is.
+        b.clicked(at, s(13_100));
+        b.reacted(at);
+        let mut fading = summary.clone();
+        fading.offer = None;
+        fading.buttons.retain(|(k, _)| *k == Button::Close);
+        for (r, ms) in [(&summary, 13_250), (&fading, 13_400), (&fading, 14_050)] {
+            let a = b.decide(r, s(ms));
+            assert!(matches!(a, Action::Wait(_)), "{ms}: {a:?}");
+        }
+        let (at, why) = clicked(b.decide(&fading, s(14_150)));
+        assert_eq!(Some(at), close, "{why}");
         // A row that doesn't read: no Confirm on a guess; a moment later it is closed.
         for unread in [
             |f: &mut OfferForm| f.value = None,
@@ -9432,6 +9543,39 @@ missing_requirements_960x540 1.6 |
     }
 
     #[test]
+    fn a_request_is_filled_only_with_its_numbers_still_the_same() {
+        use coinkeeper::bot::Recheck;
+        let name = "fulfill_request_big_hud_960x540";
+        let r = at_big(name);
+        let img = fixture(name);
+        let frame = |img: &Image| Frame {
+            width: img.w,
+            height: img.h,
+            rgba: (img.px.iter())
+                .flat_map(|p| [p[0], p[1], p[2], 255])
+                .collect(),
+        };
+        let hud = vision::HUD_SIZES[1];
+        let gain = r.button(Button::FillRequest).unwrap();
+        // "In Inventory", up and right of Gold Gain, no longer reads 23 (the last digit gone).
+        let label = r.seen.iter().find(|(l, _)| l == "FillRequest");
+        let label = label.expect("Gold Gain").1;
+        let k = label.w as f32 / 50.0 * img.w as f32 / r.size.0 as f32;
+        let mut later = img.clone();
+        let (x, y) = (label.x * img.w / r.size.0, label.y * img.h / r.size.1);
+        let (dx, up) = ((133.0 * k) as u32, (57.0 * k) as u32);
+        let row = Rect::new(x + dx, y - up, (50.0 * k) as u32, (18.0 * k) as u32);
+        wipe(&mut later, row);
+        let fill = Recheck::new(&frame(&img), &r, hud, gain);
+        assert_eq!(fill.check(&frame(&img)), Ok(()));
+        let held = fill.check(&frame(&later)).unwrap_err();
+        assert!(held.contains("request"), "{held}");
+        // Its X closes it whatever it reads.
+        let close = Recheck::new(&frame(&img), &r, hud, r.button(Button::Close).unwrap());
+        assert_eq!(close.check(&frame(&later)), Ok(()));
+    }
+
+    #[test]
     fn keeps_the_stock_and_only_fills_requests_it_opened() {
         let t = |s| Instant::now() + Duration::from_secs(s);
         let deal = at_big("fulfill_request_big_hud_960x540");
@@ -11740,6 +11884,16 @@ missing_requirements_960x540 1.6 |
         // Until "In Inventory" reads one more, it waits...
         assert!(matches!(b.decide(&cheap, t(5_000)), Action::Wait(_)));
         assert!(b.take_bought().is_empty());
+        // ...its prices gone for a moment or not (live, 223-447 ms after the press)...
+        let mut blink = cheap.clone();
+        blink.buy = None;
+        blink
+            .buttons
+            .retain(|(k, _)| !matches!(k, Button::BuyGold | Button::BuyGems));
+        for ms in [5_100, 5_400] {
+            let a = b.decide(&blink, t(ms));
+            assert!(matches!(a, Action::Wait(_)), "{ms}: {a:?}");
+        }
         // ...then counts it, and buys another.
         let mut one = cheap.clone();
         one.buy.as_mut().unwrap().stock = Some(1);
