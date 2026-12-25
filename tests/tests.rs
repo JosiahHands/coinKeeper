@@ -10546,7 +10546,7 @@ missing_requirements_960x540 1.6 |
             let mut b = start();
             let t = t0 + ms(8_000);
             assert_eq!(at_dialog(&mut b, t), (pay, intent));
-            b.pay_maybe_sent();
+            b.pay_maybe_sent(t);
             b.click_failed();
             assert_eq!(at_dialog(&mut b, t + ms(500)), (close, Intent::Close));
             // Never sent, and the dialog gone by the next look (the user closed it): looked for
@@ -12499,10 +12499,16 @@ missing_requirements_960x540 1.6 |
         // counted as bought.
         let mut f = open(gems(true, 10));
         click_of(f.decide(&dear, t(4)));
-        f.pay_maybe_sent();
+        f.pay_maybe_sent(t(4));
         f.click_failed();
         assert_eq!((f.trader.ledger.day_gems, f.trader.ledger.items), (2, 0));
         assert_eq!(f.buying(), None);
+        // Nor tried again a second later (each try would be charged): its dialog is closed.
+        let (at, intent) = click_of(f.decide(&dear, t(5)));
+        assert_eq!(
+            (Some(at), intent),
+            (dear.button(Button::Close), Intent::Close)
+        );
     }
 
     #[test]

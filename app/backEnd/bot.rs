@@ -1571,7 +1571,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                     }
                     Err(Press::Failed(e)) => {
                         // (A paying click may have gone through before it failed.)
-                        brain.pay_maybe_sent();
+                        brain.pay_maybe_sent(Instant::now());
                         if brain.take_trades_changed()
                             && let Some(dir) = &ctl.shared.record
                         {
@@ -4280,13 +4280,15 @@ impl Brain {
     }
 
     /// A paying click failed partway: it may have gone through. A market buy's price is charged
-    /// to the day's budget anyway (never counted as bought); an upgrade, expansion or trade slot
-    /// isn't paid for again.
-    pub fn pay_maybe_sent(&mut self) {
+    /// to the day's budget anyway (never counted as bought), and trading pauses for
+    /// [`TRADE_PAUSE`]: a click that keeps failing would charge it every second. An upgrade,
+    /// expansion or trade slot isn't paid for again.
+    pub fn pay_maybe_sent(&mut self, now: Instant) {
         self.unpaid = None;
         if let (Some(pay), Some(b)) = (self.trade_pay, self.trade_buy) {
             self.trader.ledger.charge(pay.price, pay.gems, b.at, b.gold);
             self.trader_changed = true;
+            self.trade_paused = Some(now + TRADE_PAUSE);
         }
     }
 
