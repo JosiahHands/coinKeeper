@@ -1305,8 +1305,11 @@ pub mod screen {
                 let game = Game(hwnd);
                 // Told it's active, so to be told it's inactive again.
                 let activated = Cell::new(false);
+                // (Not if the user has brought it to the front meanwhile: it is active then, and no
+                // other message would say so again.)
                 let deactivate = || {
-                    if activated.replace(false) {
+                    // SAFETY: trivial call.
+                    if activated.replace(false) && unsafe { GetForegroundWindow() } != hwnd {
                         let _ = game.notify(WM_ACTIVATE, WA_INACTIVE as usize, 0);
                     }
                 };
@@ -1332,7 +1335,12 @@ pub mod screen {
                 let deadline = Instant::now() + super::BACKGROUND_STILL_WAIT;
                 let mut looked: Option<(Instant, std::sync::MutexGuard<'static, ()>)> = None;
                 let (target, one) = loop {
-                    // (Aimed again each time: the user may move the game's window meanwhile.)
+                    // (Aimed again each time: the user may move the game's window meanwhile, or
+                    // minimize it, which leaves nowhere to aim.)
+                    // SAFETY: valid window handle.
+                    if unsafe { IsIconic(hwnd) }.as_bool() {
+                        restore_quietly(hwnd);
+                    }
                     let target = match guard.cancelled().and_then(|()| aim(hwnd, x, y)) {
                         Ok(target) => target,
                         Err(e) => {
