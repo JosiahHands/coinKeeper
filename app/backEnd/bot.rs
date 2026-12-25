@@ -1352,6 +1352,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                 let spend = brain.spending();
                 let pay = brain.buying();
                 let recheck = Recheck::new(&frame, &reading, hud, at)
+                    .out_of_stock(intent == Intent::Refuse && !reading.sellable())
                     .spending(spend)
                     .buying(pay);
                 let still_wanted = || {
@@ -2126,6 +2127,8 @@ pub struct Recheck {
     /// What vision saw at the spot, and where.
     target: Option<(String, vision::Rect)>,
     patch: vision::Image,
+    /// A customer turned away for want of Sell: the fresh frame must not show it either.
+    unsold: bool,
     /// A build being paid for: the fresh frame must show the same price, and gold that agrees.
     spend: Option<Spend>,
     /// A market buy being paid for: likewise, on "Buy From Market" (see [`Recheck::buying`]).
@@ -2138,6 +2141,12 @@ impl Recheck {
     /// both, so a misread on the frame decided on is never paid for).
     pub fn spending(self, spend: Option<Spend>) -> Self {
         Self { spend, ..self }
+    }
+
+    /// The click turns a customer away because their dialog shows no Sell: held back if the
+    /// fresh frame does show it (or Accept).
+    pub fn out_of_stock(self, unsold: bool) -> Self {
+        Self { unsold, ..self }
     }
 
     /// The click buys on the market for `pay` (see [`Brain::buying`]): also held back unless
@@ -2164,6 +2173,7 @@ impl Recheck {
             hud,
             target,
             patch: work_crop(frame, size, Self::area(at, RECHECK_HALF)),
+            unsold: false,
             spend: None,
             buy: None,
         }
@@ -2190,15 +2200,19 @@ impl Recheck {
             return Err(COSTLY_HELD.into());
         }
         let fresh =
-            (self.target.is_some() || self.spend.is_some() || self.buy.is_some()).then(|| {
-                let hud = self.hud;
-                busy_while(
-                    || vision::Library::get().read(&Canvas::from_frame_hud(frame, hud)),
-                    meanwhile,
-                )
-            });
+            (self.target.is_some() || self.unsold || self.spend.is_some() || self.buy.is_some())
+                .then(|| {
+                    let hud = self.hud;
+                    busy_while(
+                        || vision::Library::get().read(&Canvas::from_frame_hud(frame, hud)),
+                        meanwhile,
+                    )
+                });
         if fresh.as_ref().is_some_and(|r| r.size != self.size) {
             return Err("the window changed size".into());
+        }
+        if self.unsold && fresh.as_ref().is_some_and(vision::Reading::sellable) {
+            return Err("the customer can be sold to after all".into());
         }
         if let Some(pay) = self.buy {
             let r = fresh.as_ref().ok_or("the screen didn't read")?;
@@ -4186,7 +4200,6 @@ impl Brain {
                 .saturating_mul(1 << (times - 1).min(8))
                 .min(DEAD_BUBBLE_MAX);
             self.not_customers.push((at, now + alone));
-            self.tapped_bubble = None;
             self.notes.push(format!(
                 "A bubble at {},{} didn't react to {misses} taps; leaving it alone for {} min",
                 at.0,
@@ -4244,6 +4257,10 @@ impl Brain {
                 ));
             }
         }
+        if d.intent == Intent::Refuse {
+            // The next customer's dialog, straight in this one's place, gets its own time.
+            self.no_sell_since = None;
+        }
         if d.intent == Intent::ConfirmRefuse {
             // That customer is leaving; the next one (whose dialog may open straight away,
             // without the shop showing in between) starts afresh.
@@ -4273,7 +4290,7 @@ impl Brain {
         }
         // Sell (or Accept) showing on any look, settled or not: the dialog without it is waited
         // on afresh (see `REFUSE_AFTER`, `UNSOLD_FOR`).
-        if r.button(Button::Sell).is_some() || r.button(Button::Accept).is_some() {
+        if r.sellable() {
             self.no_sell_since = None;
             if let Some(a) = &mut self.attempt {
                 a.unsold = None;
@@ -9046,6 +9063,12 @@ pub mod vision {
             self.button(Button::Sell).is_some()
                 || self.button(Button::Refuse).is_some()
                 || self.button(Button::Accept).is_some()
+        }
+
+        /// The open customer's dialog offers to take what they came with (Sell, or a gift's
+        /// Accept).
+        pub fn sellable(&self) -> bool {
+            self.button(Button::Sell).is_some() || self.button(Button::Accept).is_some()
         }
 
         /// The game window is too tall and narrow to read (the game lays itself out

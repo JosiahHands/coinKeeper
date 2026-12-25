@@ -2211,6 +2211,46 @@ mod bot {
         let (at, why) = clicked(b.decide(&r, t0 + Duration::from_secs(3)));
         assert!(near(at, (318, 319), 6), "{at:?}");
         assert!(why.contains("out of stock"), "{why}");
+        // The next customer in their place, nothing for them either: given its own time.
+        let from = t0 + Duration::from_secs(3);
+        b.clicked(at, from);
+        b.reacted(at);
+        for ms in [500, 700] {
+            let next = b.decide(&r, from + Duration::from_millis(ms));
+            assert!(matches!(next, Action::Wait(_)), "{ms} ms: {next:?}");
+        }
+        let (again, _) = clicked(b.decide(&r, from + Duration::from_millis(850)));
+        assert_eq!(again, at);
+    }
+
+    #[test]
+    fn a_customer_isnt_refused_for_want_of_sell_when_a_fresh_look_shows_it() {
+        let frame = |name: &str| {
+            let img = fixture(name);
+            Frame {
+                width: img.w,
+                height: img.h,
+                rgba: img
+                    .px
+                    .iter()
+                    .flat_map(|p| [p[0], p[1], p[2], 255])
+                    .collect(),
+            }
+        };
+        let (none, sells) = (
+            frame("sell_out_of_stock_1280x673.png"),
+            frame("sell_1280x673.png"),
+        );
+        let r = read("sell_out_of_stock_1280x673.png");
+        let at = r.button(Button::Refuse).expect("Refuse");
+        let check = |unsold| coinkeeper::bot::Recheck::new(&none, &r, 1.0, at).out_of_stock(unsold);
+        assert_eq!(check(true).check(&none), Ok(()));
+        assert_eq!(
+            check(false).check(&sells),
+            Ok(()),
+            "Refuse is there just as it was"
+        );
+        assert!(check(true).check(&sells).is_err());
     }
 
     #[test]
@@ -9800,6 +9840,18 @@ missing_requirements_960x540 1.6 |
                 Action::Click { at, why, .. } => panic!("{ms} ms: {at:?} {why}"),
             }
         }
+        // Nor after the miss that gives up on one: its dialog may still come.
+        let mut b = real_brain(Settings::default());
+        let mut third = t0;
+        for n in 0..3 {
+            third = t0 + Duration::from_secs(10 * n);
+            let (tap, _) = clicked(b.decide(&r, third));
+            b.clicked(tap, third);
+            b.no_reaction(tap, third + Duration::from_millis(400));
+        }
+        let soon = b.decide(&many, third + Duration::from_millis(500));
+        assert!(matches!(soon, Action::Wait(_)), "{soon:?}");
+        clicked(b.decide(&many, third + Duration::from_millis(700)));
         // Misses minutes apart (lag now and then) don't add up to a dead bubble either.
         let mut b = real_brain(Settings::default());
         for n in 0..6 {
