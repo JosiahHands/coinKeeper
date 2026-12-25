@@ -9728,6 +9728,40 @@ missing_requirements_960x540 1.6 |
     }
 
     #[test]
+    fn a_complete_passing_by_is_no_reason_to_recentre() {
+        // Live, v0.5.1 in testing: a "COMPLETE" out of view at the counter showed for a moment as
+        // the camera glided. 11 taps in 6 minutes, 8 held back (the tag gone by then), and 6
+        // of those still led to a trip through Design and Edit Shop.
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let quiet = build_shop(30_000_000);
+        let mut complete = quiet.clone();
+        complete
+            .buttons
+            .push((Button::FurnitureComplete, (303, 119)));
+        let taps = |a: &Action| matches!(a, Action::Click { at, .. } if *at == (303, 119));
+        let mut b = build_brain(no_build());
+        b.view_still(Duration::ZERO);
+        let a = b.decide(&complete, t0);
+        assert!(!taps(&a), "the view still moving: {a:?}");
+        // At rest it is tapped...
+        b.view_still(Duration::from_millis(300));
+        let a = b.decide(&complete, ms(300));
+        assert!(taps(&a), "{a:?}");
+        // ...but held back, the tag gone: the camera wasn't moved, nothing to bring back.
+        b.held((303, 119), ms(350));
+        let a = b.decide(&quiet, ms(500));
+        assert!(!recenters(&a), "{a:?}");
+        // One that went in may have moved it.
+        let a = b.decide(&complete, ms(8_000));
+        assert!(taps(&a), "{a:?}");
+        b.clicked((303, 119), ms(8_000));
+        b.reacted((303, 119));
+        let a = b.decide(&quiet, ms(9_000));
+        assert!(recenters(&a), "{a:?}");
+    }
+
+    #[test]
     fn the_camera_settles_from_when_go_back_was_sent() {
         // A click waits out its delay before it is sent: the settle before Done runs from
         // the press, not from when Go back was decided on.
