@@ -1301,22 +1301,7 @@ pub mod screen {
                 if unsafe { IsIconic(hwnd) }.as_bool() {
                     restore_quietly(hwnd);
                 }
-                let mut target = POINT {
-                    x: x as i32,
-                    y: y as i32,
-                };
-                // SAFETY: valid window handle and point.
-                let on_screen = unsafe {
-                    let _ = ClientToScreen(hwnd, &mut target);
-                    !MonitorFromPoint(target, MONITOR_DEFAULTTONULL).is_invalid()
-                };
-                if !on_screen {
-                    return Err(
-                        "That part of the Shop Titans window is off-screen; move the \
-                         window fully onto a monitor (it can stay behind other windows)."
-                            .into(),
-                    );
-                }
+                let size = self.client_rect()?;
                 let game = Game(hwnd);
                 // Told it's active, so to be told it's inactive again.
                 let activated = Cell::new(false);
@@ -1338,22 +1323,38 @@ pub mod screen {
                 // sync). The cursor is lent shortly before that next pump, which keeps the loan
                 // short. The frame's length comes from the last click; the first click measures
                 // it with a second sync.
+                //
+                // `one` is held from the look to the end, after the stand-in is down (declared
+                // first, dropped last): the stand-in, its target and the hooks are one set for
+                // all windows, and another click ending would take ours down with the cursor
+                // away. Taken before the look, so a wait for it never makes the look old, and
+                // let go when the user moves, so no other click waits for them on our account.
                 let deadline = Instant::now() + super::BACKGROUND_STILL_WAIT;
-                let mut looked: Option<Instant> = None;
-                loop {
-                    if let Err(e) = guard.cancelled() {
-                        deactivate();
-                        return Err(e);
-                    }
-                    let next = super::settle(mouse_still_for(target), looked.map(|t| t.elapsed()));
+                let mut looked: Option<(Instant, std::sync::MutexGuard<'static, ()>)> = None;
+                let (target, one) = loop {
+                    // (Aimed again each time: the user may move the game's window meanwhile.)
+                    let target = match guard.cancelled().and_then(|()| aim(hwnd, x, y)) {
+                        Ok(target) => target,
+                        Err(e) => {
+                            deactivate();
+                            return Err(e);
+                        }
+                    };
+                    let ago = looked.as_ref().map(|(since, _)| since.elapsed());
+                    let next = super::settle(mouse_still_for(target), ago);
                     if next != Settle::Press && Instant::now() >= deadline {
                         deactivate();
                         return Err(super::USER_BUSY_ERR.into());
                     }
                     match next {
-                        Settle::Press => break,
+                        Settle::Press => {
+                            if let Some((_, one)) = looked.take() {
+                                break (target, one);
+                            }
+                        }
                         Settle::Look => {
-                            looked = Some(Instant::now());
+                            let one = lock(&ONE_CLICK);
+                            looked = Some((Instant::now(), one));
                             // A game that really is the foreground window is told it's active
                             // all the same (measured live: its input can be asleep even then,
                             // and the message wakes it), but not told it's inactive afterwards.
@@ -1372,7 +1373,7 @@ pub mod screen {
                         }
                         Settle::Wait(nap) => guard.pause(nap, || self.capture()),
                     }
-                }
+                };
                 // Out of the user's sight: a stand-in shows their cursor where it rests while
                 // the real one is lent (dropped after the loan, so the cursor is back first).
                 // Putting it up waits for the screen: asked for now, it goes up while the click
@@ -1415,8 +1416,14 @@ pub mod screen {
                     return Err(e);
                 }
                 let lp = (y as isize) << 16 | x as isize;
-                // Still still? (Dropping a loan the user moved during undoes it.)
-                let loan = match mouse_still(target).then(|| CursorLoan::start(target)) {
+                // Still still, and the game's window where it was aimed at and as big as it was?
+                // (The game takes the press where the cursor is, so a click aimed before the
+                // window moved would press something else. Dropping a loan the user moved during
+                // undoes it.)
+                let in_place = aim(hwnd, x, y).is_ok_and(|t| t == target)
+                    && self.client_rect().is_ok_and(|r| r == size);
+                let still = in_place && mouse_still(target);
+                let loan = match still.then(|| CursorLoan::start(target, &one)) {
                     Some(Ok(loan)) if !loan.user_moved() => loan,
                     Some(Err(e)) => {
                         deactivate();
@@ -1560,6 +1567,24 @@ pub mod screen {
                 let now = unsafe { GetTickCount() };
                 Duration::from_millis(now.wrapping_sub(self.user_input_tick.get()) as u64)
             }
+        }
+
+        /// Where the client pixel (`x`, `y`) of `hwnd` is on screen now.
+        fn aim(hwnd: HWND, x: u32, y: u32) -> Result<POINT, String> {
+            let mut p = POINT {
+                x: x as i32,
+                y: y as i32,
+            };
+            // SAFETY: valid window handle and point.
+            let on_screen = unsafe {
+                let _ = ClientToScreen(hwnd, &mut p);
+                !MonitorFromPoint(p, MONITOR_DEFAULTTONULL).is_invalid()
+            };
+            on_screen.then_some(p).ok_or_else(|| {
+                "That part of the Shop Titans window is off-screen; move the window fully onto a \
+                 monitor (it can stay behind other windows)."
+                    .into()
+            })
         }
 
         /// Un-minimize without activating, then send to the back so it doesn't cover the user's
@@ -1743,8 +1768,9 @@ pub mod screen {
             ours_seen: 0,
         });
 
-        /// Only one click borrows the cursor at a time, even with several [`Window`]s.
-        static ONE_LOAN: Mutex<()> = Mutex::new(());
+        /// Only one click borrows the cursor (and puts up a [`Veil`]) at a time, even with
+        /// several [`Window`]s.
+        static ONE_CLICK: Mutex<()> = Mutex::new(());
 
         /// The user's cursor, lent to the game for one click. While it lasts, low-level mouse
         /// and keyboard hooks swallow all of the user's input (so nothing they do lands at the
@@ -1752,15 +1778,18 @@ pub mod screen {
         /// Ctrl-click or a click then Alt+Tab, keep their order) and remember it. Dropping the
         /// loan replays it all in order, each mouse event where the user's pointer was at the
         /// time, then puts the cursor where their pointer is now.
-        struct CursorLoan {
+        struct CursorLoan<'a> {
             target: POINT,
             _hook: HookThread,
-            _one: std::sync::MutexGuard<'static, ()>,
+            /// The click's hold on [`ONE_CLICK`].
+            _one: &'a std::sync::MutexGuard<'static, ()>,
         }
 
-        impl CursorLoan {
-            fn start(target: POINT) -> Result<Self, String> {
-                let one = lock(&ONE_LOAN);
+        impl<'a> CursorLoan<'a> {
+            fn start(
+                target: POINT,
+                one: &'a std::sync::MutexGuard<'static, ()>,
+            ) -> Result<Self, String> {
                 let mut home = POINT::default();
                 // SAFETY: valid out-pointer; plain metric queries.
                 let (screen, remote) = unsafe {
@@ -1819,7 +1848,7 @@ pub mod screen {
             }
         }
 
-        impl Drop for CursorLoan {
+        impl Drop for CursorLoan<'_> {
             fn drop(&mut self) {
                 // Replay while still holding, so whatever the user does meanwhile is held too
                 // and replayed next, in order. Once nothing is left, put the cursor where their
@@ -2133,11 +2162,15 @@ pub mod screen {
         /// [`await_hooks`].
         fn post_hooks(msg: u32) -> Result<u64, String> {
             let id = hook_thread()?;
+            // Numbered and posted in one step (one asker at a time): the thread handles requests
+            // in the order posted, and `await_hooks` takes any later number for an answer too.
+            let one = lock(&HOOKS_DONE.0);
             let want = HOOKS_ASKED.fetch_add(1, Ordering::SeqCst) + 1;
             // SAFETY: posting to our own thread, which has a message queue.
             if let Err(e) = unsafe { PostThreadMessageW(id, msg, WPARAM(want as usize), LPARAM(0)) }
             {
                 // The thread is gone: start a new one next time.
+                drop(one);
                 let mut known = lock(&HOOK_THREAD);
                 if *known == Some(id) {
                     *known = None;
@@ -2186,8 +2219,10 @@ pub mod screen {
             }
         }
 
-        /// How long putting the stand-in up waits for the real cursor to go blank over it.
-        const VEIL_WAIT: Duration = Duration::from_millis(30);
+        /// How long putting the stand-in up waits for the real cursor to go blank over it. Past
+        /// it the click goes ahead in sight, so it's generous: as long as v0.5.1 waited. Free
+        /// as a rule (live, 0.5.2 dev: not one of 4,996 clicks took even 30 ms).
+        const VEIL_WAIT: Duration = Duration::from_millis(60);
 
         /// Ask the hook thread to put up the stand-in cursor (`WM_VEIL_ON`) or take it down.
         const WM_VEIL_ON: u32 = WM_APP + 3;
@@ -2223,7 +2258,8 @@ pub mod screen {
             fn finish(mut self) -> Option<Veil> {
                 let up = await_hooks(self.asked).is_ok() && lock(&VEIL).blank_seen;
                 self.done = up;
-                up.then_some(Veil)
+                // (Not `then_some`: a `Veil` made and dropped here would ask for it down twice.)
+                up.then(|| Veil)
             }
         }
 

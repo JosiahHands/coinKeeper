@@ -734,6 +734,38 @@ const SALE_DIALOG_LOCK: Duration = Duration::from_millis(380);
 /// 260 ms): a click on it waits until this long after it began to move. Clicks elsewhere
 /// don't wait for it.
 const BAR_SLIDE: Duration = Duration::from_millis(400);
+
+/// When the shop's bottom bar last began to move (see [`BAR_SLIDE`]).
+pub struct BarSlide {
+    moved: Instant,
+    still: bool,
+}
+
+impl BarSlide {
+    pub fn new(now: Instant) -> Self {
+        Self {
+            moved: now,
+            still: true,
+        }
+    }
+
+    /// A look at `now`: the screen read `before` and now `read` (none: the very same picture,
+    /// not read again, so the bar held still too; not counting that left the next slide with
+    /// the last one's start, its wait long over).
+    pub fn see(&mut self, before: Option<&Reading>, read: Option<&Reading>, now: Instant) {
+        let still = read.is_none_or(|r| before.is_some_and(|b| b.same_bar(r)));
+        if !still && self.still {
+            self.moved = now;
+        }
+        self.still = still;
+    }
+
+    /// From when a click on the bar may go in.
+    pub fn rest(&self) -> Instant {
+        self.moved + BAR_SLIDE
+    }
+}
+
 /// The pause before the next look at a screen that hasn't settled (see `UI_SETTLE`).
 const UNSETTLED_LOOK: Duration = Duration::from_millis(3);
 /// Act on a screen whose buttons keep moving after this long anyway.
@@ -777,6 +809,9 @@ struct Pending {
     /// ...a second tap on a kind that didn't react to the first: given all of
     /// [`REACT_TIMEOUT`], since no answer to it locks the kind.
     retry: bool,
+    /// ...on a kind not selected yet (the size of the work space it was read in): also judged by
+    /// the box that selects it (see [`kind_selected`]).
+    kind: Option<(u32, u32)>,
     /// A tap on a dialog's "more" marker: judged by its text (see [`Thumb::line_changed`]).
     line: bool,
 }
@@ -828,9 +863,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
     let mut still_looks = 0u32;
     // When a customer's dialog last opened (see `SALE_DIALOG_LOCK`).
     let mut dialog_opened = Instant::now();
-    // When the bottom bar last began to move (see `BAR_SLIDE`).
-    let mut bar_moved = Instant::now();
-    let mut bar_still = true;
+    let mut bar = BarSlide::new(Instant::now());
     // The picture before, and since when it has held still as a whole (see `VIEW_STILL_FOR`).
     let mut seen_before: Option<Thumb> = None;
     let mut view_still_since = Instant::now();
@@ -1098,7 +1131,14 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                 thumb.reacted(&p.before, p.at)
                     || (p.intent == Intent::StartCraft && thumb.message_shown(&p.before))
             };
-            if greyed || reacted {
+            let selected = !reacted
+                && p.kind
+                    .is_some_and(|size| kind_selected(&frame, size, p.work_at));
+            if selected {
+                // (Its cards may come in after the box: the menu settles afresh first.)
+                last = None;
+            }
+            if greyed || reacted || selected {
                 if p.prompt() {
                     if quick_answers.len() == QUICK_KEPT {
                         quick_answers.pop_front();
@@ -1187,11 +1227,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
             if reading.selling() && last.as_ref().is_none_or(|(_, r)| !r.selling()) {
                 dialog_opened = seen_at;
             }
-            let bar = last.as_ref().is_some_and(|(_, r)| r.same_bar(&reading));
-            if !bar && bar_still {
-                bar_moved = seen_at;
-            }
-            bar_still = bar;
+            bar.see(last.as_ref().map(|(_, r)| r), Some(&reading), seen_at);
             if stable {
                 still_looks += 1;
             } else {
@@ -1203,6 +1239,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
         } else {
             // Nothing moved at all: the UI is as still as it gets.
             still_looks += 1;
+            bar.see(None, None, seen_at);
             last.take().map(|(_, r)| r).unwrap_or_default()
         };
         // Kept as read: a still frame reuses it, and only a real reading of the energy counter
@@ -1329,7 +1366,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                 // A click on the bottom bar while it slides in waits for it to come to rest,
                 // then looks again: only then is the button where it will be pressed. (Nothing
                 // was pressed: the step decided on is undone.)
-                let rest = bar_moved + BAR_SLIDE;
+                let rest = bar.rest();
                 if Instant::now() < rest
                     && reading.buttons.iter().any(|&(b, p)| b.on_bar() && p == at)
                 {
@@ -1360,6 +1397,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                 let spend = brain.spending();
                 let pay = brain.buying();
                 let recheck = Recheck::new(&frame, &reading, hud, at)
+                    .out_of_stock(intent == Intent::Refuse && !reading.sellable())
                     .spending(spend)
                     .buying(pay);
                 let still_wanted = || {
@@ -1424,6 +1462,9 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                             why,
                             cards: brain.judges_by_cards(at),
                             retry: brain.retries_kind(at),
+                            kind: (reading.craft_kinds.contains(&at)
+                                && !kind_selected(&frame, reading.size, at))
+                            .then_some(reading.size),
                             line: intent == Intent::Read && reading.more == Some(at),
                             intent,
                             sent: now,
@@ -2122,6 +2163,17 @@ fn work_crop(frame: &Frame, size: (u32, u32), r: vision::Rect) -> vision::Image 
     vision::Image { w, h, px }.resize(r.w.max(1), r.h.max(1))
 }
 
+/// Is the kind of the crafting menu at `at` (in the work space, of `size`) the selected one on
+/// `frame`? Between two kinds with few cards, or none ("Empty!"), next to nothing else on the
+/// screen changes, and that box is barely darker than the bar (measured live: 37 taps in 2 h
+/// that did select their kind, most on the enchantments, were taken for no reaction and waited
+/// out, 0.4 s each or more).
+pub fn kind_selected(frame: &Frame, size: (u32, u32), at: (u32, u32)) -> bool {
+    let (x, y) = (at.0.saturating_sub(12), at.1.saturating_sub(22));
+    let above = work_crop(frame, size, vision::Rect::new(x, y, 24, 10));
+    vision::kind_boxed(&above, (at.0 - x, at.1 - y))
+}
+
 /// Half the size of the area around a click that [`Recheck`] compares (work-space pixels).
 const RECHECK_HALF: (u32, u32) = (24, 16);
 /// Share of that area that may change between deciding on a click and sending it (a pulsing
@@ -2149,6 +2201,8 @@ pub struct Recheck {
     /// What vision saw at the spot, and where.
     target: Option<(String, vision::Rect)>,
     patch: vision::Image,
+    /// A customer turned away for want of Sell: the fresh frame must not show it either.
+    unsold: bool,
     /// A build being paid for: the fresh frame must show the same price, and gold that agrees.
     spend: Option<Spend>,
     /// A market buy being paid for: likewise, on "Buy From Market" (see [`Recheck::buying`]).
@@ -2161,6 +2215,12 @@ impl Recheck {
     /// both, so a misread on the frame decided on is never paid for).
     pub fn spending(self, spend: Option<Spend>) -> Self {
         Self { spend, ..self }
+    }
+
+    /// The click turns a customer away because their dialog shows no Sell: held back if the
+    /// fresh frame does show it (or Accept).
+    pub fn out_of_stock(self, unsold: bool) -> Self {
+        Self { unsold, ..self }
     }
 
     /// The click buys on the market for `pay` (see [`Brain::buying`]): also held back unless
@@ -2187,6 +2247,7 @@ impl Recheck {
             hud,
             target,
             patch: work_crop(frame, size, Self::area(at, RECHECK_HALF)),
+            unsold: false,
             spend: None,
             buy: None,
         }
@@ -2213,15 +2274,19 @@ impl Recheck {
             return Err(COSTLY_HELD.into());
         }
         let fresh =
-            (self.target.is_some() || self.spend.is_some() || self.buy.is_some()).then(|| {
-                let hud = self.hud;
-                busy_while(
-                    || vision::Library::get().read(&Canvas::from_frame_hud(frame, hud)),
-                    meanwhile,
-                )
-            });
+            (self.target.is_some() || self.unsold || self.spend.is_some() || self.buy.is_some())
+                .then(|| {
+                    let hud = self.hud;
+                    busy_while(
+                        || vision::Library::get().read(&Canvas::from_frame_hud(frame, hud)),
+                        meanwhile,
+                    )
+                });
         if fresh.as_ref().is_some_and(|r| r.size != self.size) {
             return Err("the window changed size".into());
+        }
+        if self.unsold && fresh.as_ref().is_some_and(vision::Reading::sellable) {
+            return Err("the customer can be sold to after all".into());
         }
         if let Some(pay) = self.buy {
             let r = fresh.as_ref().ok_or("the screen didn't read")?;
@@ -2638,6 +2703,11 @@ const READ_RETRY: Duration = Duration::from_millis(1500);
 /// A click held back right before it was sent (the target moved away, a popup slid over it):
 /// leave that spot alone this long, enough for the screen to settle.
 const HELD_COOLDOWN: Duration = Duration::from_secs(1);
+/// The city's Shop, pressed, is pressed again only if the city still shows this long after
+/// (live, the city moving passed for a reaction within milliseconds with Shop still showing,
+/// and 28 of 34 returns pressed it twice; where the second press never went in, Shop was gone
+/// 230 to 290 ms after the first, and it was within 500 ms every time).
+const SHOP_RETRY: Duration = Duration::from_secs(1);
 /// Advance a tutorial text box that has no arrow after it has sat this long.
 const TEXT_ADVANCE_AFTER: Duration = Duration::from_secs(2);
 /// A customer dialog without Sell (the item is out of stock; it offers Restock instead) is
@@ -2656,6 +2726,25 @@ const WARNING_NO_LEFT_OF_YES: u32 = vision::NO_LEFT_OF_YES;
 const ERRAND_STEP_TIMEOUT: Duration = Duration::from_secs(12);
 /// ...or once a screen the bot knows has held still this long without it.
 const ERRAND_STILL_GIVE_UP: Duration = Duration::from_secs(3);
+/// ...or, on a quest area's dialog, once it has shown no Explore this long after the area was
+/// tapped (no heroes free). Measured live: of 77 such dialogs, 16 showed Explore, all within
+/// 371 ms; the other 61 never did, and each was waited on for 3 s.
+const NO_EXPLORE_AFTER: Duration = Duration::from_millis(750);
+/// Buttons that take the game to another screen, and go with the one they are on: an errand's
+/// press on one still showing [`PRESS_AGAIN_AFTER`] later wasn't taken (live: a Go back pressed
+/// while Edit Shop's camera still moved, a Design and a Done after minutes of an idle shop; 3 to
+/// 6 s lost each), and is made once more. Until then nothing else is started from that screen:
+/// it is on its way out (live, v0.5.1: Design pressed just as the city opened, to look into
+/// expanding the shop, in 3 of 5 runs: 3 s lost in the city, and no look for two hours).
+const LEAVES: [Button; 5] = [
+    Button::City,
+    Button::Design,
+    Button::EditShop,
+    Button::GoBack,
+    Button::DesignDone,
+];
+/// (Measured live: the shop is gone 234 to 677 ms after City was pressed, 84 times.)
+const PRESS_AGAIN_AFTER: Duration = Duration::from_secs(1);
 /// While the shop shows a free crafting slot, open the crafting menu at most this often; when the
 /// menu had nothing that could be crafted, wait this long before looking again.
 const CRAFT_RETRY: Duration = Duration::from_secs(8);
@@ -2750,6 +2839,8 @@ struct Errand {
     steps: &'static [Step],
     next: usize,
     since: Instant,
+    /// The step before was pressed a second time (see [`LEAVES`]).
+    again: bool,
 }
 
 /// One step of an errand: click `button` once it shows up. Optional steps are skipped
@@ -2814,8 +2905,12 @@ const CRAFT_MENU_GRACE: Duration = Duration::from_secs(3);
 /// gives up on getting there.
 const CRAFT_NAV_TRIES: u32 = 3;
 /// A kind of the crafting menu that didn't react to a tap is locked (greyed out: measured live,
-/// the enchantments past the ones unlocked): it isn't tapped again for this long.
+/// the enchantments past the ones unlocked): it isn't tapped again for this long...
 const CRAFT_LOCKED_FOR: Duration = Duration::from_secs(60 * 60);
+/// ...once this many looks in a row found it so, and never one that has shown this session.
+/// (Live, runs 21 to 25: the game ignored 10 taps on the seventh kind, in three categories where
+/// it works, and one look's two misses hid its recipes for the hour.)
+const CRAFT_LOCKED_LOOKS: u32 = 2;
 /// When a look that gave up on a tab or kind found nothing craftable, look again this soon
 /// (not [`NOTHING_TO_CRAFT_WAIT`]: the recipes may be there).
 const CRAFT_SKIPPED_WAIT: Duration = Duration::from_secs(2 * 60);
@@ -2883,8 +2978,13 @@ struct CraftTrip {
     /// (back to it when the click for this one did nothing).
     view: Option<(usize, usize)>,
     view_was: Option<(usize, usize)>,
+    /// `view` is a guess: a tap on that kind did nothing and which one shows didn't read, so it
+    /// was taken as selected already. No kind is locked on the strength of it.
+    guessed: bool,
     /// The card the click just decided on taps, and the recipe last tapped.
     tapping: Option<(u32, u32)>,
+    /// The card whose tap was held back, until another tab or kind shows.
+    card_held: Option<(u32, u32)>,
     tapped: Option<Recipe>,
     /// Clicks decided on to get to each tab (kind `None`) or kind (see [`CRAFT_NAV_TRIES`]).
     tries: Vec<((usize, Option<usize>), u32)>,
@@ -2917,9 +3017,11 @@ const GO_TO_CITY: &[Step] = &[step(Button::City, Intent::Navigate)];
 /// elsewhere, and customers then queue out of sight: once a live session lost 45 minutes of
 /// sales so. Design and "Done" alone only put the camera back where it was before design mode
 /// (live, v0.4.4: on a big HUD the counter under the crafting bar, no sale for 12 minutes; a
-/// game restart came back to the same view).
+/// game restart came back to the same view). A tap on a "COMPLETE" there is no room for opens
+/// design mode by itself: Design is then skipped (live: waited for 3 s there, 9 times in 5 runs,
+/// then design mode left and the whole trip made after all).
 const RECENTER: &[Step] = &[
-    step(Button::Design, Intent::Navigate),
+    optional(Button::Design, Intent::Navigate),
     step(Button::EditShop, Intent::Navigate),
     step(Button::GoBack, Intent::Close),
     settled(step(Button::DesignDone, Intent::Close), RECENTER_SETTLE),
@@ -3323,6 +3425,8 @@ impl GoldWatch {
 #[derive(Clone, Copy, Debug)]
 enum Timer {
     Craft,
+    /// The next look at what is new in the crafting menu (`craft_peek_next`).
+    Peek,
     Goals,
     City,
     Quest,
@@ -3331,6 +3435,16 @@ enum Timer {
     Expand,
     Slot,
     Requests,
+}
+
+impl Timer {
+    /// Its round begins with a click on the shop's bottom bar (see [`Button::on_bar`]).
+    fn on_bar(self) -> bool {
+        matches!(
+            self,
+            Timer::Craft | Timer::Peek | Timer::Goals | Timer::City | Timer::Expand
+        )
+    }
 }
 
 /// A click decided on, and the close button (X) showing when it was: once the game reacts,
@@ -3361,6 +3475,8 @@ struct Try {
     /// The build it pays for (an `Upgrade`, `Expand` or `BuySlot` click): its gold counts as
     /// spent once it went through.
     spend: Option<Spend>,
+    /// The city's Shop, back to the shop (see [`SHOP_RETRY`]).
+    to_shop: bool,
 }
 
 impl Try {
@@ -3412,9 +3528,12 @@ pub struct Brain {
     not_customers: Vec<((u32, u32), Instant)>,
     /// Spots a bubble was given up on (no reaction), how many times, and when last.
     dead_bubbles: Vec<((u32, u32), u32, Instant)>,
-    /// Kinds of the crafting menu (category, kind) a tap on did nothing, and when: locked (the
-    /// game greys them out). Not tapped again for [`CRAFT_LOCKED_FOR`].
-    craft_locked: Vec<((usize, usize), Instant)>,
+    /// Kinds of the crafting menu (category, kind) taps on did nothing, for how many looks and
+    /// when last: locked (the game greys them out) from [`CRAFT_LOCKED_LOOKS`] on. Not tapped
+    /// again for [`CRAFT_LOCKED_FOR`].
+    craft_locked: Vec<((usize, usize), u32, Instant)>,
+    /// Kinds that have read as selected this session: never locked.
+    craft_shown: Vec<(usize, usize)>,
     /// Bubbles tapped as customers lately, and how many taps in a row the game didn't react to.
     bubble_misses: Vec<((u32, u32), u32, Instant)>,
     /// Since when nothing on screen has been recognized.
@@ -3681,6 +3800,7 @@ impl Brain {
             not_customers: Vec::new(),
             dead_bubbles: Vec::new(),
             craft_locked: Vec::new(),
+            craft_shown: Vec::new(),
             bubble_misses: Vec::new(),
             errand_undo: None,
             view_still: Duration::ZERO,
@@ -3901,9 +4021,11 @@ impl Brain {
         self.settings = settings;
     }
 
-    /// The click just decided on couldn't be sent (the user was busy with the mouse): an
-    /// errand repeats that step instead of moving past it.
+    /// The click just decided on couldn't be sent (the user was busy with the mouse, the
+    /// bottom bar still sliding in): an errand repeats that step instead of moving past it, and
+    /// one it was to begin hasn't begun.
     pub fn click_failed(&mut self) {
+        self.unstart();
         if let (Some(i), Some(e)) = (self.errand_undo.take(), self.errand.as_mut()) {
             e.next = i;
         }
@@ -3920,6 +4042,23 @@ impl Brain {
         self.tapped_bubble = None;
         self.decided = None;
         self.spending = None;
+    }
+
+    /// The click on the bottom bar that was to begin a round (crafting, Goals, the city, a look
+    /// into expanding) wasn't sent: it is as due as it was before. (Live, 143 of 439 presses on
+    /// Craft were dropped for the bar sliding in, and its timer kept: the next came 8 s later, a
+    /// dropped look in Goals 10 minutes later. A re-centring goes on from the same step instead,
+    /// see [`RECENTER`].)
+    fn unstart(&mut self) {
+        if let Some((t, before)) = self.armed.take_if(|(t, _)| t.on_bar()) {
+            *self.timer(t) = before;
+            if self.errand_undo == Some(0) {
+                self.errand = None;
+            }
+            if matches!(t, Timer::Expand) {
+                self.build = None;
+            }
+        }
     }
 
     /// The click decided on for `at` was held back (the spot changed, or something costly is
@@ -3951,6 +4090,11 @@ impl Brain {
         // left alone while its spot cools.
         if self.crafting.as_ref().is_some_and(|t| !t.in_menu) {
             self.crafting = None;
+        }
+        if let Some(trip) = self.crafting.as_mut()
+            && trip.tapping == Some(at)
+        {
+            trip.card_held = Some(at);
         }
         self.untap();
         if let Some((t, before)) = self.armed.take() {
@@ -3991,10 +4135,12 @@ impl Brain {
         // An errand's next step waits from when this one was sent, not decided on: a click
         // waits out its delay first (up to two seconds), which left the camera half a second
         // to settle on the counter after Go back.
-        if self.errand_undo.is_some()
+        if let Some(i) = self.errand_undo
             && let Some(e) = self.errand.as_mut()
         {
             e.since = e.since.max(now);
+            // (Not moved on: the step before was pressed once more.)
+            e.again = i == e.next;
         }
         // Only taps actually sent count towards a burst (one held back or failed doesn't), and
         // only they are judged by the "Ready" labels after them.
@@ -4114,9 +4260,9 @@ impl Brain {
                 ));
             }
         }
-        // A kind of the crafting menu that didn't react: tapped again at once (no cooldown),
-        // and if that does nothing either it is locked: it counts as looked at (not as one the
-        // trip couldn't get to), and isn't tapped again for a while.
+        // A kind of the crafting menu that didn't react: tapped once more (no cooldown), and if
+        // that does nothing either it counts as looked at. It may be locked (see
+        // `CRAFT_LOCKED_LOOKS`): then it isn't tapped again for a while.
         if let Some(trip) = self.crafting.as_mut().filter(|t| t.in_menu)
             && let Some(((_, None), p)) = trip.nav_at
             && p == at
@@ -4130,25 +4276,51 @@ impl Brain {
         {
             trip.nav_at = None;
             self.recent.retain(|&(q, _)| q != at);
-            if trip.view_was.is_none_or(|v| v.0 != tab) {
+            let unknown = trip.view_was.is_none_or(|v| v.0 != tab);
+            let again = trip.nav_missed.contains(&(tab, kind));
+            // The view is still the one before (not the one asked for: taking that for what
+            // shows would forget a lock, and file what shows under it).
+            trip.view = trip.view_was;
+            if unknown && trip.surveying {
                 // Which kind showed didn't read (as a category opens on its first): this one may
                 // have been selected already, and a tap on it does nothing. Taken as showing.
+                // (Not on the way to a recipe: its card would show, so the tap was ignored. It
+                // is tapped again, up to `CRAFT_NAV_TRIES`.)
                 trip.view = Some((tab, kind));
-            } else if trip.nav_missed.contains(&(tab, kind)) {
-                // The view is still the one before (not the one asked for: taking that for
-                // what shows would forget this lock, and file what shows under it).
-                trip.view = trip.view_was;
+                trip.guessed = true;
+            } else if again && trip.guessed {
+                // It may be the one showing, the guess wrong: no lock, just not this trip.
+                trip.skipped = true;
                 if !trip.seen.contains(&(tab, kind)) {
                     trip.seen.push((tab, kind));
                 }
-                self.craft_locked.retain(|&(v, t)| {
-                    v != (tab, kind) && now.saturating_duration_since(t) < CRAFT_LOCKED_FOR
-                });
-                self.craft_locked.push(((tab, kind), now));
-            } else {
-                trip.view = trip.view_was;
+            } else if again && !unknown {
+                if !trip.seen.contains(&(tab, kind)) {
+                    trip.seen.push((tab, kind));
+                }
+                let locked = !self.craft_shown.contains(&(tab, kind)) && {
+                    let i = self.craft_locked.iter().position(|l| l.0 == (tab, kind));
+                    let looks = i.map_or(0, |i| self.craft_locked.swap_remove(i).1) + 1;
+                    self.craft_locked.push(((tab, kind), looks, now));
+                    looks >= CRAFT_LOCKED_LOOKS
+                };
+                // (Not locked: one the trip couldn't get to.)
+                trip.skipped |= !locked;
+            } else if !again {
                 trip.nav_missed.push((tab, kind));
             }
+        }
+        // A crafting card that didn't react may be tapped again at once if it still shows
+        // craftable (live: 5.2 s each time, waiting for its spot to cool). The tap keeps the
+        // slot it was counted for ([`Brain::clicked`]): should the craft have started after all,
+        // no more cards are tapped than there are free slots (past that, the game offers to buy
+        // one with gems).
+        if self.crafting.as_ref().is_some_and(|t| t.in_menu)
+            && self
+                .decided
+                .is_some_and(|d| d.at == at && d.intent == Intent::StartCraft)
+        {
+            self.recent.retain(|&(q, _)| q != at);
         }
         if self
             .decided
@@ -4209,7 +4381,6 @@ impl Brain {
                 .saturating_mul(1 << (times - 1).min(8))
                 .min(DEAD_BUBBLE_MAX);
             self.not_customers.push((at, now + alone));
-            self.tapped_bubble = None;
             self.notes.push(format!(
                 "A bubble at {},{} didn't react to {misses} taps; leaving it alone for {} min",
                 at.0,
@@ -4243,8 +4414,16 @@ impl Brain {
     /// away (e.g. Sell for the next customer, the next line of a dialog). A click meant to get
     /// something done is judged by the next screen ([`Brain::decide`]).
     pub fn reacted(&mut self, at: (u32, u32)) {
-        self.recent.retain(|&(p, _)| p != at);
-        let Some(d) = self.decided.take().filter(|d| d.at == at) else {
+        let decided = self.decided.take().filter(|d| d.at == at);
+        if decided.is_some_and(|d| d.to_shop) {
+            // (Its spot cools for [`SHOP_RETRY`] from the press.)
+            for (_, t) in self.recent.iter_mut().filter(|(p, _)| *p == at) {
+                *t = t.checked_sub(CLICK_COOLDOWN - SHOP_RETRY).unwrap_or(*t);
+            }
+        } else {
+            self.recent.retain(|&(p, _)| p != at);
+        }
+        let Some(d) = decided else {
             return;
         };
         // What may bring items into stock (see `NothingSpare`). A finished trade that isn't
@@ -4267,10 +4446,28 @@ impl Brain {
                 ));
             }
         }
+        if d.intent == Intent::Refuse {
+            // The next customer's dialog, straight in this one's place, gets its own time.
+            self.no_sell_since = None;
+        }
         if d.intent == Intent::ConfirmRefuse {
             // That customer is leaving; the next one (whose dialog may open straight away,
             // without the shop showing in between) starts afresh.
             self.next_customer();
+        }
+        // (The tap on it taken, the kind it was for shows: no guess.)
+        if d.intent == Intent::Navigate
+            && let Some(trip) = self.crafting.as_mut()
+        {
+            trip.guessed = false;
+        }
+        // Another tab or kind of the crafting menu shows: the card held back is gone, the one in
+        // its place needn't cool. (Live: the best recipe of the next view was often there, and
+        // waited 0.65 s for nothing.)
+        if d.intent == Intent::Navigate
+            && let Some(card) = self.crafting.as_mut().and_then(|t| t.card_held.take())
+        {
+            self.recent.retain(|&(p, _)| p != card);
         }
         if d.intent.finishes() {
             self.attempt = Some(d);
@@ -4296,7 +4493,7 @@ impl Brain {
         }
         // Sell (or Accept) showing on any look, settled or not: the dialog without it is waited
         // on afresh (see `REFUSE_AFTER`, `UNSOLD_FOR`).
-        if r.button(Button::Sell).is_some() || r.button(Button::Accept).is_some() {
+        if r.sellable() {
             self.no_sell_since = None;
             if let Some(a) = &mut self.attempt {
                 a.unsold = None;
@@ -4828,6 +5025,7 @@ impl Brain {
     fn timer(&mut self, t: Timer) -> &mut Option<Instant> {
         match t {
             Timer::Craft => &mut self.craft_next,
+            Timer::Peek => &mut self.craft_peek_next,
             Timer::Goals => &mut self.goals_next,
             Timer::City => &mut self.city_next,
             Timer::Quest => &mut self.quest_next,
@@ -4881,6 +5079,7 @@ impl Brain {
             steps,
             next: 0,
             since: now,
+            again: false,
         });
         // Every errand is paced by its timer (the city, Goals, the market, a re-centring).
         // Crafting is not an errand: see `start_crafting`.
@@ -4967,6 +5166,7 @@ impl Brain {
                     _ => None,
                 },
                 spend: self.spending,
+                to_shop: r.button(Button::Shop) == Some(at),
             }),
             Action::Wait(_) => None,
         };
@@ -5336,7 +5536,7 @@ impl Brain {
                 && let Some(at) = r.button(Button::Craft)
                 && !self.cooling(at, now)
             {
-                self.craft_peek_next = Some(now + NOTHING_TO_CRAFT_WAIT);
+                self.arm(Timer::Peek, Some(now + NOTHING_TO_CRAFT_WAIT));
                 self.start_crafting(now, true);
                 return click(
                     at,
@@ -6865,7 +7065,9 @@ impl Brain {
             skipped: false,
             view: None,
             view_was: None,
+            guessed: false,
             tapping: None,
+            card_held: None,
             tapped: None,
             tries: Vec::new(),
             nav_at: None,
@@ -7046,6 +7248,13 @@ impl Brain {
                 .or_else(|| trip.view.filter(|v| v.0 == t).map(|v| v.1))
                 .map(|k| (t, k))
         });
+        // A kind that reads as selected is no guess.
+        if let Some(v) = view.filter(|_| r.craft_kind.is_some()) {
+            (trip.view, trip.guessed) = (view, false);
+            if !self.craft_shown.contains(&v) {
+                self.craft_shown.push(v);
+            }
+        }
         // Got to that category and kind: clicks to get there start over.
         if let Some(t) = tab {
             trip.tries.retain(|(k, _)| *k != (t, None));
@@ -7053,7 +7262,7 @@ impl Brain {
         // What it shows craftable replaces what was known of it (the recipes still there keep
         // their place in the list, which settles ties).
         if let Some((t, k)) = view {
-            self.craft_locked.retain(|&(v, _)| v != (t, k));
+            self.craft_locked.retain(|l| l.0 != (t, k));
             trip.tries.retain(|(key, _)| *key != (t, Some(k)));
             if !trip.tabs_seen.contains(&t) {
                 trip.tabs_seen.push(t);
@@ -7094,23 +7303,24 @@ impl Brain {
                 break;
             }
             if trip.surveying {
-                // Next, a kind of the category showing not seen yet (the first, if which one
-                // is selected doesn't read), else a category not looked in yet. A view counts
-                // as seen once it shows (not for a click toward it that was held back).
+                // Next, a kind of the category showing not seen yet (also if which one is
+                // selected doesn't read), else a category not looked in yet. A view counts as
+                // seen once it shows (not for a click toward it that was held back). One that
+                // ignored a tap comes after the others, from another view.
                 let here = tab.filter(|t| CRAFT_SURVEY_TABS.contains(t));
                 let kind = here.and_then(|t| {
                     let unseen = |k: &usize| {
                         !trip.seen.contains(&(t, *k))
-                            && !self.craft_locked.iter().any(|&(v, at)| {
-                                v == (t, *k) && now.saturating_duration_since(at) < CRAFT_LOCKED_FOR
+                            && !self.craft_locked.iter().any(|&(v, looks, at)| {
+                                v == (t, *k)
+                                    && looks >= CRAFT_LOCKED_LOOKS
+                                    && now.saturating_duration_since(at) < CRAFT_LOCKED_FOR
                             })
                     };
-                    let k = if view.is_none() {
-                        Some(0).filter(unseen)
-                    } else {
-                        (0..r.craft_kinds.len()).find(unseen)
-                    };
-                    k.and_then(|k| Some((r.craft_kinds.get(k).copied()?, (t, k))))
+                    let k = (0..r.craft_kinds.len())
+                        .filter(unseen)
+                        .min_by_key(|&k| (trip.nav_missed.contains(&(t, k)), k))?;
+                    Some((r.craft_kinds[k], (t, k)))
                 });
                 if let Some((at, v)) = kind {
                     match self.nav(&mut trip, (v.0, Some(v.1)), at, now) {
@@ -7309,7 +7519,33 @@ impl Brain {
     fn errand_step(&mut self, r: &Reading, now: Instant) -> Option<Action> {
         let e = self.errand.as_mut()?;
         loop {
+            let waited = now.saturating_duration_since(e.since);
+            // The step before, its button still showing (see `LEAVES`), and whether to press it
+            // again now.
+            let unanswered = e
+                .next
+                .checked_sub(1)
+                .and_then(|i| e.steps.get(i))
+                .filter(|s| LEAVES.contains(&s.button))
+                .and_then(|s| Some((s.intent, r.button(s.button)?)))
+                .filter(|&(_, at)| !blocked_at(&self.blocked, at, now));
+            let press_again = unanswered
+                .filter(|_| {
+                    waited >= PRESS_AGAIN_AFTER && !e.again && self.view_still >= VIEW_STILL_FOR
+                })
+                .map(|(intent, at)| Action::Click {
+                    at,
+                    why: e.name.to_string(),
+                    intent,
+                });
             let Some(s) = e.steps.get(e.next).copied() else {
+                if press_again.is_some() {
+                    self.errand_undo = Some(e.next);
+                    return press_again;
+                }
+                if unanswered.is_some() && waited < PRESS_AGAIN_AFTER {
+                    return Some(Action::Wait(format!("{}...", e.name)));
+                }
                 if e.steps == RECENTER {
                     self.recenter_fails = 0;
                 }
@@ -7319,7 +7555,6 @@ impl Brain {
             let showing = r
                 .button(s.button)
                 .filter(|&at| !blocked_at(&self.blocked, at, now));
-            let waited = now.saturating_duration_since(e.since);
             let rested = waited >= s.settle / 5 && self.view_still >= VIEW_STILL_FOR;
             if showing.is_some() && waited < s.settle && !rested {
                 return Some(Action::Wait(format!("{}...", e.name)));
@@ -7354,12 +7589,21 @@ impl Brain {
                 self.errand = None;
                 return None;
             }
-            // (A screen that came to rest without the button won't grow it: live, v0.5.1, the
-            // quest area's dialog without Explore, waited on for the whole timeout.)
+            if press_again.is_some() {
+                self.errand_undo = Some(e.next);
+                return press_again;
+            }
+            // (A screen that came to rest without the button won't grow it.)
             let stuck = waited >= ERRAND_STILL_GIVE_UP
                 && self.view_still >= ERRAND_STILL_GIVE_UP
                 && r.recognized();
-            if waited >= ERRAND_STEP_TIMEOUT || stuck {
+            // (The dialog is up, not the list of areas behind it.)
+            let no_explore = s.button == Button::Explore
+                && waited >= NO_EXPLORE_AFTER
+                && self.view_still >= VIEW_STILL_FOR
+                && r.button(Button::Close).is_some()
+                && r.button(Button::QuestArea).is_none();
+            if waited >= ERRAND_STEP_TIMEOUT || stuck || no_explore {
                 self.end_errand();
                 return None;
             }
@@ -7885,7 +8129,7 @@ pub mod vision {
             let w = self.w;
             let sq: &[Vec<f32>] = if t.masked { self.sq() } else { &[] };
             // (The kernel's loads rely on these: every point's channel is there, as long as
-            // the plane.)
+            // the plane; and no point is past `reach`, which `Prep::new` made sure of.)
             let len = w * self.h;
             assert!(
                 self.ch.iter().chain(sq).all(|c| c.len() >= len)
@@ -8281,7 +8525,21 @@ pub mod vision {
     }
 
     impl Prep {
+        /// Panics unless `img` (and `mask`) hold exactly the pixels their size says: every
+        /// point is then inside `w` x `h`, which the vector loads rely on (see
+        /// [`Plane::scores`]).
         fn new(img: &Image, mask: Option<&Image>, gray: bool) -> Self {
+            for i in [Some(img), mask].into_iter().flatten() {
+                assert!(
+                    (i.w, i.h) == (img.w, img.h) && i.px.len() == i.w as usize * i.h as usize,
+                    "a {}x{} template with a {}x{} picture of {} pixels",
+                    img.w,
+                    img.h,
+                    i.w,
+                    i.h,
+                    i.px.len()
+                );
+            }
             let on = |i: usize| mask.is_none_or(|m| m.px[i][0] >= 128);
             let w = img.w as usize;
             let mut pts = Vec::new();
@@ -9069,6 +9327,12 @@ pub mod vision {
             self.button(Button::Sell).is_some()
                 || self.button(Button::Refuse).is_some()
                 || self.button(Button::Accept).is_some()
+        }
+
+        /// The open customer's dialog offers to take what they came with (Sell, or a gift's
+        /// Accept).
+        pub fn sellable(&self) -> bool {
+            self.button(Button::Sell).is_some() || self.button(Button::Accept).is_some()
         }
 
         /// The game window is too tall and narrow to read (the game lays itself out
@@ -11258,6 +11522,9 @@ pub mod vision {
     /// How far round a portrait's centre its circle is sampled (see [`card_locked`]).
     const CARD_RING: f32 = 24.0;
     const CARD_BG_UP: u32 = 133;
+    /// ...and another, between its name and its needs: a green badge counting the crafts of the
+    /// item under way covers the first.
+    const CARD_BG_LOW_UP: u32 = 98;
     const CARD_NEEDS_UP: (u32, u32) = (87, 70);
     const CARD_TOP_UP: u32 = 171;
     const CARD_BOTTOM_UP: u32 = 51;
@@ -11388,6 +11655,13 @@ pub mod vision {
         let purple = (70..115).contains(&r) && (35..62).contains(&g) && (55..85).contains(&b);
         let yellow = r > 230 && (150..225).contains(&g) && b < 120;
         purple || yellow
+    }
+
+    /// The badge on a card counting the crafts of it under way: dark green, filling up with a
+    /// bright one.
+    fn is_badge_green([r, g, b]: [u8; 3]) -> bool {
+        let (r, g, b) = (r as i32, g as i32, b as i32);
+        g > 90 && g > r + 40 && g > b + 25
     }
 
     /// Requirement text the game prints in red: not enough of it.
@@ -11530,6 +11804,18 @@ pub mod vision {
         (h * 2 / 25..h * 11 / 20).filter(|&y| line(y)).count() >= 4
     }
 
+    /// Is the crafting menu's kind at `at` the selected one? Its box shows above its icon (a
+    /// wide icon fills it lower down).
+    pub fn kind_boxed(img: &Image, (cx, y): (u32, u32)) -> bool {
+        let boxed = |[r, g, b]: [u8; 3]| r < 66 && g < 40 && b < 54;
+        let edges = (0..7)
+            .flat_map(|j| [(cx + 3 * j, y), (cx + 3 * j, y + 3)])
+            .filter_map(|(px, py)| Some((px.checked_sub(9)?, py.checked_sub(19)?)))
+            .filter(|&(px, py)| px < img.w && py < img.h && boxed(img.get(px, py)))
+            .count();
+        edges >= 11
+    }
+
     /// The kinds of the crafting menu's selected category along the bottom left: where each
     /// one's icon is (they sit side by side from the left edge, up to the category tabs), and
     /// which is selected (a darker box around a white icon).
@@ -11542,7 +11828,6 @@ pub mod vision {
             let (r, g, b) = (r as i32, g as i32, b as i32);
             (r >= 120 && r >= g + 25 && b >= g + 10) || r.min(g).min(b) >= 180
         };
-        let boxed = |[r, g, b]: [u8; 3]| r < 66 && g < 40 && b < 54;
         let (mut kinds, mut lit) = (Vec::new(), None);
         for i in 0.. {
             let cx = (CRAFT_KIND_X0 + CRAFT_KIND_PITCH * i as f32).round() as u32;
@@ -11557,12 +11842,7 @@ pub mod vision {
             if ink < 5 {
                 break;
             }
-            // The selected one's box shows above its icon (a wide icon fills it lower down).
-            let edges = (0..7)
-                .flat_map(|j| [(cx + 3 * j - 9, y - 19), (cx + 3 * j - 9, y - 16)])
-                .filter(|&(px, py)| boxed(img.get(px, py)))
-                .count();
-            if edges >= 11 {
+            if kind_boxed(img, (cx, y)) {
                 lit.get_or_insert(i);
             }
             kinds.push((cx, y));
@@ -11592,11 +11872,24 @@ pub mod vision {
         for i in 0..9 {
             let cx = (CARD_X0 + CARD_PITCH * i as f32) as u32;
             let x0 = cx - CARD_HALF_W + 3;
-            // A card here at all: its background shows left of the portrait.
-            let bg = (0..6)
-                .filter(|d| is_card_bg(img.get(x0 + d, up(CARD_BG_UP))))
-                .count();
-            if bg < 4 {
+            // A card here at all: its background shows left of the portrait. Or the badge of an
+            // item being crafted does, on a card like any other. (Live, runs 21 to 25: the
+            // recipe just started went missing, so no second craft of the best one was ever
+            // started once its badge showed, 58 taps were held back for it, and a tier 4 gave
+            // way to a tier 2.)
+            let bg = |u: u32| {
+                (0..6)
+                    .filter(|d| is_card_bg(img.get(x0 + d, up(u))))
+                    .count()
+                    >= 4
+            };
+            let badge = || {
+                (0..12)
+                    .filter(|d| is_badge_green(img.get(x0 + d, up(CARD_BG_UP))))
+                    .count()
+                    >= 4
+            };
+            if !bg(CARD_BG_UP) && !(badge() && bg(CARD_BG_LOW_UP)) {
                 continue;
             }
             let red = (up(CARD_NEEDS_UP.0)..up(CARD_NEEDS_UP.1))
