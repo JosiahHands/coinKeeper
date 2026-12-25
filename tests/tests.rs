@@ -1909,6 +1909,31 @@ mod bot {
         assert_eq!(lib.text(&c, gems), "347");
     }
 
+    /// Live (run 26): with snow or a pale wall showing just above the counter's frame, 293/293
+    /// read as nothing, 31% ("?93") or 1% ("??3"), by how many of its digits it was over.
+    #[test]
+    fn energy_reads_whatever_shows_around_the_counter() {
+        for (name, energy) in [
+            ("camera_off_counter_big_hud_960x540", 100), // 293/293
+            ("sell_gambeson_big_hud_960x540", 93),       // 273/293
+            ("shop_counter_low_big_hud_960x540", 78),    // 231/293
+        ] {
+            // Snow above the frame (12 px down) up to column `to` (over the first digit, two,
+            // three, all of them), and then right of it too.
+            for to in [572, 580, 590, 645] {
+                let mut img = fixture(name);
+                for y in 0..44 {
+                    for x in (556..to).filter(|&x| y < 12 || x >= 637) {
+                        img.px[y * 960 + x] = [225, 228, 235];
+                    }
+                }
+                let c = Canvas::with_hud(img, vision::HUD_SIZES[1]);
+                let got = Library::get().read(&c).energy_pct;
+                assert_eq!(got, Some(energy), "{name}, snow up to {to}");
+            }
+        }
+    }
+
     #[test]
     fn ocr_reads_ones_and_fives() {
         let lib = Library::get();
@@ -4383,14 +4408,19 @@ mod bot {
     }
 
     #[test]
-    fn energy_ignores_marks_around_the_counter() {
+    fn energy_takes_only_a_whole_number() {
         assert_eq!(parse_energy("118/290"), Some(40));
-        // The counter frame's edge, read past the number at 1600x900.
-        assert_eq!(parse_energy("118/290/,"), Some(40));
-        assert_eq!(parse_energy(",93/290."), Some(32));
+        assert_eq!(parse_energy("93/290"), Some(32));
         assert_eq!(parse_energy("290/290"), Some(100));
-        assert_eq!(parse_energy("1?8/290"), None);
         assert_eq!(parse_energy("118"), None);
+        // A digit that didn't read is never dropped: the first two were 31% and 1% (discounts at
+        // full energy), and "/" and "," may be what is left of a digit too.
+        for lost in [
+            "?93/293", "??3/293", "2?3/293", "1?8/290", "118/29?", "/93/293", ",93/293", "2,3/293",
+            "2/4/293", "/293", "293/", "",
+        ] {
+            assert_eq!(parse_energy(lost), None, "{lost:?}");
+        }
         // A stray digit read into the number is a misread, not full energy.
         assert_eq!(parse_energy("1422/290"), None);
     }

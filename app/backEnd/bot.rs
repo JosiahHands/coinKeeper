@@ -12288,16 +12288,27 @@ pub mod vision {
             self.glyphs.read_words(&c.orig, amount)
         }
 
-        /// Energy from the "93/290" counter next to the lightning icon.
+        /// Energy from the "93/290" counter next to the lightning icon. Only the inside of the
+        /// counter's frame is read: with the rows just above it, bright scenery there (snow, a
+        /// pale wall) joined the digits below into '?', and the number read as nothing or
+        /// without its first digits ("293/293" as 31% or 1%: live, over 7 runs, 435 of 1856
+        /// sale decisions were made at 0-31% energy and none at 32-61%).
         fn energy(&self, c: &Canvas) -> Option<u8> {
             let icon = self.energy_icon.find(c)?;
             let (iw, ih) = (icon.rect.w, icon.rect.h);
             let text = Rect::new(
-                icon.rect.x + iw * 9 / 10,
-                icon.rect.y + ih / 6,
-                iw * 2,
-                ih * 3 / 4,
+                icon.rect.x + iw * 3 / 4,
+                icon.rect.y + ih * 3 / 10,
+                iw * 5 / 3,
+                ih * 5 / 8,
             );
+            // A character at the area's edge may be cut off there, or have lost a neighbour.
+            let area = c.to_orig(text);
+            let parts = runs(&c.orig, area);
+            let (first, last) = (parts.first()?, parts.last()?);
+            if first.x == area.x || last.x + last.w == area.x + area.w {
+                return None;
+            }
             parse_energy(&self.text(c, text))
         }
 
@@ -13717,19 +13728,18 @@ pub mod vision {
         }
     }
 
-    /// Energy as a % of max from the counter's text ("118/290"). The read can pick up stray
-    /// marks around the number (the counter frame's edge reads as "/" or ","): only the digits
-    /// right next to the first "/" count.
+    /// Energy as a % of max from the counter's text ("118/290"). Anything else in it, like a
+    /// character that didn't read ('?') or a stray mark, may be a digit of the number: then it
+    /// is no reading, as a wrong one costs gold ("?93/293", taken for 93, gave discounts at
+    /// full energy).
     pub fn parse_energy(s: &str) -> Option<u8> {
         let (cur, max) = s.split_once('/')?;
-        let cur: String = cur.chars().filter(|ch| !matches!(ch, '.' | ',')).collect();
-        let tail = cur.len()
-            - cur
-                .trim_start_matches(|ch: char| !ch.is_ascii_digit())
-                .len();
-        let cur: u32 = cur[tail..].parse().ok()?;
-        let max: String = max.chars().take_while(char::is_ascii_digit).collect();
-        let max: u32 = max.parse().ok()?;
+        let number = |n: &str| -> Option<u32> {
+            n.chars()
+                .all(|ch| ch.is_ascii_digit())
+                .then(|| n.parse().ok())?
+        };
+        let (cur, max) = (number(cur)?, number(max)?);
         // More than the max is a misread (a stray digit, "1422/290"), not full energy: taking
         // it for 100% would surcharge on a guess.
         (max > 0 && cur <= max).then(|| (cur * 100 / max) as u8)
