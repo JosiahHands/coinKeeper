@@ -2703,6 +2703,25 @@ const WARNING_NO_LEFT_OF_YES: u32 = vision::NO_LEFT_OF_YES;
 const ERRAND_STEP_TIMEOUT: Duration = Duration::from_secs(12);
 /// ...or once a screen the bot knows has held still this long without it.
 const ERRAND_STILL_GIVE_UP: Duration = Duration::from_secs(3);
+/// ...or, on a quest area's dialog, once it has shown no Explore this long after the area was
+/// tapped (no heroes free). Measured live: of 77 such dialogs, 16 showed Explore, all within
+/// 371 ms; the other 61 never did, and each was waited on for 3 s.
+const NO_EXPLORE_AFTER: Duration = Duration::from_millis(750);
+/// Buttons that take the game to another screen, and go with the one they are on: an errand's
+/// press on one still showing [`PRESS_AGAIN_AFTER`] later wasn't taken (live: a Go back pressed
+/// while Edit Shop's camera still moved, a Design and a Done after minutes of an idle shop; 3 to
+/// 6 s lost each), and is made once more. Until then nothing else is started from that screen:
+/// it is on its way out (live, v0.5.1: Design pressed just as the city opened, to look into
+/// expanding the shop, in 3 of 5 runs: 3 s lost in the city, and no look for two hours).
+const LEAVES: [Button; 5] = [
+    Button::City,
+    Button::Design,
+    Button::EditShop,
+    Button::GoBack,
+    Button::DesignDone,
+];
+/// (Measured live: the shop is gone 234 to 677 ms after City was pressed, 84 times.)
+const PRESS_AGAIN_AFTER: Duration = Duration::from_secs(1);
 /// While the shop shows a free crafting slot, open the crafting menu at most this often; when the
 /// menu had nothing that could be crafted, wait this long before looking again.
 const CRAFT_RETRY: Duration = Duration::from_secs(8);
@@ -2797,6 +2816,8 @@ struct Errand {
     steps: &'static [Step],
     next: usize,
     since: Instant,
+    /// The step before was pressed a second time (see [`LEAVES`]).
+    again: bool,
 }
 
 /// One step of an errand: click `button` once it shows up. Optional steps are skipped
@@ -2973,9 +2994,11 @@ const GO_TO_CITY: &[Step] = &[step(Button::City, Intent::Navigate)];
 /// elsewhere, and customers then queue out of sight: once a live session lost 45 minutes of
 /// sales so. Design and "Done" alone only put the camera back where it was before design mode
 /// (live, v0.4.4: on a big HUD the counter under the crafting bar, no sale for 12 minutes; a
-/// game restart came back to the same view).
+/// game restart came back to the same view). A tap on a "COMPLETE" there is no room for opens
+/// design mode by itself: Design is then skipped (live: waited for 3 s there, 9 times in 5 runs,
+/// then design mode left and the whole trip made after all).
 const RECENTER: &[Step] = &[
-    step(Button::Design, Intent::Navigate),
+    optional(Button::Design, Intent::Navigate),
     step(Button::EditShop, Intent::Navigate),
     step(Button::GoBack, Intent::Close),
     settled(step(Button::DesignDone, Intent::Close), RECENTER_SETTLE),
@@ -4110,10 +4133,12 @@ impl Brain {
         // An errand's next step waits from when this one was sent, not decided on: a click
         // waits out its delay first (up to two seconds), which left the camera half a second
         // to settle on the counter after Go back.
-        if self.errand_undo.is_some()
+        if let Some(i) = self.errand_undo
             && let Some(e) = self.errand.as_mut()
         {
             e.since = e.since.max(now);
+            // (Not moved on: the step before was pressed once more.)
+            e.again = i == e.next;
         }
         // Only taps actually sent count towards a burst (one held back or failed doesn't), and
         // only they are judged by the "Ready" labels after them.
@@ -5058,6 +5083,7 @@ impl Brain {
             steps,
             next: 0,
             since: now,
+            again: false,
         });
         // Every errand is paced by its timer (the city, Goals, the market, a re-centring).
         // Crafting is not an errand: see `start_crafting`.
@@ -7498,7 +7524,33 @@ impl Brain {
     fn errand_step(&mut self, r: &Reading, now: Instant) -> Option<Action> {
         let e = self.errand.as_mut()?;
         loop {
+            let waited = now.saturating_duration_since(e.since);
+            // The step before, its button still showing (see `LEAVES`), and whether to press it
+            // again now.
+            let unanswered = e
+                .next
+                .checked_sub(1)
+                .and_then(|i| e.steps.get(i))
+                .filter(|s| LEAVES.contains(&s.button))
+                .and_then(|s| Some((s.intent, r.button(s.button)?)))
+                .filter(|&(_, at)| !blocked_at(&self.blocked, at, now));
+            let press_again = unanswered
+                .filter(|_| {
+                    waited >= PRESS_AGAIN_AFTER && !e.again && self.view_still >= VIEW_STILL_FOR
+                })
+                .map(|(intent, at)| Action::Click {
+                    at,
+                    why: e.name.to_string(),
+                    intent,
+                });
             let Some(s) = e.steps.get(e.next).copied() else {
+                if press_again.is_some() {
+                    self.errand_undo = Some(e.next);
+                    return press_again;
+                }
+                if unanswered.is_some() && waited < PRESS_AGAIN_AFTER {
+                    return Some(Action::Wait(format!("{}...", e.name)));
+                }
                 if e.steps == RECENTER {
                     self.recenter_fails = 0;
                 }
@@ -7508,7 +7560,6 @@ impl Brain {
             let showing = r
                 .button(s.button)
                 .filter(|&at| !blocked_at(&self.blocked, at, now));
-            let waited = now.saturating_duration_since(e.since);
             let rested = waited >= s.settle / 5 && self.view_still >= VIEW_STILL_FOR;
             if showing.is_some() && waited < s.settle && !rested {
                 return Some(Action::Wait(format!("{}...", e.name)));
@@ -7543,12 +7594,21 @@ impl Brain {
                 self.errand = None;
                 return None;
             }
-            // (A screen that came to rest without the button won't grow it: live, v0.5.1, the
-            // quest area's dialog without Explore, waited on for the whole timeout.)
+            if press_again.is_some() {
+                self.errand_undo = Some(e.next);
+                return press_again;
+            }
+            // (A screen that came to rest without the button won't grow it.)
             let stuck = waited >= ERRAND_STILL_GIVE_UP
                 && self.view_still >= ERRAND_STILL_GIVE_UP
                 && r.recognized();
-            if waited >= ERRAND_STEP_TIMEOUT || stuck {
+            // (The dialog is up, not the list of areas behind it.)
+            let no_explore = s.button == Button::Explore
+                && waited >= NO_EXPLORE_AFTER
+                && self.view_still >= VIEW_STILL_FOR
+                && r.button(Button::Close).is_some()
+                && r.button(Button::QuestArea).is_none();
+            if waited >= ERRAND_STEP_TIMEOUT || stuck || no_explore {
                 self.end_errand();
                 return None;
             }

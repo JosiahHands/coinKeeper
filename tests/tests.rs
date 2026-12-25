@@ -4368,7 +4368,8 @@ mod bot {
             !matches!(&a, Action::Click { at, .. } if *at == (902, 508)),
             "{a:?}"
         );
-        let (at, why) = clicked(b.decide(&shop(true), t0));
+        // (Off to the city, which never opened: nothing else is started until that is clear.)
+        let (at, why) = clicked(b.decide(&shop(true), t0 + Duration::from_secs(2)));
         assert_eq!(at, (902, 508), "{why}");
     }
 
@@ -9625,6 +9626,158 @@ missing_requirements_960x540 1.6 |
         // (Its spot cooling, it is left alone, and the counter brought back.)
         let a = b.decide(&with_customer, s(15));
         assert!(recenters(&a), "{a:?}");
+    }
+
+    /// Design mode, and Edit Shop in it, as a re-centring sees them.
+    fn design_mode() -> Reading {
+        Reading {
+            size: (600, 338),
+            buttons: vec![
+                (Button::EditShop, (566, 313)),
+                (Button::DesignDone, (301, 304)),
+            ],
+            ..Reading::default()
+        }
+    }
+
+    fn edit_shop() -> Reading {
+        Reading {
+            size: (600, 338),
+            buttons: vec![(Button::GoBack, (300, 304))],
+            ..Reading::default()
+        }
+    }
+
+    /// A brain just back in the quiet `shop` from the city at `t0`: a re-centring is due.
+    fn back_from_city(settings: Settings, t0: Instant) -> Brain {
+        let mut b = build_brain(settings);
+        let city = Reading {
+            size: (600, 338),
+            buttons: vec![(Button::Shop, (29, 305)), (Button::Market, (141, 305))],
+            ..Reading::default()
+        };
+        assert_eq!(act(&mut b, &city, t0).0, (29, 305));
+        b
+    }
+
+    #[test]
+    fn a_recentring_goes_on_from_a_design_mode_that_opened_by_itself() {
+        // Live, v0.5.1: a tap on a "COMPLETE" there was no room for opened design mode while the
+        // Design press waited for the bottom bar: Design was then waited for, for 3 s, 9 times.
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut b = back_from_city(no_build(), t0);
+        let a = b.decide(&build_shop(30_000_000), ms(3_000));
+        assert!(recenters(&a), "{a:?}");
+        b.click_failed();
+        let a = b.decide(&design_mode(), ms(3_500));
+        assert!(recenters(&a), "{a:?}");
+        assert_eq!(clicked(a).0, (566, 313));
+    }
+
+    #[test]
+    fn nothing_is_started_from_a_shop_the_city_is_opening_over() {
+        // Live, v0.5.1: the shop still showed for 234 to 677 ms after City was pressed; Design was
+        // pressed in it (to look into expanding), the city opened, and Edit Shop was waited for.
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut shop = build_shop(30_000_000);
+        shop.buttons.push((Button::City, (29, 305)));
+        let mut b = real_brain(Settings {
+            build_upgrades: false,
+            use_market: false,
+            ..Settings::default()
+        });
+        trust_gold(&mut b, 30_000_000);
+        let (at, why) = clicked(b.decide(&shop, t0));
+        assert_eq!(at, (29, 305), "{why}");
+        b.clicked(at, t0);
+        b.reacted(at);
+        b.view_still(Duration::from_secs(5));
+        for n in [50, 300, 700] {
+            let a = b.decide(&with_customer(&shop), ms(n));
+            assert!(matches!(a, Action::Wait(_)), "{n}: {a:?}");
+        }
+        // Still the shop: the press wasn't taken, and is made once more...
+        let (at, why) = clicked(b.decide(&shop, ms(1_050)));
+        assert_eq!(at, (29, 305), "{why}");
+        b.clicked(at, ms(1_050));
+        assert!(matches!(b.decide(&shop, ms(1_500)), Action::Wait(_)));
+        // ...only once: then the shop's work goes on.
+        let (at, why) = clicked(b.decide(&shop, ms(2_100)));
+        assert!(why.contains("expanding"), "{at:?} {why}");
+    }
+
+    #[test]
+    fn a_press_an_errand_made_that_wasnt_taken_is_made_once_more() {
+        // Live, v0.5.1: Go back pressed while Edit Shop's camera still moved did nothing, and
+        // "Done" was waited for in Edit Shop for 3 s; a Done that did nothing cost 6 s.
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut b = back_from_city(no_build(), t0);
+        assert_eq!(
+            act(&mut b, &build_shop(30_000_000), ms(3_000)).0,
+            (250, 312)
+        );
+        assert_eq!(act(&mut b, &design_mode(), ms(3_500)).0, (566, 313));
+        assert_eq!(act(&mut b, &edit_shop(), ms(4_000)).0, (300, 304));
+        // (Not while the camera moves, nor sooner than the game may take.)
+        b.view_still(Duration::from_millis(100));
+        let a = b.decide(&edit_shop(), ms(5_100));
+        assert!(matches!(a, Action::Wait(_)), "{a:?}");
+        b.view_still(Duration::from_millis(400));
+        let a = b.decide(&edit_shop(), ms(4_900));
+        assert!(matches!(a, Action::Wait(_)), "{a:?}");
+        assert_eq!(act(&mut b, &edit_shop(), ms(5_200)).0, (300, 304));
+        // Its settle starts over with it, and the errand goes on.
+        let a = b.decide(&design_mode(), ms(5_500));
+        assert!(matches!(a, Action::Wait(_)), "{a:?}");
+        assert_eq!(act(&mut b, &design_mode(), ms(5_900)).0, (301, 304));
+        // Done not taken either: once more, and no more than that.
+        let a = b.decide(&design_mode(), ms(6_300));
+        assert!(matches!(a, Action::Wait(_)), "{a:?}");
+        let a = b.decide(&design_mode(), ms(7_000));
+        assert!(recenters(&a), "{a:?}");
+        let (at, _) = clicked(a);
+        assert_eq!(at, (301, 304));
+        b.clicked(at, ms(7_000));
+        let a = b.decide(&design_mode(), ms(8_100));
+        assert!(!recenters(&a), "{a:?}");
+    }
+
+    #[test]
+    fn a_quest_dialog_without_explore_is_closed_soon() {
+        // Live: of 77 quest areas opened, 61 showed no Explore (no heroes free) and were each
+        // waited on for 3 s; the other 16 showed it within 371 ms of the tap.
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut city = read("city_958x1000.png");
+        city.buttons.retain(|(k, _)| *k != Button::Complete);
+        let areas = read("quest_areas_960x540.png");
+        let team = read("quest_team_960x540.png");
+        let mut none = team.clone();
+        none.buttons.retain(|(k, _)| *k != Button::Explore);
+        let close = none.button(Button::Close).expect("the dialog's X");
+        let opened = || {
+            let mut b = real_brain(Settings {
+                use_market: false,
+                ..Settings::default()
+            });
+            act(&mut b, &city, t0);
+            act(&mut b, &areas, ms(1_000));
+            b.view_still(Duration::from_millis(500));
+            b
+        };
+        let mut b = opened();
+        assert!(matches!(b.decide(&none, ms(1_400)), Action::Wait(_)));
+        assert_eq!(clicked(b.decide(&none, ms(1_800))).0, close);
+        // Explore a little late is still pressed; the list of areas still up is no such dialog.
+        let mut b = opened();
+        assert!(matches!(b.decide(&none, ms(1_600)), Action::Wait(_)));
+        assert_eq!(act(&mut b, &team, ms(1_650)).1, Intent::QuestStart);
+        let mut list = none.clone();
+        list.buttons.push((Button::QuestArea, (262, 433)));
+        assert!(matches!(opened().decide(&list, ms(1_800)), Action::Wait(_)));
     }
 
     #[test]
