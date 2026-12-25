@@ -1782,6 +1782,31 @@ mod bot {
 
     // ---- vision on real screenshots --------------------------------------------------------
 
+    /// A template point outside its own picture would have the matching read outside the frame.
+    #[test]
+    fn a_template_whose_size_doesnt_match_its_pixels_is_refused() {
+        let img = |h: u32, rows: u32| Image {
+            w: 8,
+            h,
+            px: vec![[200; 3]; 8 * rows as usize],
+        };
+        let refused = |img: Image, mask: Option<Image>| {
+            std::panic::catch_unwind(|| {
+                vision::Template::new("test", &img, mask.as_ref(), false);
+            })
+            .is_err()
+        };
+        assert!(!refused(img(8, 8), None));
+        assert!(!refused(img(8, 8), Some(img(8, 8))));
+        assert!(refused(img(8, 9), None), "more pixels than its size");
+        assert!(refused(img(8, 7), None), "fewer pixels than its size");
+        assert!(
+            refused(img(8, 8), Some(img(9, 9))),
+            "a mask of another size"
+        );
+        assert!(refused(img(8, 8), Some(img(8, 9))), "a mask of more pixels");
+    }
+
     #[test]
     fn work_space_keeps_the_games_ui_scale() {
         assert_eq!(work_size(1920, 1080), (960, 540));

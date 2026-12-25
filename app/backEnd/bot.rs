@@ -7879,7 +7879,7 @@ pub mod vision {
             let w = self.w;
             let sq: &[Vec<f32>] = if t.masked { self.sq() } else { &[] };
             // (The kernel's loads rely on these: every point's channel is there, as long as
-            // the plane.)
+            // the plane; and no point is past `reach`, which `Prep::new` made sure of.)
             let len = w * self.h;
             assert!(
                 self.ch.iter().chain(sq).all(|c| c.len() >= len)
@@ -8275,7 +8275,21 @@ pub mod vision {
     }
 
     impl Prep {
+        /// Panics unless `img` (and `mask`) hold exactly the pixels their size says: every
+        /// point is then inside `w` x `h`, which the vector loads rely on (see
+        /// [`Plane::scores`]).
         fn new(img: &Image, mask: Option<&Image>, gray: bool) -> Self {
+            for i in [Some(img), mask].into_iter().flatten() {
+                assert!(
+                    (i.w, i.h) == (img.w, img.h) && i.px.len() == i.w as usize * i.h as usize,
+                    "a {}x{} template with a {}x{} picture of {} pixels",
+                    img.w,
+                    img.h,
+                    i.w,
+                    i.h,
+                    i.px.len()
+                );
+            }
             let on = |i: usize| mask.is_none_or(|m| m.px[i][0] >= 128);
             let w = img.w as usize;
             let mut pts = Vec::new();
