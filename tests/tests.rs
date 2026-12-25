@@ -9940,41 +9940,15 @@ missing_requirements_960x540 1.6 |
     #[test]
     fn expands_the_shop_through_design_and_edit_shop() {
         let t0 = Instant::now();
-        let design = Reading {
-            size: (600, 338),
-            buttons: vec![
-                (Button::EditShop, (566, 313)),
-                (Button::DesignDone, (301, 304)),
-            ],
-            ..Reading::default()
-        };
-        let edit = Reading {
-            size: (600, 338),
-            buttons: vec![
-                (Button::ExpandPlot, (203, 120)),
-                (Button::GoBack, (300, 304)),
-            ],
-            ..Reading::default()
-        };
-        let dialog = Reading {
-            size: (600, 338),
-            gold: Some(30_000_000),
-            expand_price: Some(1_000_000),
-            buttons: vec![(Button::ExpandGold, (231, 258)), (Button::Close, (429, 85))],
-            ..Reading::default()
-        };
+        let (steps, dialog) = expand_screens();
         // Design, Edit Shop, a "+" plot, then the gold Expand (or, over the limit, the X).
         let expand = |s: Settings| {
             let mut b = build_brain(s);
             trust_gold(&mut b, 30_000_000);
             let mut t = t0;
-            for (r, want) in [
-                (&build_shop(30_000_000), (250, 312)),
-                (&design, (566, 313)),
-                (&edit, (203, 120)),
-            ] {
+            for (r, want) in &steps {
                 let (at, why) = clicked(b.decide(r, t));
-                assert_eq!(at, want, "{why}");
+                assert_eq!(at, *want, "{why}");
                 t += Duration::from_secs(2);
             }
             act(&mut b, &dialog, t)
@@ -9996,6 +9970,204 @@ missing_requirements_960x540 1.6 |
         // An "Expand Shop" it didn't come for is closed.
         let (at, _) = clicked(build_brain(Settings::default()).decide(&dialog, t0));
         assert_eq!(at, (429, 85));
+    }
+
+    /// A screen, and the spot tapped on it.
+    type Tap = (Reading, (u32, u32));
+
+    /// What a look into expanding the shop goes through, up to the "+" plot, and the spots it
+    /// taps there; then the "Expand Shop" dialog.
+    fn expand_screens() -> ([Tap; 3], Reading) {
+        let screen = |buttons: &[(Button, (u32, u32))]| Reading {
+            size: (600, 338),
+            gold: Some(30_000_000),
+            buttons: buttons.to_vec(),
+            ..Reading::default()
+        };
+        let design = screen(&[
+            (Button::EditShop, (566, 313)),
+            (Button::DesignDone, (301, 304)),
+        ]);
+        let edit = screen(&[
+            (Button::ExpandPlot, (203, 120)),
+            (Button::GoBack, (300, 304)),
+        ]);
+        let dialog = Reading {
+            expand_price: Some(1_000_000),
+            ..screen(&[(Button::ExpandGold, (231, 258)), (Button::Close, (429, 85))])
+        };
+        let steps = [
+            (build_shop(30_000_000), (250, 312)),
+            (design, (566, 313)),
+            (edit, (203, 120)),
+        ];
+        (steps, dialog)
+    }
+
+    /// From the shop to the tap on a "+" plot, sent at the time returned.
+    fn to_expand_plot(b: &mut Brain, t0: Instant) -> Instant {
+        trust_gold(b, 30_000_000);
+        let mut t = t0;
+        for (r, want) in &expand_screens().0 {
+            t += Duration::from_secs(2);
+            assert_eq!(act(b, r, t).0, *want);
+        }
+        t
+    }
+
+    #[test]
+    fn a_paying_click_never_sent_is_tried_again_and_a_sent_one_is_not() {
+        // The paying click dropped (the user moving the mouse, another play mode): the dialog
+        // was then closed as not the bot's own, and the purchase put off for hours.
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut full = listings();
+        full.buttons.retain(|(b, _)| *b != Button::MarketSlot);
+        let slot = at_big("slot_purchase_big_hud_960x540");
+        let expand_only = || Settings {
+            build_upgrades: false,
+            ..Settings::default()
+        };
+        // Each at its dialog, what pays there, and where the next look for one begins.
+        type Case = (Intent, Reading, Button, Reading, Box<dyn Fn() -> Brain>);
+        let to_slot = full.clone();
+        let cases: [Case; 3] = [
+            (
+                Intent::Upgrade,
+                upgrade_dialog(Furniture::Rack, 100_000, 30_000_000),
+                Button::UpgradeGold,
+                build_shop(30_000_000),
+                Box::new(move || {
+                    let mut b = build_brain(upgrades_only());
+                    to_upgrade_dialog(&mut b, t0);
+                    b
+                }),
+            ),
+            (
+                Intent::Expand,
+                expand_screens().1,
+                Button::ExpandGold,
+                build_shop(30_000_000),
+                Box::new(move || {
+                    let mut b = build_brain(expand_only());
+                    to_expand_plot(&mut b, t0);
+                    b
+                }),
+            ),
+            (
+                Intent::BuySlot,
+                slot,
+                Button::SlotGold,
+                full,
+                Box::new(move || {
+                    let mut b = real_brain(Settings::default());
+                    b.observe(&to_slot);
+                    b.observe(&to_slot);
+                    act(&mut b, &to_slot, t0 + ms(6_000));
+                    b
+                }),
+            ),
+        ];
+        for (intent, dialog, gold, before, start) in &cases {
+            let intent = *intent;
+            let pay = dialog.button(*gold).expect("gold button");
+            let close = dialog.button(Button::Close).expect("X");
+            let at_dialog = |b: &mut Brain, t: Instant| match b.decide(dialog, t) {
+                Action::Click { at, intent, .. } => (at, intent),
+                other => panic!("{intent:?}: {other:?}"),
+            };
+            let t = t0 + ms(8_000);
+            // Never sent, however long the user goes on (longer than a look may take): pressed
+            // as soon as it can be, still held to its price and gold.
+            let mut b = start();
+            for n in 0..100 {
+                assert_eq!(at_dialog(&mut b, t + ms(2_000 * n)), (pay, intent), "{n}");
+                assert!(b.spending().is_some());
+                b.click_failed();
+                assert_eq!(b.spending(), None);
+            }
+            let t = t + ms(200_000);
+            assert_eq!(at_dialog(&mut b, t), (pay, intent));
+            assert!(b.spending().is_some());
+            // Sent: never a second time, not even once its spot has cooled or a later click
+            // couldn't be sent.
+            b.clicked(pay, t);
+            for n in [500, 7_000, 14_000] {
+                assert_eq!(at_dialog(&mut b, t + ms(n)), (close, Intent::Close));
+                assert_eq!(b.spending(), None);
+                b.click_failed();
+            }
+            // Nor is another look begun.
+            let begins = |a: &Action| {
+                matches!(a, Action::Click { why, .. }
+                    if why.contains("expanding") || why.contains("furniture to upgrade")
+                        || why.contains("another trade slot"))
+            };
+            let a = b.decide(before, t + ms(21_000));
+            assert!(!begins(&a), "{intent:?}: {a:?}");
+            // One that failed partway may have been sent: not a second time either.
+            let mut b = start();
+            let t = t0 + ms(8_000);
+            assert_eq!(at_dialog(&mut b, t), (pay, intent));
+            b.pay_maybe_sent();
+            b.click_failed();
+            assert_eq!(at_dialog(&mut b, t + ms(500)), (close, Intent::Close));
+            // Never sent, and the dialog gone by the next look (the user closed it): looked for
+            // again at once, not hours later.
+            let mut b = start();
+            assert_eq!(at_dialog(&mut b, t), (pay, intent));
+            b.click_failed();
+            let a = b.decide(before, t + ms(500));
+            assert!(begins(&a), "{intent:?}: {a:?}");
+        }
+        // Held back (the price or gold no longer read the same): closed, and looked at again
+        // once the spot has cooled.
+        for (intent, dialog, gold, before, start) in &cases[..2] {
+            let mut b = start();
+            let t = t0 + ms(8_000);
+            assert_eq!(click_of(b.decide(dialog, t)).1, *intent);
+            b.held(dialog.button(*gold).unwrap(), t);
+            let looks = |a: Action| {
+                matches!(&a, Action::Click { why, .. }
+                    if why.contains("expanding") || why.contains("furniture to upgrade"))
+            };
+            assert!(!looks(b.decide(before, t + ms(1_000))), "{intent:?}");
+            assert!(looks(b.decide(before, t + ms(7_000))), "{intent:?}");
+        }
+    }
+
+    #[test]
+    fn a_look_into_expanding_waits_for_its_dialog() {
+        // Live, 4 looks of 4 that tapped a "+" plot: "Go back" pressed 90 to 359 ms after, the
+        // price never read.
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let (steps, dialog) = expand_screens();
+        let edit = &steps[2].0;
+        // The dialog up, its price not read yet (still growing): not one to close.
+        let unread = Reading {
+            expand_price: None,
+            ..dialog.clone()
+        };
+        let start = || {
+            let mut b = build_brain(Settings::default());
+            let t = to_expand_plot(&mut b, t0);
+            (b, t)
+        };
+        let (mut b, t) = start();
+        for (r, n) in [(edit, 90), (edit, 359), (&unread, 600), (edit, 950)] {
+            let a = b.decide(r, t + ms(n));
+            assert!(matches!(a, Action::Wait(_)), "{n}: {a:?}");
+        }
+        assert_eq!(
+            act(&mut b, &dialog, t + ms(980)),
+            ((231, 258), Intent::Expand)
+        );
+        // No dialog came: out again.
+        let (mut b, t) = start();
+        assert!(matches!(b.decide(edit, t + ms(300)), Action::Wait(_)));
+        let (at, why) = clicked(b.decide(edit, t + ms(1_100)));
+        assert_eq!(at, (300, 304), "{why}");
     }
 
     #[test]
@@ -11880,7 +12052,7 @@ missing_requirements_960x540 1.6 |
         // counted as bought.
         let mut f = open(gems(true, 10));
         click_of(f.decide(&dear, t(4)));
-        f.buy_maybe_sent();
+        f.pay_maybe_sent();
         f.click_failed();
         assert_eq!((f.trader.ledger.day_gems, f.trader.ledger.items), (2, 0));
         assert_eq!(f.buying(), None);

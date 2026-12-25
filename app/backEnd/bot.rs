@@ -1545,8 +1545,8 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                         ctl.set(BotStatus::Running(e));
                     }
                     Err(Press::Failed(e)) => {
-                        // (A buy's click may have gone through before it failed.)
-                        brain.buy_maybe_sent();
+                        // (A paying click may have gone through before it failed.)
+                        brain.pay_maybe_sent();
                         if brain.take_trades_changed()
                             && let Some(dir) = &ctl.shared.record
                         {
@@ -3544,6 +3544,10 @@ const CHECK_GOALS: &[Step] = &[
 const EXPAND_EVERY: Duration = Duration::from_secs(2 * 60 * 60);
 /// A look for something to build gives up after this long.
 const BUILD_TRIP_MAX: Duration = Duration::from_secs(2 * 60);
+/// After the tap on a "+" plot, its "Expand Shop" dialog is waited for this long. (Live, all 4
+/// looks that tapped a plot left Edit Shop 90 to 359 ms after the tap, the price never read, and
+/// the next look came 2 hours later.)
+const EXPAND_DIALOG_WAIT: Duration = Duration::from_secs(1);
 /// Taps on the shop floor to find a piece of furniture, and the wait after each for its bar.
 const PROBES_MAX: u32 = 6;
 const PROBE_WAIT: Duration = Duration::from_millis(1500);
@@ -3586,6 +3590,21 @@ struct BuildTrip {
     looked: u32,
     /// The dialog's arrow pressed for the next piece (see [`Paging`]).
     paging: Option<Paging>,
+    /// Expand: when the tap on the plot was sent ([`Brain::clicked`]).
+    plot: Option<Instant>,
+}
+
+/// A paying click decided on (upgrade, expansion or trade slot), until it is sent: what to put
+/// back if it never is, so the dialog still open stays the bot's own (see
+/// [`Brain::click_failed`]).
+#[derive(Clone, Copy, Debug)]
+struct Unpaid {
+    /// Looks for one of these again...
+    timer: Timer,
+    /// ...from this moment, should the dialog be gone by then.
+    at: Instant,
+    build: Option<BuildTrip>,
+    slot_trip: Option<Instant>,
 }
 
 /// The upgrade dialog's arrow, decided on while it showed the piece `from` (kind and price).
@@ -3812,6 +3831,7 @@ pub struct Brain {
     /// shop floor that opened a piece of furniture (and its kind), the build the last click
     /// is to pay for, the gold it then did spend ([`Brain::take_spent`]), and the gold on hand.
     build: Option<BuildTrip>,
+    unpaid: Option<Unpaid>,
     upgrade_next: Option<Instant>,
     expand_next: Option<Instant>,
     furniture_at: Vec<((u32, u32), Furniture)>,
@@ -4065,6 +4085,7 @@ impl Brain {
             plain_price: false,
             refuse_missed: false,
             build: None,
+            unpaid: None,
             upgrade_next: None,
             expand_next: None,
             furniture_at: Vec::new(),
@@ -4147,9 +4168,11 @@ impl Brain {
         self.trade_pay
     }
 
-    /// A market buy's click failed partway: it may have gone through, so its price is charged
-    /// to the day's budget anyway (never counted as bought).
-    pub fn buy_maybe_sent(&mut self) {
+    /// A paying click failed partway: it may have gone through. A market buy's price is charged
+    /// to the day's budget anyway (never counted as bought); an upgrade, expansion or trade slot
+    /// isn't paid for again.
+    pub fn pay_maybe_sent(&mut self) {
+        self.unpaid = None;
         if let (Some(pay), Some(b)) = (self.trade_pay, self.trade_buy) {
             self.trader.ledger.charge(pay.price, pay.gems, b.at, b.gold);
             self.trader_changed = true;
@@ -4264,9 +4287,15 @@ impl Brain {
 
     /// The click just decided on couldn't be sent (the user was busy with the mouse, the
     /// bottom bar still sliding in): an errand repeats that step instead of moving past it, and
-    /// one it was to begin hasn't begun.
+    /// one it was to begin hasn't begun. A paying click is decided on afresh, with every check
+    /// (one that may have been sent isn't: [`Brain::pay_maybe_sent`]).
     pub fn click_failed(&mut self) {
         self.unstart();
+        if let Some(u) = self.unpaid.take() {
+            *self.timer(u.timer) = Some(u.at);
+            self.build = u.build;
+            self.slot_trip = u.slot_trip;
+        }
         if let (Some(i), Some(e)) = (self.errand_undo.take(), self.errand.as_mut()) {
             e.next = i;
         }
@@ -4345,6 +4374,12 @@ impl Brain {
                 _ => Some(now + CLICK_COOLDOWN),
             };
         }
+        // Nor was a build paid for. (A trade slot is looked at again on the next visit.)
+        if let Some(u) = self.unpaid.take()
+            && !matches!(u.timer, Timer::Slot)
+        {
+            *self.timer(u.timer) = Some(now + CLICK_COOLDOWN);
+        }
         self.end_errand();
         self.errand_undo = None;
         self.tapped_bubble = None;
@@ -4367,6 +4402,7 @@ impl Brain {
     /// Record a click that was sent.
     pub fn clicked(&mut self, at: (u32, u32), now: Instant) {
         self.recent.push((at, now));
+        self.unpaid = None;
         // A customer's bubble: its dialog is waited for from when the tap went in.
         if let Some((p, t)) = self.tapped_bubble.as_mut()
             && *p == at
@@ -4382,6 +4418,13 @@ impl Brain {
             e.since = e.since.max(now);
             // (Not moved on: the step before was pressed once more.)
             e.again = i == e.next;
+            // The plot tapped: the wait for its dialog starts now.
+            if e.steps == EXPAND_SHOP
+                && e.next == e.steps.len()
+                && let Some(trip) = self.build.as_mut()
+            {
+                trip.plot = Some(now);
+            }
         }
         // Only taps actually sent count towards a burst (one held back or failed doesn't), and
         // only they are judged by the "Ready" labels after them.
@@ -5546,6 +5589,7 @@ impl Brain {
         // A build's price and gold are checked again before its own press only: whatever is
         // decided next (closing the dialog after the purchase...) isn't held to them.
         self.spending = None;
+        self.unpaid = None;
         self.recent
             .retain(|&(_, t)| now.duration_since(t) < CLICK_COOLDOWN);
         let click = |at, why: &str, intent| Action::Click {
@@ -6096,6 +6140,12 @@ impl Brain {
                 });
                 // More may be worth it next visit.
                 self.slot_next = Some(now + MARKET_EVERY);
+                self.unpaid = Some(Unpaid {
+                    timer: Timer::Slot,
+                    at: now,
+                    build: self.build,
+                    slot_trip: Some(now),
+                });
                 return click(
                     at,
                     format!("Buying a market trade slot for {price} gold"),
@@ -7102,7 +7152,13 @@ impl Brain {
                 && !self.cooling(at, now)
             {
                 self.build = None;
-                self.arm(Timer::Upgrade, Some(now + every));
+                self.upgrade_next = Some(now + every);
+                self.unpaid = Some(Unpaid {
+                    timer: Timer::Upgrade,
+                    at: now,
+                    build: Some(BuildTrip { since: now, ..trip }),
+                    slot_trip: self.slot_trip,
+                });
                 self.spending = Some(Spend { task, price, gold });
                 return click(
                     at,
@@ -7141,9 +7197,12 @@ impl Brain {
 
         // The "Expand Shop" dialog (closed unless the bot came for it and the price is right).
         if let Some(price) = r.expand_price {
-            let ours = self.build.take().is_some_and(|t| t.expand);
+            let ours = self.build.take().filter(|t| t.expand);
             self.errand = None;
-            if ours
+            if ours.is_some() {
+                self.expand_next = Some(now + EXPAND_EVERY);
+            }
+            if let Some(trip) = ours
                 && let (Some(gold), Some(at)) = (self.gold_on_hand(r), r.button(Button::ExpandGold))
                 && self.settings.build_wants(BuildTask::Expand, price, gold)
                 && !self.cooling(at, now)
@@ -7153,6 +7212,12 @@ impl Brain {
                     price,
                     gold,
                 });
+                self.unpaid = Some(Unpaid {
+                    timer: Timer::Expand,
+                    at: now,
+                    build: Some(BuildTrip { since: now, ..trip }),
+                    slot_trip: self.slot_trip,
+                });
                 return click(
                     at,
                     format!("Expanding the shop for {price} gold"),
@@ -7160,6 +7225,15 @@ impl Brain {
                 );
             }
             return None;
+        }
+
+        // A plot just tapped: its dialog, or its price, may not show yet.
+        if self
+            .build
+            .and_then(|t| t.plot)
+            .is_some_and(|t| now.saturating_duration_since(t) < EXPAND_DIALOG_WAIT)
+        {
+            return Some(Action::Wait("Waiting for the expansion's price".into()));
         }
 
         // A piece of furniture's bar: open its upgrades (on a look for one; else Back, step 8b).
@@ -7192,6 +7266,11 @@ impl Brain {
         if !r.shop || r.gold.is_none() {
             return None;
         }
+        // (Back in the shop, a look into expanding is over: it would keep the counter from being
+        // brought back into view.)
+        if self.errand.is_none() {
+            self.build = self.build.filter(|t| !t.expand);
+        }
         // In the shop: start a look when one is due.
         if self.build.is_none() && self.errand.is_none() {
             let expand_due = self.expand_next.is_none_or(|t| now >= t);
@@ -7205,6 +7284,7 @@ impl Brain {
                     probe: None,
                     looked: 0,
                     paging: None,
+                    plot: None,
                 });
                 self.start("Looking into expanding the shop", EXPAND_SHOP, now);
                 return self.errand_step(r, now);
@@ -7223,6 +7303,7 @@ impl Brain {
                     probe: None,
                     looked: 0,
                     paging: None,
+                    plot: None,
                 });
             }
         }
