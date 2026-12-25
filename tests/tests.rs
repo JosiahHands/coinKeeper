@@ -6490,6 +6490,17 @@ mod bot {
         // Still only that a second later: closed after all.
         let (at, why) = clicked(on_step(&mut b, &between, s(8_100)));
         assert_eq!(at, close, "{why}");
+        // The price step caught in passing, not read yet, and the quantity back on the next
+        // looks: its Next, at the same spot, isn't pressed again (that could skip the price).
+        let mut b = started();
+        b.reacted(next);
+        let mut passing = big("offer_price_big_hud_960x540");
+        passing.offer.as_mut().unwrap().value = None;
+        for (r, ms) in [(&passing, 7_710), (&quantity, 7_750), (&quantity, 7_820)] {
+            b.offer_shows(r, s(ms));
+            let a = b.decide(r, s(ms));
+            assert!(matches!(a, Action::Wait(_)), "{ms}: {a:?}");
+        }
         // The price step shows, though no reaction to Next was seen: raised at once...
         let mut b = started();
         b.no_reaction(next, s(7_700));
@@ -6545,6 +6556,22 @@ mod bot {
         // Its X closes it whatever it reads.
         let recheck = Recheck::new(&shown, &r, hud, r.button(Button::Close).unwrap());
         assert_eq!(recheck.check(&later), Ok(()));
+        // What comes in after tax, not read when Next was decided on, reads now (it may not
+        // match the price set): held back, to be judged first.
+        let full = fixture("offer_duration_big_hud_960x540");
+        let mut unread = full.clone();
+        wipe(&mut unread, Rect::new(576, 318, 60, 20));
+        let unread = frame(&unread);
+        let r = Library::get().read(&Canvas::from_frame_hud(&unread, hud));
+        assert_eq!(r.offer.map(|f| f.info[1]), Some(None));
+        let recheck = Recheck::new(&unread, &r, hud, r.button(Button::Next).unwrap());
+        assert_eq!(recheck.check(&unread), Ok(()));
+        assert!(
+            recheck
+                .check(&frame(&full))
+                .unwrap_err()
+                .contains("numbers")
+        );
     }
 
     #[test]
@@ -12185,7 +12212,14 @@ mod live_settings {
         let at = fake.seen().at;
         // From the quantity on: "⏭", Next, "▶" twice, Next, Next (12 hours), Confirm.
         let (max, more, next) = ((660, 372), (611, 372), (580, 442));
-        for (i, want) in [max, next, more, more, next, next].into_iter().enumerate() {
+        let r = Library::get().read(&Canvas::with_hud(
+            big("offer_summary"),
+            vision::HUD_SIZES[1],
+        ));
+        let (x, y) = r.button(Button::Confirm).expect("the summary's Confirm");
+        let confirm = (x * 960 / r.size.0, y * 540 / r.size.1);
+        let presses = [max, next, more, more, next, next, confirm];
+        for (i, want) in presses.into_iter().enumerate() {
             let got = at[4 + i].0;
             assert!(
                 got.0.abs_diff(want.0) <= 40 && got.1.abs_diff(want.1) <= 15,
@@ -14798,6 +14832,45 @@ mod search {
                             (best.score >= threshold).then(|| best.score.to_bits()),
                             "piece {i}, gray {gray}, masked {}, from {threshold}",
                             mask.is_some()
+                        );
+                    }
+                }
+                // Not only the best: in the small area, each match is where it says, and no
+                // place that scores higher than those around it is left out.
+                let area = Rect::new(x.saturating_sub(40), y.saturating_sub(30), 97, 71);
+                let (cols, rows) = (area.w - w + 1, area.h - h + 1);
+                let exact = |x: u32, y: u32| c.best_in(&t, Rect::new(x, y, 1, 1)).unwrap().score;
+                let scores: Vec<f32> = (0..cols * rows)
+                    .map(|i| exact(area.x + i % cols, area.y + i / cols))
+                    .collect();
+                let at = |x: i64, y: i64| {
+                    let inside = (0..cols as i64).contains(&x) && (0..rows as i64).contains(&y);
+                    inside.then(|| scores[(y * cols as i64 + x) as usize])
+                };
+                for threshold in [0.4, 0.65, 0.9] {
+                    let found = c.find_all(&t, area, threshold);
+                    for m in &found {
+                        let there = exact(m.rect.x, m.rect.y);
+                        assert_eq!(m.score.to_bits(), there.to_bits(), "piece {i}: {m:?}");
+                    }
+                    let mut peaks: Vec<(f32, Rect)> = (0..rows as i64)
+                        .flat_map(|y| (0..cols as i64).map(move |x| (x, y)))
+                        .filter_map(|(x, y)| {
+                            let s = at(x, y).filter(|&s| s >= threshold)?;
+                            let top = (-1..=1).all(|dy| {
+                                (-1..=1).all(|dx| at(x + dx, y + dy).is_none_or(|n| n <= s))
+                            });
+                            let r = Rect::new(area.x + x as u32, area.y + y as u32, w, h);
+                            top.then_some((s, r))
+                        })
+                        .collect();
+                    // (The search follows only so many.)
+                    peaks.sort_by(|a, b| b.0.total_cmp(&a.0));
+                    for (s, r) in peaks.into_iter().take(12) {
+                        let (cx, cy) = r.center();
+                        assert!(
+                            found.iter().any(|m| m.rect.contains(cx, cy)),
+                            "piece {i}, gray {gray}, from {threshold}: none for {s} at {r:?}"
                         );
                     }
                 }

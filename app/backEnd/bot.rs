@@ -2263,10 +2263,12 @@ pub struct Recheck {
 
 /// What a click on a new offer's dialog is decided by, and must still read when it is pressed:
 /// the step, its number, the coin, the hours, and the base value (or, on the summary, what each
-/// brings). (Not the row under it: how many are on the market may change any moment.)
+/// brings). The row under it only on the duration step, where it is what comes in after tax: how
+/// many are on the market may change any moment.
 fn offer_numbers(f: vision::OfferForm) -> vision::OfferForm {
+    let received = f.info[1].filter(|_| f.step == OfferStep::Duration);
     vision::OfferForm {
-        info: [f.info[0], None],
+        info: [f.info[0], received],
         ..f
     }
 }
@@ -3785,6 +3787,8 @@ pub struct Brain {
     /// The number on the new offer's step, and since when every look has read it (see
     /// [`NUMBER_STILL`]).
     offer_number: Option<((OfferStep, u64), Instant)>,
+    /// The new offer's screen, and since when every look has shown it.
+    offer_on: Option<(OfferScreen, Instant)>,
     listings_left: u32,
     /// The item picker's last look found nothing worth listing (see [`NothingSpare`]), and
     /// items that may have come into stock so far (by [`STOCK_PER_COLLECT`]).
@@ -3997,6 +4001,7 @@ impl Brain {
             offer_caps: Vec::new(),
             listing_undo: None,
             offer_number: None,
+            offer_on: None,
             listings_left: LISTINGS_PER_VISIT,
             nothing_spare: None,
             stock_in: 0,
@@ -4677,8 +4682,13 @@ impl Brain {
     }
 
     /// Every screen read, also the ones passed by while the screen still moves: since when the
-    /// number on the new offer's step has read the same (see [`NUMBER_STILL`]).
+    /// new offer's screen, and the number on its step, have read the same (see
+    /// [`NUMBER_STILL`]).
     pub fn offer_shows(&mut self, r: &Reading, now: Instant) {
+        let on = offer_screen(r);
+        if self.offer_on.is_none_or(|(was, _)| was != on) {
+            self.offer_on = Some((on, now));
+        }
         let shown = r.offer.and_then(|f| Some((f.step, f.value?)));
         self.offer_number = shown.map(|n| match self.offer_number {
             Some((was, since)) if was == n => (n, since),
@@ -6122,7 +6132,13 @@ impl Brain {
         // The next screen not there yet: wait for it (what shows in between is no dialog to
         // close, and the same Next pressed again would skip a step).
         if let Some(t) = l.leaving {
-            if screen && on != t.from {
+            // (Once it holds still: one seen in passing, with the step before back on the next
+            // look, would let that step's Next be pressed again.)
+            self.offer_shows(r, now);
+            let there = self
+                .offer_on
+                .is_some_and(|(_, since)| now.saturating_duration_since(since) >= NUMBER_STILL);
+            if screen && on != t.from && there {
                 // There: that tap did its job, reaction seen or not, and what sits at its spot
                 // now (every step's Next is at the same place) may be pressed.
                 self.recent.retain(|&(p, _)| p != t.at);
