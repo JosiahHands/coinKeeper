@@ -3879,6 +3879,52 @@ mod bot {
     }
 
     #[test]
+    fn a_kind_with_no_cards_to_show_counts_as_selected() {
+        // Live, runs of v0.5.1 dev: from one enchantment with nothing in it ("Empty!") to the
+        // next, only the box around the selected kind moves; the tap was waited out as "No
+        // reaction" (the box is barely darker than the bar: 29 of 255). Here: the heavy armor's
+        // capture with that box, down to the icon, moved to the sixth kind.
+        use coinkeeper::bot::kind_selected;
+        use coinkeeper::game::screen::Frame;
+        let frame = |img: &Image| Frame {
+            width: img.w,
+            height: img.h,
+            rgba: img
+                .px
+                .iter()
+                .flat_map(|p| [p[0], p[1], p[2], 255])
+                .collect(),
+        };
+        let name = "craft_heavy_armor_big_hud_960x540";
+        let r = at_big(name);
+        let img = fixture(name);
+        let (from, to) = (r.craft_kinds[0], r.craft_kinds[5]);
+        let scale = img.w as f32 / r.size.0 as f32;
+        let x = |k: (u32, u32)| ((k.0 - 15) as f32 * scale).round() as u32;
+        let mut moved = img.clone();
+        for py in 468..486 {
+            for dx in 0..(30.0 * scale) as u32 {
+                let (a, b) = (
+                    (py * img.w + x(from) + dx) as usize,
+                    (py * img.w + x(to) + dx) as usize,
+                );
+                moved.px.swap(a, b);
+            }
+        }
+        let (was, now) = (frame(&img), frame(&moved));
+        assert_eq!(r.craft_kind, Some(0));
+        for (i, &k) in r.craft_kinds.iter().enumerate() {
+            assert_eq!(kind_selected(&was, r.size, k), i == 0, "before, {i}");
+            assert_eq!(kind_selected(&now, r.size, k), i == 5, "after, {i}");
+        }
+        let at = (to.0 as f32 / r.size.0 as f32, to.1 as f32 / r.size.1 as f32);
+        assert!(
+            !Thumb::new(&now).cards_changed(&Thumb::new(&was), at),
+            "(the check that misses it)"
+        );
+    }
+
+    #[test]
     fn a_dialogs_next_line_counts_as_its_tap_taken() {
         // Live: the tap on the "more" marker showed the next line, but around the small marker
         // little changed, so it counted as no reaction (and was tapped again 6 s later).
@@ -4736,6 +4782,113 @@ mod bot {
     }
 
     #[test]
+    fn an_ignored_tap_is_not_taken_for_the_kind_showing() {
+        // Weapons open on their first kind, which doesn't read, and the only recipe known is in
+        // the second. A tap on that kind is ignored: it isn't showing for that (its recipe was
+        // dropped, and the first kind tapped instead, for nothing).
+        let mut b = real_brain(no_market());
+        let mut shop = big("craft_slots_free_big_hud_960x540");
+        shop.craft_slots = Some(1);
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        // As the menu shows: the captured swords, with cards, are the second kind here.
+        let screen = |menu: &CraftMenu, read: bool| {
+            let mut at = CraftMenu::on(menu.tab);
+            at.kind = menu.kind;
+            if menu.tab == 1 {
+                at.kind[1] = match menu.kind[1] {
+                    0 => 1,
+                    1 => 0,
+                    k => k,
+                };
+            }
+            at.bare = menu.tab != 1;
+            let mut r = at.screen();
+            r.craft_kind = (read || menu.tab != 1).then_some(menu.kind[menu.tab]);
+            r
+        };
+        let mut menu = CraftMenu::on(1);
+        open_craft_menu(&mut b, &shop, s(0));
+        for n in 1..200 {
+            let r = screen(&menu, true);
+            menu_step(&mut b, &mut menu, &r, s(n)).unwrap();
+            if menu.closed {
+                break;
+            }
+        }
+        assert_eq!(menu.taps.len(), 1);
+
+        // The next trip: the first two taps on the second kind are ignored.
+        let mut menu = CraftMenu::on(1);
+        open_craft_menu(&mut b, &shop, s(300));
+        let second = screen(&menu, false).craft_kinds[1];
+        let mut now = s(301);
+        for _ in 0..2 {
+            let (at, why) = clicked(b.decide(&screen(&menu, false), now));
+            assert_eq!(at, second, "{why}");
+            b.clicked(at, now);
+            now += Duration::from_millis(700);
+            b.no_reaction(at, now);
+        }
+        let r = screen(&menu, false);
+        menu_step(&mut b, &mut menu, &r, now).unwrap();
+        let r = screen(&menu, false);
+        let why = menu_step(&mut b, &mut menu, &r, now).unwrap();
+        assert!(why.starts_with("Crafting"), "{why}");
+    }
+
+    #[test]
+    fn a_locked_first_kind_does_not_hide_the_others() {
+        // The first enchantment is locked, and which one shows doesn't read: the others are
+        // looked at all the same (the whole category used to be passed over).
+        let mut b = real_brain(no_market());
+        let shop = big("craft_slots_free_big_hud_960x540");
+        let trip = |b: &mut Brain, t0: Instant, read: bool| {
+            open_craft_menu(b, &shop, t0);
+            let mut menu = CraftMenu::on(0);
+            menu.bare = true;
+            menu.kind[4] = 1;
+            let mut taps = Vec::new();
+            for n in 1..200 {
+                let now = t0 + Duration::from_secs(n);
+                let mut r = menu.screen();
+                if menu.tab == 4 && !read {
+                    r.craft_kind = None;
+                }
+                let (at, _) = clicked(b.decide(&r, now));
+                b.clicked(at, now);
+                let kind = r.craft_kinds.iter().position(|&p| p == at);
+                if menu.tab == 4
+                    && let Some(k) = kind
+                {
+                    taps.push(k);
+                    if k == 0 || k == menu.kind[4] {
+                        b.no_reaction(at, now + Duration::from_millis(700));
+                        continue;
+                    }
+                }
+                b.reacted(at);
+                menu.press(&r, at);
+                if menu.closed {
+                    return taps;
+                }
+            }
+            panic!("never closed the menu: {taps:?}");
+        };
+        let t0 = Instant::now();
+        assert_eq!(trip(&mut b, t0, true), [0, 0, 2], "locked: tapped twice");
+        let taps = trip(&mut b, t0 + Duration::from_secs(15 * 60), false);
+        assert_eq!(taps, [1, 2]);
+        // Where no kind read, the one tapped first is only guessed to be showing: the one really
+        // showing (tapped twice for nothing) isn't locked for that, but tapped again next time.
+        let mut b = real_brain(no_market());
+        for n in 0..2 {
+            let taps = trip(&mut b, t0 + Duration::from_secs(n * 15 * 60), false);
+            assert_eq!(taps, [0, 1, 1, 2], "{n}");
+        }
+    }
+
+    #[test]
     fn crafts_whichever_category_the_menu_opens_on() {
         // Left on the medicine tab, the bot took the menu for something else, closed it, and
         // reopened it every 13 s until it restarted the game.
@@ -4920,6 +5073,71 @@ mod bot {
         b.clicked(at, s(182));
         finish_recentre(&mut b, s(182));
         assert_eq!(next(&mut b, 192), Some(182 + 360));
+    }
+
+    #[test]
+    fn a_crafting_card_that_did_not_react_is_tapped_again_but_never_past_the_free_slots() {
+        // Live: a card tap that did nothing was waited on for 5.2 s before the next.
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let mut b = real_brain(no_market());
+        let mut shop = big("craft_slots_free_big_hud_960x540");
+        shop.craft_slots = Some(1);
+        craft_trip(&mut b, &shop, &mut CraftMenu::on(1), s(0));
+        shop.craft_slots = Some(2);
+        open_craft_menu(&mut b, &shop, s(300));
+        let swords = CraftMenu::on(1).screen();
+        let (card, why) = clicked(b.decide(&swords, s(301)));
+        assert!(why.starts_with("Crafting"), "{why}");
+        b.clicked(card, s(301));
+        let missed = s(301) + Duration::from_millis(700);
+        b.no_reaction(card, missed);
+        // At once, the same card.
+        let (again, why) = clicked(b.decide(&swords, missed));
+        assert_eq!(again, card, "{why}");
+        b.clicked(again, missed);
+        b.no_reaction(again, missed + Duration::from_millis(700));
+        // Two slots were free, two taps sent: either may have started a craft unseen, so no
+        // third (a full queue offers a slot for gems).
+        let (at, why) = clicked(b.decide(&swords, s(303)));
+        assert_eq!(Some(at), swords.button(Button::Close), "{why}");
+    }
+
+    #[test]
+    fn a_card_held_back_does_not_keep_the_next_view_waiting() {
+        // Live: the first craft used up the materials, so the second tap on its card was held
+        // back; the best recipe left, in another view, had its card at the same spot, and
+        // waited 0.65 s for it to cool.
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let mut b = real_brain(no_market());
+        let mut shop = big("craft_slots_free_big_hud_960x540");
+        shop.craft_slots = Some(1);
+        craft_trip(&mut b, &shop, &mut CraftMenu::on(1), s(0));
+        shop.craft_slots = Some(2);
+        open_craft_menu(&mut b, &shop, s(300));
+        let swords = CraftMenu::on(1).screen();
+        let (card, _) = clicked(b.decide(&swords, s(301)));
+        b.held_briefly(card, s(301));
+        // The same view, the card craftable still: its spot cools first.
+        let ms = |n: u64| s(301) + Duration::from_millis(n);
+        assert!(matches!(b.decide(&swords, ms(50)), Action::Wait(_)));
+        // Used up: on to the armor, whose best card is moved to the spot held back.
+        let mut bare = swords.clone();
+        bare.craft_cards
+            .iter_mut()
+            .for_each(|c| c.craftable = false);
+        let (tab, why) = clicked(b.decide(&bare, ms(100)));
+        assert_eq!(tab, vision::craft_tab_at(bare.size, 2), "{why}");
+        b.clicked(tab, ms(150));
+        b.reacted(tab);
+        let mut armor = CraftMenu::on(2).screen();
+        armor.craft_cards.retain(|c| c.craftable);
+        armor.craft_cards.truncate(1);
+        armor.craft_cards[0].at = card;
+        let (at, why) = clicked(b.decide(&armor, ms(300)));
+        assert_eq!(at, card, "{why}");
+        assert!(why.starts_with("Crafting"), "{why}");
     }
 
     #[test]

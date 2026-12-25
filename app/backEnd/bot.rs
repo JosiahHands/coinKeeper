@@ -801,6 +801,9 @@ struct Pending {
     /// ...a second tap on a kind that didn't react to the first: given all of
     /// [`REACT_TIMEOUT`], since no answer to it locks the kind.
     retry: bool,
+    /// ...on a kind not selected yet (the size of the work space it was read in): also judged by
+    /// the box that selects it (see [`kind_selected`]).
+    kind: Option<(u32, u32)>,
     /// A tap on a dialog's "more" marker: judged by its text (see [`Thumb::line_changed`]).
     line: bool,
 }
@@ -1120,7 +1123,14 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                 thumb.reacted(&p.before, p.at)
                     || (p.intent == Intent::StartCraft && thumb.message_shown(&p.before))
             };
-            if greyed || reacted {
+            let selected = !reacted
+                && p.kind
+                    .is_some_and(|size| kind_selected(&frame, size, p.work_at));
+            if selected {
+                // (Its cards may come in after the box: the menu settles afresh first.)
+                last = None;
+            }
+            if greyed || reacted || selected {
                 if p.prompt() {
                     if quick_answers.len() == QUICK_KEPT {
                         quick_answers.pop_front();
@@ -1437,6 +1447,9 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                             why,
                             cards: brain.judges_by_cards(at),
                             retry: brain.retries_kind(at),
+                            kind: (reading.craft_kinds.contains(&at)
+                                && !kind_selected(&frame, reading.size, at))
+                            .then_some(reading.size),
                             line: intent == Intent::Read && reading.more == Some(at),
                             intent,
                             sent: now,
@@ -2125,6 +2138,17 @@ fn work_crop(frame: &Frame, size: (u32, u32), r: vision::Rect) -> vision::Image 
         })
         .collect();
     vision::Image { w, h, px }.resize(r.w.max(1), r.h.max(1))
+}
+
+/// Is the kind of the crafting menu at `at` (in the work space, of `size`) the selected one on
+/// `frame`? Between two kinds with few cards, or none ("Empty!"), next to nothing else on the
+/// screen changes, and that box is barely darker than the bar (measured live: 37 taps in 2 h
+/// that did select their kind, most on the enchantments, were taken for no reaction and waited
+/// out, 0.4 s each or more).
+pub fn kind_selected(frame: &Frame, size: (u32, u32), at: (u32, u32)) -> bool {
+    let (x, y) = (at.0.saturating_sub(12), at.1.saturating_sub(22));
+    let above = work_crop(frame, size, vision::Rect::new(x, y, 24, 10));
+    vision::kind_boxed(&above, (at.0 - x, at.1 - y))
 }
 
 /// Half the size of the area around a click that [`Recheck`] compares (work-space pixels).
@@ -2906,8 +2930,13 @@ struct CraftTrip {
     /// (back to it when the click for this one did nothing).
     view: Option<(usize, usize)>,
     view_was: Option<(usize, usize)>,
+    /// `view` is a guess: a tap on that kind did nothing and which one shows didn't read, so it
+    /// was taken as selected already. No kind is locked on the strength of it.
+    guessed: bool,
     /// The card the click just decided on taps, and the recipe last tapped.
     tapping: Option<(u32, u32)>,
+    /// The card whose tap was held back, until another tab or kind shows.
+    card_held: Option<(u32, u32)>,
     tapped: Option<Recipe>,
     /// Clicks decided on to get to each tab (kind `None`) or kind (see [`CRAFT_NAV_TRIES`]).
     tries: Vec<((usize, Option<usize>), u32)>,
@@ -4029,6 +4058,11 @@ impl Brain {
         if self.crafting.as_ref().is_some_and(|t| !t.in_menu) {
             self.crafting = None;
         }
+        if let Some(trip) = self.crafting.as_mut()
+            && trip.tapping == Some(at)
+        {
+            trip.card_held = Some(at);
+        }
         self.untap();
         if let Some((t, before)) = self.armed.take() {
             // Not done after all: try again soon (once the spot cooled), not in minutes.
@@ -4207,14 +4241,25 @@ impl Brain {
         {
             trip.nav_at = None;
             self.recent.retain(|&(q, _)| q != at);
-            if trip.view_was.is_none_or(|v| v.0 != tab) {
+            let unknown = trip.view_was.is_none_or(|v| v.0 != tab);
+            let again = trip.nav_missed.contains(&(tab, kind));
+            // The view is still the one before (not the one asked for: taking that for what
+            // shows would forget a lock, and file what shows under it).
+            trip.view = trip.view_was;
+            if unknown && trip.surveying {
                 // Which kind showed didn't read (as a category opens on its first): this one may
                 // have been selected already, and a tap on it does nothing. Taken as showing.
+                // (Not on the way to a recipe: its card would show, so the tap was ignored. It
+                // is tapped again, up to `CRAFT_NAV_TRIES`.)
                 trip.view = Some((tab, kind));
-            } else if trip.nav_missed.contains(&(tab, kind)) {
-                // The view is still the one before (not the one asked for: taking that for
-                // what shows would forget this lock, and file what shows under it).
-                trip.view = trip.view_was;
+                trip.guessed = true;
+            } else if again && trip.guessed {
+                // It may be the one showing, the guess wrong: no lock, just not this trip.
+                trip.skipped = true;
+                if !trip.seen.contains(&(tab, kind)) {
+                    trip.seen.push((tab, kind));
+                }
+            } else if again && !unknown {
                 if !trip.seen.contains(&(tab, kind)) {
                     trip.seen.push((tab, kind));
                 }
@@ -4222,10 +4267,21 @@ impl Brain {
                     v != (tab, kind) && now.saturating_duration_since(t) < CRAFT_LOCKED_FOR
                 });
                 self.craft_locked.push(((tab, kind), now));
-            } else {
-                trip.view = trip.view_was;
+            } else if !again {
                 trip.nav_missed.push((tab, kind));
             }
+        }
+        // A crafting card that didn't react may be tapped again at once if it still shows
+        // craftable (live: 5.2 s each time, waiting for its spot to cool). The tap keeps the
+        // slot it was counted for ([`Brain::clicked`]): should the craft have started after all,
+        // no more cards are tapped than there are free slots (past that, the game offers to buy
+        // one with gems).
+        if self.crafting.as_ref().is_some_and(|t| t.in_menu)
+            && self
+                .decided
+                .is_some_and(|d| d.at == at && d.intent == Intent::StartCraft)
+        {
+            self.recent.retain(|&(q, _)| q != at);
         }
         if self
             .decided
@@ -4359,6 +4415,20 @@ impl Brain {
             // That customer is leaving; the next one (whose dialog may open straight away,
             // without the shop showing in between) starts afresh.
             self.next_customer();
+        }
+        // (The tap on it taken, the kind it was for shows: no guess.)
+        if d.intent == Intent::Navigate
+            && let Some(trip) = self.crafting.as_mut()
+        {
+            trip.guessed = false;
+        }
+        // Another tab or kind of the crafting menu shows: the card held back is gone, the one in
+        // its place needn't cool. (Live: the best recipe of the next view was often there, and
+        // waited 0.65 s for nothing.)
+        if d.intent == Intent::Navigate
+            && let Some(card) = self.crafting.as_mut().and_then(|t| t.card_held.take())
+        {
+            self.recent.retain(|&(p, _)| p != card);
         }
         if d.intent.finishes() {
             self.attempt = Some(d);
@@ -6962,7 +7032,9 @@ impl Brain {
             skipped: false,
             view: None,
             view_was: None,
+            guessed: false,
             tapping: None,
+            card_held: None,
             tapped: None,
             tries: Vec::new(),
             nav_at: None,
@@ -7143,6 +7215,10 @@ impl Brain {
                 .or_else(|| trip.view.filter(|v| v.0 == t).map(|v| v.1))
                 .map(|k| (t, k))
         });
+        // A kind that reads as selected is no guess.
+        if view.is_some() && r.craft_kind.is_some() {
+            (trip.view, trip.guessed) = (view, false);
+        }
         // Got to that category and kind: clicks to get there start over.
         if let Some(t) = tab {
             trip.tries.retain(|(k, _)| *k != (t, None));
@@ -7191,9 +7267,9 @@ impl Brain {
                 break;
             }
             if trip.surveying {
-                // Next, a kind of the category showing not seen yet (the first, if which one
-                // is selected doesn't read), else a category not looked in yet. A view counts
-                // as seen once it shows (not for a click toward it that was held back).
+                // Next, a kind of the category showing not seen yet (also if which one is
+                // selected doesn't read), else a category not looked in yet. A view counts as
+                // seen once it shows (not for a click toward it that was held back).
                 let here = tab.filter(|t| CRAFT_SURVEY_TABS.contains(t));
                 let kind = here.and_then(|t| {
                     let unseen = |k: &usize| {
@@ -7202,12 +7278,8 @@ impl Brain {
                                 v == (t, *k) && now.saturating_duration_since(at) < CRAFT_LOCKED_FOR
                             })
                     };
-                    let k = if view.is_none() {
-                        Some(0).filter(unseen)
-                    } else {
-                        (0..r.craft_kinds.len()).find(unseen)
-                    };
-                    k.and_then(|k| Some((r.craft_kinds.get(k).copied()?, (t, k))))
+                    let k = (0..r.craft_kinds.len()).find(unseen)?;
+                    Some((r.craft_kinds[k], (t, k)))
                 });
                 if let Some((at, v)) = kind {
                     match self.nav(&mut trip, (v.0, Some(v.1)), at, now) {
@@ -11647,6 +11719,18 @@ pub mod vision {
         (h * 2 / 25..h * 11 / 20).filter(|&y| line(y)).count() >= 4
     }
 
+    /// Is the crafting menu's kind at `at` the selected one? Its box shows above its icon (a
+    /// wide icon fills it lower down).
+    pub fn kind_boxed(img: &Image, (cx, y): (u32, u32)) -> bool {
+        let boxed = |[r, g, b]: [u8; 3]| r < 66 && g < 40 && b < 54;
+        let edges = (0..7)
+            .flat_map(|j| [(cx + 3 * j, y), (cx + 3 * j, y + 3)])
+            .filter_map(|(px, py)| Some((px.checked_sub(9)?, py.checked_sub(19)?)))
+            .filter(|&(px, py)| px < img.w && py < img.h && boxed(img.get(px, py)))
+            .count();
+        edges >= 11
+    }
+
     /// The kinds of the crafting menu's selected category along the bottom left: where each
     /// one's icon is (they sit side by side from the left edge, up to the category tabs), and
     /// which is selected (a darker box around a white icon).
@@ -11659,7 +11743,6 @@ pub mod vision {
             let (r, g, b) = (r as i32, g as i32, b as i32);
             (r >= 120 && r >= g + 25 && b >= g + 10) || r.min(g).min(b) >= 180
         };
-        let boxed = |[r, g, b]: [u8; 3]| r < 66 && g < 40 && b < 54;
         let (mut kinds, mut lit) = (Vec::new(), None);
         for i in 0.. {
             let cx = (CRAFT_KIND_X0 + CRAFT_KIND_PITCH * i as f32).round() as u32;
@@ -11674,12 +11757,7 @@ pub mod vision {
             if ink < 5 {
                 break;
             }
-            // The selected one's box shows above its icon (a wide icon fills it lower down).
-            let edges = (0..7)
-                .flat_map(|j| [(cx + 3 * j - 9, y - 19), (cx + 3 * j - 9, y - 16)])
-                .filter(|&(px, py)| boxed(img.get(px, py)))
-                .count();
-            if edges >= 11 {
+            if kind_boxed(img, (cx, y)) {
                 lit.get_or_insert(i);
             }
             kinds.push((cx, y));
