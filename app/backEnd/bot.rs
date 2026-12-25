@@ -726,6 +726,38 @@ const SALE_DIALOG_LOCK: Duration = Duration::from_millis(380);
 /// 260 ms): a click on it waits until this long after it began to move. Clicks elsewhere
 /// don't wait for it.
 const BAR_SLIDE: Duration = Duration::from_millis(400);
+
+/// When the shop's bottom bar last began to move (see [`BAR_SLIDE`]).
+pub struct BarSlide {
+    moved: Instant,
+    still: bool,
+}
+
+impl BarSlide {
+    pub fn new(now: Instant) -> Self {
+        Self {
+            moved: now,
+            still: true,
+        }
+    }
+
+    /// A look at `now`: the screen read `before` and now `read` (none: the very same picture,
+    /// not read again, so the bar held still too; not counting that left the next slide with
+    /// the last one's start, its wait long over).
+    pub fn see(&mut self, before: Option<&Reading>, read: Option<&Reading>, now: Instant) {
+        let still = read.is_none_or(|r| before.is_some_and(|b| b.same_bar(r)));
+        if !still && self.still {
+            self.moved = now;
+        }
+        self.still = still;
+    }
+
+    /// From when a click on the bar may go in.
+    pub fn rest(&self) -> Instant {
+        self.moved + BAR_SLIDE
+    }
+}
+
 /// The pause before the next look at a screen that hasn't settled (see `UI_SETTLE`).
 const UNSETTLED_LOOK: Duration = Duration::from_millis(3);
 /// Act on a screen whose buttons keep moving after this long anyway.
@@ -820,9 +852,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
     let mut still_looks = 0u32;
     // When a customer's dialog last opened (see `SALE_DIALOG_LOCK`).
     let mut dialog_opened = Instant::now();
-    // When the bottom bar last began to move (see `BAR_SLIDE`).
-    let mut bar_moved = Instant::now();
-    let mut bar_still = true;
+    let mut bar = BarSlide::new(Instant::now());
     // The picture before, and since when it has held still as a whole (see `VIEW_STILL_FOR`).
     let mut seen_before: Option<Thumb> = None;
     let mut view_still_since = Instant::now();
@@ -1179,11 +1209,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
             if reading.selling() && last.as_ref().is_none_or(|(_, r)| !r.selling()) {
                 dialog_opened = seen_at;
             }
-            let bar = last.as_ref().is_some_and(|(_, r)| r.same_bar(&reading));
-            if !bar && bar_still {
-                bar_moved = seen_at;
-            }
-            bar_still = bar;
+            bar.see(last.as_ref().map(|(_, r)| r), Some(&reading), seen_at);
             if stable {
                 still_looks += 1;
             } else {
@@ -1195,6 +1221,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
         } else {
             // Nothing moved at all: the UI is as still as it gets.
             still_looks += 1;
+            bar.see(None, None, seen_at);
             last.take().map(|(_, r)| r).unwrap_or_default()
         };
         // Kept as read: a still frame reuses it, and only a real reading of the energy counter
@@ -1321,7 +1348,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                 // A click on the bottom bar while it slides in waits for it to come to rest,
                 // then looks again: only then is the button where it will be pressed. (Nothing
                 // was pressed: the step decided on is undone.)
-                let rest = bar_moved + BAR_SLIDE;
+                let rest = bar.rest();
                 if Instant::now() < rest
                     && reading.buttons.iter().any(|&(b, p)| b.on_bar() && p == at)
                 {

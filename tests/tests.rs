@@ -4827,6 +4827,32 @@ mod bot {
     }
 
     #[test]
+    fn a_picture_that_did_not_change_ends_the_bars_slide() {
+        use coinkeeper::bot::BarSlide;
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let at = |y: u32| Reading {
+            buttons: vec![(Button::Design, (250, y))],
+            ..build_shop(30_000_000)
+        };
+        let (low, mid, up) = (at(330), at(320), at(312));
+        let mut bar = BarSlide::new(t0);
+        bar.see(Some(&low), Some(&mid), ms(1_000));
+        bar.see(Some(&mid), Some(&up), ms(1_030));
+        // One slide: waited out from its start.
+        assert_eq!(bar.rest(), ms(1_400));
+        // At rest, the same picture look after look; then it slides again: waited out afresh.
+        bar.see(None, None, ms(1_060));
+        assert_eq!(bar.rest(), ms(1_400));
+        bar.see(Some(&up), Some(&mid), ms(5_000));
+        assert_eq!(bar.rest(), ms(5_400));
+        // A look that read it in the same place ends a slide too.
+        bar.see(Some(&mid), Some(&mid), ms(5_030));
+        bar.see(Some(&mid), Some(&up), ms(9_000));
+        assert_eq!(bar.rest(), ms(9_400));
+    }
+
+    #[test]
     fn a_recentring_whose_first_click_was_not_sent_has_not_begun() {
         // Live, 7 times: Design's click dropped for the bar sliding in, a finished upgrade's
         // "COMPLETE" tapped next, which opens design mode, and there 3 s waited for Design.
