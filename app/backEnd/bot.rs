@@ -7854,6 +7854,7 @@ pub mod vision {
     /// positions of each row are stored, into the grid from `i` on (a block may run past the
     /// last position where the plane goes on, its extra sums dropped). `$v` is the vector type
     /// of `$n` lanes and the rest its intrinsics (multiply and add, never fused).
+    #[cfg(target_arch = "x86_64")]
     macro_rules! sum_block {
         ($(#[$attr:meta])* $name:ident, $v:ty, $n:expr,
          $zero:ident, $set1:ident, $loadu:ident, $storeu:ident, $add:ident, $mul:ident) => {
@@ -7945,6 +7946,7 @@ pub mod vision {
         /// Every sum at every position in `at` (in the plane's pixels), into `out`.
         fn sum_all(&self, at: Rect, masked: bool, out: &mut Sums) {
             // The block shapes `sum_with` asks for.
+            #[cfg(target_arch = "x86_64")]
             macro_rules! blocks {
                 ($f:ident, $n:expr) => {
                     self.sum_with(at, masked, out, $n, |r, v, m, at, i, take, out| {
@@ -7974,7 +7976,7 @@ pub mod vision {
             }
         }
 
-        /// [`Self::sum_all`] in blocks of positions (see [`sum_block`]) of `n`-lane vectors:
+        /// [`Self::sum_all`] in blocks of positions (see `sum_block`) of `n`-lane vectors:
         /// wide rows four vectors at a time, two rows together; what is left (and narrow
         /// areas) a vector at a time, four rows together. `block(R, V, masked, ...)` sums one.
         #[allow(clippy::type_complexity)]
@@ -8019,15 +8021,16 @@ pub mod vision {
             }
         }
 
-        /// [`Self::sum_all`] a position at a time.
+        /// [`Self::sum_all`] a position at a time, in the same blocks as the vector paths.
         #[cfg(not(target_arch = "x86_64"))]
         fn sum_plain(&self, at: Rect, masked: bool, out: &mut Sums) {
-            let (x0, y0) = (at.x as usize, at.y as usize);
-            for y in 0..at.h as usize {
-                for x in 0..at.w as usize {
-                    self.sum_one((y0 + y) * self.w + x0 + x, y * out.cols + x, masked, out);
+            self.sum_with(at, masked, out, 1, |r, _, m, at, i, take, out| {
+                for row in 0..r {
+                    for d in 0..take {
+                        self.sum_one(at + row * self.w + d, i + row * out.cols + d, m, out);
+                    }
                 }
-            }
+            });
         }
 
         /// The sums at the one position `at` (in the channels), into the grid at `i`.
