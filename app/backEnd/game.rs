@@ -723,6 +723,50 @@ pub mod screen {
     /// the cursor for a moment.
     pub const BACKGROUND_STILL_FOR: Duration = Duration::from_millis(250);
 
+    /// Background mode on Windows: the last look before a click starts this much before the
+    /// user's mouse has been still for [`BACKGROUND_STILL_FOR`], about as long as it takes
+    /// (30 ms, capture and read). See [`settle`].
+    pub const BACKGROUND_LOOK_AHEAD: Duration = Duration::from_millis(30);
+
+    /// What a Background click does next while the user's mouse comes to rest (see [`settle`]).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Settle {
+        /// Not still yet: ask again after this long.
+        Wait(Duration),
+        /// Nearly still: take the last look (which shows and moves nothing) now.
+        Look,
+        /// The user moved after the last look began: it no longer counts.
+        Moved,
+        /// Still for [`BACKGROUND_STILL_FOR`], and looked: go on to the press.
+        Press,
+    }
+
+    /// The next step to a Background click, with the user's mouse and keyboard left alone for
+    /// `still_for` (`None`: something else is in the way, like a button held down), and the
+    /// last look begun `looked` ago, if it was taken.
+    ///
+    /// The look comes at the end of the wait, not after it. Measured live with the user at the
+    /// PC: when it came after, 23 of the 118 clicks that had waited for the mouse and got it
+    /// still lost it again before the press, and waited 102 s more for the next pause (of
+    /// 350 s spent pressing over 1114 gaps). What the user could notice (the stand-in cursor, the
+    /// loan) still waits for the whole [`BACKGROUND_STILL_FOR`].
+    pub fn settle(still_for: Option<Duration>, looked: Option<Duration>) -> Settle {
+        let look_at = BACKGROUND_STILL_FOR - BACKGROUND_LOOK_AHEAD;
+        let nap = |left: Duration| Settle::Wait(left.min(Duration::from_millis(15)));
+        match (still_for, looked) {
+            (Some(still), Some(ago)) if still >= look_at && still >= ago => {
+                if still >= BACKGROUND_STILL_FOR {
+                    Settle::Press
+                } else {
+                    nap(BACKGROUND_STILL_FOR - still)
+                }
+            }
+            (_, Some(_)) => Settle::Moved,
+            (Some(still), None) if still >= look_at => Settle::Look,
+            (still, None) => nap(look_at - still.unwrap_or_default()),
+        }
+    }
+
     /// Background mode: how long [`Screen::click`] waits for the mouse to be still before it
     /// gives up with [`USER_BUSY_ERR`] (the bot just tries again later).
     pub const BACKGROUND_STILL_WAIT: Duration = Duration::from_secs(2);
@@ -960,7 +1004,7 @@ pub mod screen {
 
     #[cfg(windows)]
     mod imp {
-        use super::{Frame, GAME_CLOSED, Guard, NOT_RUNNING};
+        use super::{Frame, GAME_CLOSED, Guard, NOT_RUNNING, Settle};
         use crate::types::PlayMode;
         use std::cell::Cell;
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -1273,16 +1317,11 @@ pub mod screen {
                             .into(),
                     );
                 }
-                wait_until_mouse_still(target, guard, || self.capture())?;
                 let game = Game(hwnd);
-                // A game that really is the foreground window is told it's active all the same
-                // (measured live: its input can be asleep even then, and the message wakes it),
-                // but not told it's inactive afterwards.
-                // SAFETY: trivial call.
-                let fake_focus = unsafe { GetForegroundWindow() } != hwnd;
-                let deactivated = Cell::new(!fake_focus);
+                // Told it's active, so to be told it's inactive again.
+                let activated = Cell::new(false);
                 let deactivate = || {
-                    if !deactivated.replace(true) {
+                    if activated.replace(false) {
                         let _ = game.notify(WM_ACTIVATE, WA_INACTIVE as usize, 0);
                     }
                 };
@@ -1291,17 +1330,48 @@ pub mod screen {
                 // dropped); press and release must be handled in different frames; and the
                 // game reads the cursor in the frame update that follows each message pump.
                 //
-                // Tell the game it's active, then take the last look before pressing (the wait
-                // can be long) while it handles that; then line up with its message pump (once
-                // per frame): right after the sync the game has just started a frame, so the
-                // next pump is a full frame away, and the activation was handled by then (it
-                // was queued before the sync). The cursor is lent shortly before that next
-                // pump, which keeps the loan short. The frame's length comes from the last
-                // click; the first click measures it with a second sync.
-                game.notify(WM_ACTIVATE, WA_ACTIVE as usize, 0)?;
-                if let Err(e) = guard.confirm(|| self.capture()) {
-                    deactivate();
-                    return Err(e);
+                // As the user's mouse comes to rest (see `settle`), tell the game it's active
+                // and take the last look before pressing (the wait can be long) while it
+                // handles that; then line up with its message pump (once per frame): right
+                // after the sync the game has just started a frame, so the next pump is a full
+                // frame away, and the activation was handled by then (it was queued before the
+                // sync). The cursor is lent shortly before that next pump, which keeps the loan
+                // short. The frame's length comes from the last click; the first click measures
+                // it with a second sync.
+                let deadline = Instant::now() + super::BACKGROUND_STILL_WAIT;
+                let mut looked: Option<Instant> = None;
+                loop {
+                    if let Err(e) = guard.cancelled() {
+                        deactivate();
+                        return Err(e);
+                    }
+                    let next = super::settle(mouse_still_for(target), looked.map(|t| t.elapsed()));
+                    if next != Settle::Press && Instant::now() >= deadline {
+                        deactivate();
+                        return Err(super::USER_BUSY_ERR.into());
+                    }
+                    match next {
+                        Settle::Press => break,
+                        Settle::Look => {
+                            looked = Some(Instant::now());
+                            // A game that really is the foreground window is told it's active
+                            // all the same (measured live: its input can be asleep even then,
+                            // and the message wakes it), but not told it's inactive afterwards.
+                            // SAFETY: trivial call.
+                            let fake_focus = unsafe { GetForegroundWindow() } != hwnd;
+                            game.notify(WM_ACTIVATE, WA_ACTIVE as usize, 0)?;
+                            activated.set(fake_focus);
+                            if let Err(e) = guard.confirm(|| self.capture()) {
+                                deactivate();
+                                return Err(e);
+                            }
+                        }
+                        Settle::Moved => {
+                            deactivate();
+                            looked = None;
+                        }
+                        Settle::Wait(nap) => guard.pause(nap, || self.capture()),
+                    }
                 }
                 // Out of the user's sight: a stand-in shows their cursor where it rests while
                 // the real one is lent (dropped after the loan, so the cursor is back first).
@@ -1563,36 +1633,24 @@ pub mod screen {
         /// before it stops holding and replays the rest in one go.
         const REPLAY_FOR: Duration = Duration::from_millis(250);
 
-        /// Wait up to [`super::BACKGROUND_STILL_WAIT`] for [`mouse_still`]; gives up early once
-        /// the guard's stop flag is set.
-        fn wait_until_mouse_still(
-            target: POINT,
-            guard: &mut Guard,
-            mut capture: impl FnMut() -> Result<Frame, String>,
-        ) -> Result<(), String> {
-            let deadline = Instant::now() + super::BACKGROUND_STILL_WAIT;
-            loop {
-                guard.cancelled()?;
-                if mouse_still(target) {
-                    return Ok(());
-                }
-                if Instant::now() >= deadline {
-                    return Err(super::USER_BUSY_ERR.into());
-                }
-                guard.pause(Duration::from_millis(15), &mut capture);
-            }
-        }
-
         /// Fine to lend the cursor to the game for a moment: no mouse or keyboard input for
         /// [`super::BACKGROUND_STILL_FOR`], no mouse button held (a drag) and no modifier key
         /// held (it would change what a click means), the cursor isn't confined away from
         /// `target` (e.g. by a game the user is playing), and nothing fullscreen (a game, video
         /// or presentation) is in front.
         fn mouse_still(target: POINT) -> bool {
+            mouse_still_for(target).is_some_and(|d| d >= super::BACKGROUND_STILL_FOR)
+        }
+
+        /// How long mouse and keyboard have been left alone, or `None` if something else that
+        /// [`mouse_still`] asks for is in the way (only looked for once they've been left alone
+        /// long enough for the last look, see [`super::settle`]).
+        fn mouse_still_for(target: POINT) -> Option<Duration> {
             // SAFETY: trivial call.
             let idle = unsafe { GetTickCount() }.wrapping_sub(last_input_tick());
-            if u128::from(idle) < super::BACKGROUND_STILL_FOR.as_millis() {
-                return false;
+            let idle = Duration::from_millis(idle.into());
+            if idle < super::BACKGROUND_STILL_FOR - super::BACKGROUND_LOOK_AHEAD {
+                return Some(idle);
             }
             let held_down = [
                 VK_LBUTTON,
@@ -1609,24 +1667,25 @@ pub mod screen {
             // SAFETY: plain state queries with valid out-pointers.
             unsafe {
                 if held_down.iter().any(|k| GetAsyncKeyState(k.0.into()) < 0) {
-                    return false;
+                    return None;
                 }
                 let mut clip = RECT::default();
                 if GetClipCursor(&mut clip).is_ok() {
                     let inside = (clip.left..clip.right).contains(&target.x)
                         && (clip.top..clip.bottom).contains(&target.y);
                     if !inside {
-                        return false;
+                        return None;
                     }
                 }
                 // Unknown counts as fine: the other checks still apply.
-                !matches!(
+                let fullscreen = matches!(
                     SHQueryUserNotificationState(),
                     Ok(QUNS_BUSY
                         | QUNS_RUNNING_D3D_FULL_SCREEN
                         | QUNS_PRESENTATION_MODE
                         | QUNS_APP)
-                )
+                );
+                (!fullscreen).then_some(idle)
             }
         }
 
