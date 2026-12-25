@@ -441,13 +441,16 @@ impl Ctl {
     /// Gives up when stopping, or when the user wants a play mode other than `mode` (the
     /// click decided on is then dropped, and the window re-attached first). Calls `meanwhile`
     /// between naps (to keep the live view moving).
+    ///
+    /// Returns up to [`PRESS_LOOK`] early, with when the click is due: [`press`] takes its last
+    /// look meanwhile, then waits for the rest.
     fn click_gap(
         &self,
         last_click: Option<Instant>,
         jitter: u64,
         mode: PlayMode,
         mut meanwhile: impl FnMut(),
-    ) -> Result<(), Press> {
+    ) -> Result<Instant, Press> {
         let start = Instant::now();
         loop {
             if self.stopped() {
@@ -463,15 +466,16 @@ impl Ctl {
             let due = last_click.map_or(start, |t| {
                 (t + Duration::from_millis(delay + extra)).max(start)
             });
-            let now = Instant::now();
-            if now >= due {
-                return Ok(());
+            let left = || due.saturating_duration_since(Instant::now());
+            if left() <= PRESS_LOOK {
+                return Ok(due);
             }
             meanwhile();
-            let now = Instant::now();
-            if now < due {
-                std::thread::sleep((due - now).min(Duration::from_millis(4)));
-            }
+            std::thread::sleep(
+                left()
+                    .saturating_sub(PRESS_LOOK)
+                    .min(Duration::from_millis(4)),
+            );
         }
     }
 
@@ -685,6 +689,10 @@ pub const MAX_POLL: Duration = Duration::from_millis(100);
 /// again at the next picture ([`WAIT_LOOK`]).
 pub const WAITING_FOR_CUSTOMERS: &str = "Waiting for customers";
 const WAIT_LOOK: Duration = Duration::from_millis(15);
+/// A click whose delay still runs takes its last look (see [`press`]) in the last of it, about
+/// as long as the look takes. (Measured live: the delay held back 38% of clicks, and the look
+/// came on top of it, 30 ms.) The press itself still waits for the whole delay.
+pub const PRESS_LOOK: Duration = Duration::from_millis(30);
 /// Give up waiting for the game to react to a click after this long. (Measured live: every
 /// click the game took reacted within 230 ms, loading screens included.)
 const REACT_TIMEOUT: Duration = Duration::from_millis(700);
@@ -698,18 +706,33 @@ const REACT_TIMEOUT: Duration = Duration::from_millis(700);
 const QUICK_REACT_MIN: Duration = Duration::from_millis(400);
 const QUICK_REACT_MARGIN: Duration = Duration::from_millis(100);
 const QUICK_KEPT: usize = 16;
+/// ...never sooner than this for a kind of the crafting menu known to work ([`Brain::knows_kind`]),
+/// where a tap too many does no harm (it is selected already). Measured live, runs 20 to 26: of
+/// 1,338 menu taps answered, all but two within 250 ms; an ignored one was waited on for 400 ms,
+/// and one ignored twice in a row for 700 ms more.
+const KNOWN_REACT_MIN: Duration = Duration::from_millis(200);
 
-/// How long the game has to react to `p`, after the prompt answers `recent` (see
-/// [`QUICK_REACT_MIN`]).
+/// How long the game has to react to `p`, after the prompt answers `recent`.
 fn react_timeout(p: &Pending, recent: &std::collections::VecDeque<Duration>) -> Duration {
     if p.quick() {
-        let mut slow: Vec<_> = recent.iter().copied().collect();
-        slow.sort_unstable();
-        let slowest = slow.iter().rev().nth(1).or(slow.last()).copied();
-        (slowest.unwrap_or_default() * 2 + QUICK_REACT_MARGIN).clamp(QUICK_REACT_MIN, REACT_TIMEOUT)
+        quick_timeout(p.known, recent)
     } else {
         REACT_TIMEOUT
     }
+}
+
+/// How long the game has to answer a tap it answers at once or not at all, after the prompt
+/// answers `recent` (see [`QUICK_REACT_MIN`]; `known`: see [`KNOWN_REACT_MIN`]).
+pub fn quick_timeout(known: bool, recent: &std::collections::VecDeque<Duration>) -> Duration {
+    let mut slow: Vec<_> = recent.iter().copied().collect();
+    slow.sort_unstable();
+    let slowest = slow.iter().rev().nth(1).or(slow.last()).copied();
+    let least = if known {
+        KNOWN_REACT_MIN
+    } else {
+        QUICK_REACT_MIN
+    };
+    (slowest.unwrap_or_default() * 2 + QUICK_REACT_MARGIN).clamp(least, REACT_TIMEOUT)
 }
 /// After a click Windows refused (not the user being busy), wait this long before the next.
 const CLICK_RETRY: Duration = Duration::from_secs(1);
@@ -722,10 +745,81 @@ const UI_SETTLE: Duration = Duration::from_millis(80);
 /// some 450 ms after, none in 33 did). Its buttons changing once it is open (a price button
 /// greying out) don't start this over.
 const SALE_DIALOG_LOCK: Duration = Duration::from_millis(380);
+/// Surcharge or Discount pressed on a customer's dialog that offered both: once both have greyed
+/// out the new price is in, and Sell, which never moved, needn't wait [`UI_SETTLE`] for them
+/// (measured live: that held back Sell some 90 ms after 400 of 401 such presses). One of them
+/// gone alone is no sign of it: the one pressed drops out of a look and comes back before both
+/// go. Once both had gone neither came back (740 presses).
+#[derive(Default)]
+pub struct Repriced {
+    pressed: bool,
+    /// Since when the rest of the dialog (all but those two) has held still.
+    still_since: Option<Instant>,
+}
+
+impl Repriced {
+    /// `intent` was pressed on the screen read as `r`.
+    pub fn pressed(&mut self, intent: Intent, r: &Reading) {
+        self.pressed = matches!(intent, Intent::Surcharge | Intent::Discount)
+            && r.button(Button::Surcharge).is_some()
+            && r.button(Button::Discount).is_some();
+    }
+
+    /// The screen, read as `before` on the look before, read as `r` at `now`.
+    pub fn look(&mut self, before: Option<&Reading>, r: &Reading, now: Instant) {
+        if self.still_since.is_none() || !before.is_some_and(|b| b.same_but_prices(r)) {
+            self.still_since = Some(now);
+        }
+    }
+
+    /// The new price is in, and Sell (on `r`, the last look) may be pressed.
+    pub fn settled(&self, r: &Reading, now: Instant) -> bool {
+        self.pressed
+            && r.button(Button::Sell).is_some()
+            && r.button(Button::Surcharge).is_none()
+            && r.button(Button::Discount).is_none()
+            && self
+                .still_since
+                .is_some_and(|t| now.duration_since(t) >= UI_SETTLE)
+    }
+}
+
 /// The shop's bottom bar slides back in when a dialog or menu closes (measured live: some
 /// 260 ms): a click on it waits until this long after it began to move. Clicks elsewhere
 /// don't wait for it.
 const BAR_SLIDE: Duration = Duration::from_millis(400);
+
+/// When the shop's bottom bar last began to move (see [`BAR_SLIDE`]).
+pub struct BarSlide {
+    moved: Instant,
+    still: bool,
+}
+
+impl BarSlide {
+    pub fn new(now: Instant) -> Self {
+        Self {
+            moved: now,
+            still: true,
+        }
+    }
+
+    /// A look at `now`: the screen read `before` and now `read` (none: the very same picture,
+    /// not read again, so the bar held still too; not counting that left the next slide with
+    /// the last one's start, its wait long over).
+    pub fn see(&mut self, before: Option<&Reading>, read: Option<&Reading>, now: Instant) {
+        let still = read.is_none_or(|r| before.is_some_and(|b| b.same_bar(r)));
+        if !still && self.still {
+            self.moved = now;
+        }
+        self.still = still;
+    }
+
+    /// From when a click on the bar may go in.
+    pub fn rest(&self) -> Instant {
+        self.moved + BAR_SLIDE
+    }
+}
+
 /// The pause before the next look at a screen that hasn't settled (see `UI_SETTLE`).
 const UNSETTLED_LOOK: Duration = Duration::from_millis(3);
 /// Act on a screen whose buttons keep moving after this long anyway.
@@ -769,6 +863,11 @@ struct Pending {
     /// ...a second tap on a kind that didn't react to the first: given all of
     /// [`REACT_TIMEOUT`], since no answer to it locks the kind.
     retry: bool,
+    /// ...on a kind known to work (see [`KNOWN_REACT_MIN`]).
+    known: bool,
+    /// ...on a kind not selected yet (the size of the work space it was read in): also judged by
+    /// the box that selects it (see [`kind_selected`]).
+    kind: Option<(u32, u32)>,
     /// A tap on a dialog's "more" marker: judged by its text (see [`Thumb::line_changed`]).
     line: bool,
 }
@@ -820,9 +919,8 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
     let mut still_looks = 0u32;
     // When a customer's dialog last opened (see `SALE_DIALOG_LOCK`).
     let mut dialog_opened = Instant::now();
-    // When the bottom bar last began to move (see `BAR_SLIDE`).
-    let mut bar_moved = Instant::now();
-    let mut bar_still = true;
+    let mut repriced = Repriced::default();
+    let mut bar = BarSlide::new(Instant::now());
     // The picture before, and since when it has held still as a whole (see `VIEW_STILL_FOR`).
     let mut seen_before: Option<Thumb> = None;
     let mut view_still_since = Instant::now();
@@ -1090,7 +1188,14 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                 thumb.reacted(&p.before, p.at)
                     || (p.intent == Intent::StartCraft && thumb.message_shown(&p.before))
             };
-            if greyed || reacted {
+            let selected = !reacted
+                && p.kind
+                    .is_some_and(|size| kind_selected(&frame, size, p.work_at));
+            if selected {
+                // (Its cards may come in after the box: the menu settles afresh first.)
+                last = None;
+            }
+            if greyed || reacted || selected {
                 if p.prompt() {
                     if quick_answers.len() == QUICK_KEPT {
                         quick_answers.pop_front();
@@ -1179,11 +1284,8 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
             if reading.selling() && last.as_ref().is_none_or(|(_, r)| !r.selling()) {
                 dialog_opened = seen_at;
             }
-            let bar = last.as_ref().is_some_and(|(_, r)| r.same_bar(&reading));
-            if !bar && bar_still {
-                bar_moved = seen_at;
-            }
-            bar_still = bar;
+            bar.see(last.as_ref().map(|(_, r)| r), Some(&reading), seen_at);
+            repriced.look(last.as_ref().map(|(_, r)| r), &reading, seen_at);
             if stable {
                 still_looks += 1;
             } else {
@@ -1195,6 +1297,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
         } else {
             // Nothing moved at all: the UI is as still as it gets.
             still_looks += 1;
+            bar.see(None, None, seen_at);
             last.take().map(|(_, r)| r).unwrap_or_default()
         };
         // Kept as read: a still frame reuses it, and only a real reading of the energy counter
@@ -1204,10 +1307,13 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
         // moment ago, so a sale isn't priced as if energy were unknown.
         reading.energy_pct = recent_energy(reading.energy_pct, &mut energy_seen, seen_at);
         brain.observe(&reading);
+        brain.watch_unsold(&reading, seen_at);
+        brain.offer_shows(&reading, seen_at);
         live.offer(ctl, &frame);
         // (A dialog's lock holds however restless the screen.)
         let locked = reading.selling() && seen_at.duration_since(dialog_opened) < SALE_DIALOG_LOCK;
-        let settled = still_looks >= 1 && seen_at.duration_since(ui_since) >= UI_SETTLE;
+        let settled = (still_looks >= 1 && seen_at.duration_since(ui_since) >= UI_SETTLE)
+            || repriced.settled(&reading, seen_at);
         let restless = moving_since.is_some_and(|t| seen_at.duration_since(t) >= MAX_UNSTABLE);
         if (!settled && !restless) || locked {
             // Buttons just appeared or still moving (a dialog sliding in): look again before
@@ -1321,7 +1427,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                 // A click on the bottom bar while it slides in waits for it to come to rest,
                 // then looks again: only then is the button where it will be pressed. (Nothing
                 // was pressed: the step decided on is undone.)
-                let rest = bar_moved + BAR_SLIDE;
+                let rest = bar.rest();
                 if Instant::now() < rest
                     && reading.buttons.iter().any(|&(b, p)| b.on_bar() && p == at)
                 {
@@ -1335,8 +1441,8 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                 // Click no faster than a person would, with a little randomness.
                 let mode = screen.mode();
                 let mut meanwhile = || live.refresh(ctl, &mut screen);
-                match ctl.click_gap(last_click, rng.below(1001), mode, &mut meanwhile) {
-                    Ok(()) => {}
+                let due = match ctl.click_gap(last_click, rng.below(1001), mode, &mut meanwhile) {
+                    Ok(due) => due,
                     Err(Press::Stopped) => break,
                     Err(_) => {
                         // The user picked another play mode while the click waited: drop it;
@@ -1345,13 +1451,14 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                         last = None;
                         continue;
                     }
-                }
+                };
                 let (x, y) = to_window(at, reading.size, &frame, &mut rng);
                 // A build is paid for only if the settings, as they are at the press (they may
                 // have changed during the wait), still want it, and a fresh frame reads the same.
                 let spend = brain.spending();
                 let pay = brain.buying();
                 let recheck = Recheck::new(&frame, &reading, hud, at)
+                    .out_of_stock(intent == Intent::Refuse && !reading.sellable())
                     .spending(spend)
                     .buying(pay);
                 let still_wanted = || {
@@ -1364,7 +1471,14 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                         _ => Ok(()),
                     }
                 };
-                match press(&mut screen, ctl, (x, y), &recheck, &still_wanted, &mut live) {
+                match press(
+                    &mut screen,
+                    ctl,
+                    ((x, y), due),
+                    &recheck,
+                    &still_wanted,
+                    &mut live,
+                ) {
                     Err(Press::Stopped) => break,
                     Err(Press::ModeChanged) => {
                         // Nothing was pressed; the next step re-attaches in the new mode and
@@ -1387,6 +1501,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                     Ok(()) => {
                         let now = Instant::now();
                         brain.clicked(at, now);
+                        repriced.pressed(intent, &reading);
                         // (A buy's charge is saved at once: a stop right after keeps it.)
                         if brain.take_trades_changed()
                             && let Some(dir) = &ctl.shared.record
@@ -1409,6 +1524,10 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                             why,
                             cards: brain.judges_by_cards(at),
                             retry: brain.retries_kind(at),
+                            known: brain.knows_kind(at),
+                            kind: (reading.craft_kinds.contains(&at)
+                                && !kind_selected(&frame, reading.size, at))
+                            .then_some(reading.size),
                             line: intent == Intent::Read && reading.more == Some(at),
                             intent,
                             sent: now,
@@ -1514,11 +1633,12 @@ enum Press {
 ///
 /// [`Screen::click_checked`] asks whether to call the click off until the press (also while it
 /// waits for the user's mouse to be still) and runs `still_wanted`, then `recheck` on a frame
-/// captured, right before pressing (that frame also goes to the `live` view).
+/// captured, right before pressing (that frame also goes to the `live` view). Then it waits until
+/// `due`, at most [`PRESS_LOOK`] after it's called (see [`Ctl::click_gap`]).
 fn press<W: GameWindow>(
     screen: &mut W,
     ctl: &Ctl,
-    xy: (u32, u32),
+    (xy, due): ((u32, u32), Instant),
     recheck: &Recheck,
     still_wanted: &dyn Fn() -> Result<(), String>,
     live: &mut Live,
@@ -1530,7 +1650,14 @@ fn press<W: GameWindow>(
     let mut check = |fresh: &Frame, meanwhile: &mut dyn FnMut()| match still_wanted()
         .and_then(|()| recheck.check_while(fresh, meanwhile))
     {
-        Ok(()) => true,
+        Ok(()) => {
+            while Instant::now() < due {
+                meanwhile();
+                let left = due.saturating_duration_since(Instant::now());
+                std::thread::sleep(left.min(Duration::from_millis(4)));
+            }
+            true
+        }
         Err(why) => {
             held = Some(why);
             false
@@ -1923,7 +2050,7 @@ impl Live {
 }
 
 /// Run `work` on the reading threads ([`vision::pool`]), calling `meanwhile` every few ms
-/// on this one until it's done.
+/// on this one until it's done (which is noticed within about 1 ms).
 fn busy_while<T: Send>(work: impl FnOnce() -> T + Send, meanwhile: &mut dyn FnMut()) -> T {
     /// Marks the work finished even if it panics (the scope then passes the panic on).
     struct Done<'a>(&'a AtomicBool);
@@ -1940,9 +2067,13 @@ fn busy_while<T: Send>(work: impl FnOnce() -> T + Send, meanwhile: &mut dyn FnMu
             let _done = Done(done);
             *out = Some(work());
         });
+        let mut next = Instant::now();
         while !done.load(Ordering::Acquire) {
-            meanwhile();
-            std::thread::sleep(Duration::from_millis(4));
+            if Instant::now() >= next {
+                meanwhile();
+                next = Instant::now() + Duration::from_millis(4);
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
     });
     out.expect("the work ran to the end")
@@ -2099,6 +2230,17 @@ fn work_crop(frame: &Frame, size: (u32, u32), r: vision::Rect) -> vision::Image 
     vision::Image { w, h, px }.resize(r.w.max(1), r.h.max(1))
 }
 
+/// Is the kind of the crafting menu at `at` (in the work space, of `size`) the selected one on
+/// `frame`? Between two kinds with few cards, or none ("Empty!"), next to nothing else on the
+/// screen changes, and that box is barely darker than the bar (measured live: 37 taps in 2 h
+/// that did select their kind, most on the enchantments, were taken for no reaction and waited
+/// out, 0.4 s each or more).
+pub fn kind_selected(frame: &Frame, size: (u32, u32), at: (u32, u32)) -> bool {
+    let (x, y) = (at.0.saturating_sub(12), at.1.saturating_sub(22));
+    let above = work_crop(frame, size, vision::Rect::new(x, y, 24, 10));
+    vision::kind_boxed(&above, (at.0 - x, at.1 - y))
+}
+
 /// Half the size of the area around a click that [`Recheck`] compares (work-space pixels).
 const RECHECK_HALF: (u32, u32) = (24, 16);
 /// Share of that area that may change between deciding on a click and sending it (a pulsing
@@ -2126,10 +2268,27 @@ pub struct Recheck {
     /// What vision saw at the spot, and where.
     target: Option<(String, vision::Rect)>,
     patch: vision::Image,
+    /// A customer turned away for want of Sell: the fresh frame must not show it either.
+    unsold: bool,
     /// A build being paid for: the fresh frame must show the same price, and gold that agrees.
     spend: Option<Spend>,
     /// A market buy being paid for: likewise, on "Buy From Market" (see [`Recheck::buying`]).
     buy: Option<MarketPay>,
+    /// An arrow, Next or Confirm of a new market offer: the fresh frame must read the same
+    /// numbers (see [`offer_numbers`]).
+    offer: Option<vision::OfferForm>,
+}
+
+/// What a click on a new offer's dialog is decided by, and must still read when it is pressed:
+/// the step, its number, the coin, the hours, and the base value (or, on the summary, what each
+/// brings). The row under it only on the duration step, where it is what comes in after tax: how
+/// many are on the market may change any moment.
+fn offer_numbers(f: vision::OfferForm) -> vision::OfferForm {
+    let received = f.info[1].filter(|_| f.step == OfferStep::Duration);
+    vision::OfferForm {
+        info: [f.info[0], received],
+        ..f
+    }
 }
 
 impl Recheck {
@@ -2138,6 +2297,12 @@ impl Recheck {
     /// both, so a misread on the frame decided on is never paid for).
     pub fn spending(self, spend: Option<Spend>) -> Self {
         Self { spend, ..self }
+    }
+
+    /// The click turns a customer away because their dialog shows no Sell: held back if the
+    /// fresh frame does show it (or Accept).
+    pub fn out_of_stock(self, unsold: bool) -> Self {
+        Self { unsold, ..self }
     }
 
     /// The click buys on the market for `pay` (see [`Brain::buying`]): also held back unless
@@ -2158,14 +2323,25 @@ impl Recheck {
             .filter(|(_, r)| r.pad(2).contains(at.0, at.1))
             .min_by_key(|(_, r)| r.w * r.h)
             .cloned();
+        let on_offer = [
+            Button::OfferLess,
+            Button::OfferMore,
+            Button::OfferMax,
+            Button::Next,
+            Button::Confirm,
+        ]
+        .iter()
+        .any(|&b| reading.button(b) == Some(at));
         Self {
             at,
             size,
             hud,
             target,
             patch: work_crop(frame, size, Self::area(at, RECHECK_HALF)),
+            unsold: false,
             spend: None,
             buy: None,
+            offer: reading.offer.filter(|_| on_offer).map(offer_numbers),
         }
     }
 
@@ -2189,16 +2365,35 @@ impl Recheck {
         if costly && !self.buy.is_some_and(|b| b.gems) {
             return Err(COSTLY_HELD.into());
         }
-        let fresh =
-            (self.target.is_some() || self.spend.is_some() || self.buy.is_some()).then(|| {
-                let hud = self.hud;
-                busy_while(
-                    || vision::Library::get().read(&Canvas::from_frame_hud(frame, hud)),
-                    meanwhile,
-                )
-            });
-        if fresh.as_ref().is_some_and(|r| r.size != self.size) {
-            return Err("the window changed size".into());
+        // Where the target's name is seen now. Paying, turning a customer away for want of Sell,
+        // and a market offer's numbers take the whole screen read; else only what decides that
+        // name is looked for, which finds it in the same places (measured live: a whole read
+        // here was 42 of the 87 ms a press takes).
+        let whole =
+            self.unsold || self.spend.is_some() || self.buy.is_some() || self.offer.is_some();
+        let label = self.target.as_ref().map(|(label, _)| label.as_str());
+        let look = || {
+            let lib = vision::Library::get();
+            let c = Canvas::from_frame_hud(frame, self.hud);
+            let part = label.filter(|_| !whole).and_then(|l| lib.seen_as(&c, l));
+            if let Some(seen) = part {
+                return (c.size(), seen, None);
+            }
+            let r = lib.read(&c);
+            let seen = r.seen.iter().filter(|(l, _)| Some(l.as_str()) == label);
+            (r.size, seen.map(|&(_, rect)| rect).collect(), Some(r))
+        };
+        let (seen, fresh) = if label.is_some() || whole {
+            let (size, seen, fresh) = busy_while(look, meanwhile);
+            if size != self.size {
+                return Err("the window changed size".into());
+            }
+            (seen, fresh)
+        } else {
+            (Vec::new(), None)
+        };
+        if self.unsold && fresh.as_ref().is_none_or(vision::Reading::sellable) {
+            return Err("the customer can be sold to after all".into());
         }
         if let Some(pay) = self.buy {
             let r = fresh.as_ref().ok_or("the screen didn't read")?;
@@ -2240,11 +2435,18 @@ impl Recheck {
                 return Err("the gold on hand no longer reads the same".into());
             }
         }
-        if let (Some((label, rect)), Some(r)) = (&self.target, &fresh) {
+        // (An arrow's last press may show only now, or the number have been caught mid-change: a
+        // press decided on a number no longer there would be one too many.)
+        if self.offer.is_some()
+            && fresh.as_ref().and_then(|r| r.offer).map(offer_numbers) != self.offer
+        {
+            return Err("the offer's numbers no longer read the same".into());
+        }
+        if let Some((label, rect)) = &self.target {
             let (cx, cy) = rect.center();
-            let still = r.seen.iter().any(|(l, q)| {
+            let still = seen.iter().any(|q| {
                 let (qx, qy) = q.center();
-                l == label && qx.abs_diff(cx) <= RECHECK_MOVE && qy.abs_diff(cy) <= RECHECK_MOVE
+                qx.abs_diff(cx) <= RECHECK_MOVE && qy.abs_diff(cy) <= RECHECK_MOVE
             });
             return if still {
                 Ok(())
@@ -2277,6 +2479,13 @@ const CARDS_CHANGED: f32 = 0.12;
 /// far down; its next line changes this share of it (measured live: 8.5% for one line to two).
 const DIALOG_BOX_FROM: f32 = 0.75;
 const LINE_CHANGED: f32 = 0.04;
+/// ...or, in a box this much of which is cream, at least this many cells of it turn from cream to
+/// dark text or back (its "more" marker, blinking, is neither). The game types a line out letter
+/// by letter: a tap finishes the line, the next one moves on. (Measured live, runs 20 to 26: all
+/// 27 such taps taken for no reaction had been taken by the game, a short line changing only 1 to
+/// 3% of the box; each cost 0.7 s, and most 1.5 s more before the next tap.)
+const LINE_BOX_CREAM: f32 = 1.0 / 3.0;
+const LINE_CELLS: usize = 3;
 
 /// A tiny picture of a frame (a grid of sampled pixels), for telling whether and where the
 /// screen changed without reading it.
@@ -2389,7 +2598,29 @@ impl Thumb {
     /// text away from it: [`Thumb::reacted`] missed it (live: the next line showing, and the
     /// bot waited 6 s to tap again).
     pub fn line_changed(&self, before: &Thumb, at: (f32, f32)) -> bool {
-        self.reacted(before, at) || self.change_below(before, DIALOG_BOX_FROM) >= LINE_CHANGED
+        self.reacted(before, at)
+            || self.change_below(before, DIALOG_BOX_FROM) >= LINE_CHANGED
+            || self.text_changed(before)
+    }
+
+    /// Did letters appear in, or go from, a dialog's cream text box (see [`LINE_CELLS`])?
+    fn text_changed(&self, before: &Thumb) -> bool {
+        if self.cells.len() != before.cells.len() {
+            return false;
+        }
+        let cream = |c: &[u8; 3]| vision::is_box_cream(*c);
+        let ink = |c: &[u8; 3]| c.iter().all(|&v| v < 120);
+        let start = (DIALOG_BOX_FROM * Self::H as f32) as usize * Self::W as usize;
+        let (now, was) = (&self.cells[start..], &before.cells[start..]);
+        let boxed = |cells: &[[u8; 3]]| {
+            cells.iter().filter(|c| cream(c)).count() as f32 >= LINE_BOX_CREAM * cells.len() as f32
+        };
+        let flipped = now
+            .iter()
+            .zip(was)
+            .filter(|(a, b)| cream(a) && ink(b) || ink(a) && cream(b))
+            .count();
+        boxed(now) && boxed(was) && flipped >= LINE_CELLS
     }
 }
 
@@ -2609,18 +2840,26 @@ pub const DISCOUNT_BELOW_PCT: u8 = 10;
 /// Don't click the same spot again for this long unless the game reacted to the last click
 /// there (see [`Brain::reacted`]).
 const CLICK_COOLDOWN: Duration = Duration::from_secs(6);
-/// ...but a tap to read on ([`Intent::Read`]) that did nothing is tried again this soon (live:
-/// a dialog sliding in at the start ignored the first tap, then sat there 6 s).
+/// ...but a tap to read on ([`Intent::Read`]) that did nothing is tried again at once (it may
+/// have finished a line all but typed out, see [`LINE_CELLS`]), and after that this soon (live: a
+/// dialog sliding in at the start ignored the first tap, then sat there 6 s).
 const READ_RETRY: Duration = Duration::from_millis(1500);
 /// A click held back right before it was sent (the target moved away, a popup slid over it):
 /// leave that spot alone this long, enough for the screen to settle.
 const HELD_COOLDOWN: Duration = Duration::from_secs(1);
+/// The city's Shop, pressed, is pressed again only if the city still shows this long after
+/// (live, the city moving passed for a reaction within milliseconds with Shop still showing,
+/// and 28 of 34 returns pressed it twice; where the second press never went in, Shop was gone
+/// 230 to 290 ms after the first, and it was within 500 ms every time).
+const SHOP_RETRY: Duration = Duration::from_secs(1);
 /// Advance a tutorial text box that has no arrow after it has sat this long.
 const TEXT_ADVANCE_AFTER: Duration = Duration::from_secs(2);
 /// A customer dialog without Sell (the item is out of stock; it offers Restock instead) is
-/// refused once it has shown this long (on screens already settled: see `UI_SETTLE`), so a
-/// Sell that misread on one look isn't taken for none: half a dozen looks or more. (Measured
-/// live: of 105 such dialogs waited on, none ever showed Sell.)
+/// refused once it has shown this long, on every look, so a Sell that misread on one look isn't
+/// taken for none: half a dozen looks or more. Counted from its first look, also those before
+/// the screen settled (see [`Brain::watch_unsold`]). (Measured live: of 105 such dialogs waited
+/// on, none ever showed Sell; one that slid in after Refuse showed within 135 ms, 77 of 79
+/// within 41 ms.)
 const REFUSE_AFTER: Duration = Duration::from_millis(300);
 /// A Sell pressed, then its customer's dialog (or the next one's, in its place) showing Refuse
 /// without Sell this long, on every look: that is the next customer's, the sale gone through.
@@ -2633,6 +2872,25 @@ const WARNING_NO_LEFT_OF_YES: u32 = vision::NO_LEFT_OF_YES;
 const ERRAND_STEP_TIMEOUT: Duration = Duration::from_secs(12);
 /// ...or once a screen the bot knows has held still this long without it.
 const ERRAND_STILL_GIVE_UP: Duration = Duration::from_secs(3);
+/// ...or, on a quest area's dialog, once it has shown no Explore this long after the area was
+/// tapped (no heroes free). Measured live: of 77 such dialogs, 16 showed Explore, all within
+/// 371 ms; the other 61 never did, and each was waited on for 3 s.
+const NO_EXPLORE_AFTER: Duration = Duration::from_millis(750);
+/// Buttons that take the game to another screen, and go with the one they are on: an errand's
+/// press on one still showing [`PRESS_AGAIN_AFTER`] later wasn't taken (live: a Go back pressed
+/// while Edit Shop's camera still moved, a Design and a Done after minutes of an idle shop; 3 to
+/// 6 s lost each), and is made once more. Until then nothing else is started from that screen:
+/// it is on its way out (live, v0.5.1: Design pressed just as the city opened, to look into
+/// expanding the shop, in 3 of 5 runs: 3 s lost in the city, and no look for two hours).
+const LEAVES: [Button; 5] = [
+    Button::City,
+    Button::Design,
+    Button::EditShop,
+    Button::GoBack,
+    Button::DesignDone,
+];
+/// (Measured live: the shop is gone 234 to 677 ms after City was pressed, 84 times.)
+const PRESS_AGAIN_AFTER: Duration = Duration::from_secs(1);
 /// While the shop shows a free crafting slot, open the crafting menu at most this often; when the
 /// menu had nothing that could be crafted, wait this long before looking again.
 const CRAFT_RETRY: Duration = Duration::from_secs(8);
@@ -2730,6 +2988,8 @@ struct Errand {
     steps: &'static [Step],
     next: usize,
     since: Instant,
+    /// The step before was pressed a second time (see [`LEAVES`]).
+    again: bool,
 }
 
 /// One step of an errand: click `button` once it shows up. Optional steps are skipped
@@ -2793,9 +3053,17 @@ const CRAFT_MENU_GRACE: Duration = Duration::from_secs(3);
 /// Clicks on one tab or kind of the crafting menu (held back, or no reaction) before the trip
 /// gives up on getting there.
 const CRAFT_NAV_TRIES: u32 = 3;
+/// ...or on a kind known to work, each given up on sooner ([`KNOWN_REACT_MIN`]): as long in all.
+/// (Live: the seventh kind ignored two taps in a row in 7 of 13 cases, and took the third 1.35 s
+/// after the first.)
+const CRAFT_KNOWN_TRIES: u32 = 5;
 /// A kind of the crafting menu that didn't react to a tap is locked (greyed out: measured live,
-/// the enchantments past the ones unlocked): it isn't tapped again for this long.
+/// the enchantments past the ones unlocked): it isn't tapped again for this long...
 const CRAFT_LOCKED_FOR: Duration = Duration::from_secs(60 * 60);
+/// ...once this many looks in a row found it so, and never one that has shown this session.
+/// (Live, runs 21 to 25: the game ignored 10 taps on the seventh kind, in three categories where
+/// it works, and one look's two misses hid its recipes for the hour.)
+const CRAFT_LOCKED_LOOKS: u32 = 2;
 /// When a look that gave up on a tab or kind found nothing craftable, look again this soon
 /// (not [`NOTHING_TO_CRAFT_WAIT`]: the recipes may be there).
 const CRAFT_SKIPPED_WAIT: Duration = Duration::from_secs(2 * 60);
@@ -2863,8 +3131,13 @@ struct CraftTrip {
     /// (back to it when the click for this one did nothing).
     view: Option<(usize, usize)>,
     view_was: Option<(usize, usize)>,
+    /// `view` is a guess: a tap on that kind did nothing and which one shows didn't read, so it
+    /// was taken as selected already. No kind is locked on the strength of it.
+    guessed: bool,
     /// The card the click just decided on taps, and the recipe last tapped.
     tapping: Option<(u32, u32)>,
+    /// The card whose tap was held back, until another tab or kind shows.
+    card_held: Option<(u32, u32)>,
     tapped: Option<Recipe>,
     /// Clicks decided on to get to each tab (kind `None`) or kind (see [`CRAFT_NAV_TRIES`]).
     tries: Vec<((usize, Option<usize>), u32)>,
@@ -2897,9 +3170,11 @@ const GO_TO_CITY: &[Step] = &[step(Button::City, Intent::Navigate)];
 /// elsewhere, and customers then queue out of sight: once a live session lost 45 minutes of
 /// sales so. Design and "Done" alone only put the camera back where it was before design mode
 /// (live, v0.4.4: on a big HUD the counter under the crafting bar, no sale for 12 minutes; a
-/// game restart came back to the same view).
+/// game restart came back to the same view). A tap on a "COMPLETE" there is no room for opens
+/// design mode by itself: Design is then skipped (live: waited for 3 s there, 9 times in 5 runs,
+/// then design mode left and the whole trip made after all).
 const RECENTER: &[Step] = &[
-    step(Button::Design, Intent::Navigate),
+    optional(Button::Design, Intent::Navigate),
     step(Button::EditShop, Intent::Navigate),
     step(Button::GoBack, Intent::Close),
     settled(step(Button::DesignDone, Intent::Close), RECENTER_SETTLE),
@@ -3097,6 +3372,17 @@ struct CollectTry {
 /// After an arrow press, wait this long for the number to change before pressing again; one
 /// that hasn't changed by then did nothing (the end of its range).
 const ARROW_WAIT: Duration = Duration::from_millis(1500);
+/// The number on a new offer's step counts only once every look has read the same for this
+/// long: one caught mid-change (the arrows are judged look by look: see
+/// [`Brain::judges_by_number`]) would be taken for the price set, or for the press having had
+/// its effect and pressed past the limit. (Live, the new number showed within 75 ms of the
+/// press, and the next press then waited out the gap between clicks: this fits in it.)
+const NUMBER_STILL: Duration = Duration::from_millis(60);
+/// After a tap that leads to a new offer's next screen, that screen is waited for this long
+/// (measured live: there within 260 ms, 208 times). Between two steps the dialog shows without
+/// its Next and arrows for some 130 ms: taken for a dialog to close, 65 offers in a row were
+/// closed right after a Next, 3 s each, twelve a visit, and none listed.
+const OFFER_SCREEN_WAIT: Duration = Duration::from_secs(1);
 /// A summary whose rows haven't all read for this long (not just mid-slide) is closed.
 const SUMMARY_READ_MAX: Duration = Duration::from_secs(6);
 /// Arrow presses on one offer, at most.
@@ -3129,6 +3415,40 @@ struct Listing {
     /// The last arrow press, and presses so far.
     press: Option<ArrowPress>,
     presses: u32,
+    /// The last tap meant to lead to its next screen, until that shows.
+    leaving: Option<Leaving>,
+}
+
+/// Which screen of a new offer shows (the step, the picker's cards, its equipment tab, Create
+/// Offer); all unset on any other.
+type OfferScreen = (Option<OfferStep>, bool, bool, bool);
+
+fn offer_screen(r: &Reading) -> OfferScreen {
+    (
+        r.offer.map(|f| f.step),
+        !r.offer_cards.is_empty(),
+        r.button(Button::OfferEquipment).is_some(),
+        r.button(Button::CreateOffer).is_some(),
+    )
+}
+
+/// A tap meant to lead from one of a new offer's screens to the next.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Leaving {
+    from: OfferScreen,
+    at: (u32, u32),
+    /// When it was sent ([`Brain::clicked`]).
+    sent: Option<Instant>,
+}
+
+impl Leaving {
+    fn new(from: OfferScreen, at: (u32, u32)) -> Self {
+        Self {
+            from,
+            at,
+            sent: None,
+        }
+    }
 }
 
 /// An arrow pressed on the new offer's dialog.
@@ -3155,6 +3475,7 @@ impl Listing {
             unread: None,
             press: None,
             presses: 0,
+            leaving: None,
         }
     }
 
@@ -3303,6 +3624,8 @@ impl GoldWatch {
 #[derive(Clone, Copy, Debug)]
 enum Timer {
     Craft,
+    /// The next look at what is new in the crafting menu (`craft_peek_next`).
+    Peek,
     Goals,
     City,
     Quest,
@@ -3311,6 +3634,16 @@ enum Timer {
     Expand,
     Slot,
     Requests,
+}
+
+impl Timer {
+    /// Its round begins with a click on the shop's bottom bar (see [`Button::on_bar`]).
+    fn on_bar(self) -> bool {
+        matches!(
+            self,
+            Timer::Craft | Timer::Peek | Timer::Goals | Timer::City | Timer::Expand
+        )
+    }
 }
 
 /// A click decided on, and the close button (X) showing when it was: once the game reacts,
@@ -3341,6 +3674,8 @@ struct Try {
     /// The build it pays for (an `Upgrade`, `Expand` or `BuySlot` click): its gold counts as
     /// spent once it went through.
     spend: Option<Spend>,
+    /// The city's Shop, back to the shop (see [`SHOP_RETRY`]).
+    to_shop: bool,
 }
 
 impl Try {
@@ -3384,6 +3719,8 @@ pub struct Brain {
     /// How long the whole picture has held still (the camera not moving: see
     /// [`Brain::view_still`]).
     view_still: Duration,
+    /// ...and it hasn't yet for [`VIEW_STILL_FOR`].
+    view_moving: bool,
     /// The bubble last tapped as a customer, and when; and whether that tap counted as a miss
     /// already (see [`BUBBLE_ANSWER`]).
     tapped_bubble: Option<((u32, u32), Instant)>,
@@ -3392,9 +3729,18 @@ pub struct Brain {
     not_customers: Vec<((u32, u32), Instant)>,
     /// Spots a bubble was given up on (no reaction), how many times, and when last.
     dead_bubbles: Vec<((u32, u32), u32, Instant)>,
-    /// Kinds of the crafting menu (category, kind) a tap on did nothing, and when: locked (the
-    /// game greys them out). Not tapped again for [`CRAFT_LOCKED_FOR`].
-    craft_locked: Vec<((usize, usize), Instant)>,
+    /// Kinds of the crafting menu (category, kind) taps on did nothing, for how many looks and
+    /// when last: locked (the game greys them out) from [`CRAFT_LOCKED_LOOKS`] on. Not tapped
+    /// again for [`CRAFT_LOCKED_FOR`].
+    craft_locked: Vec<((usize, usize), u32, Instant)>,
+    /// Kinds that have read as selected this session: never locked.
+    craft_shown: Vec<(usize, usize)>,
+    /// The last tap to read on did nothing (see [`READ_RETRY`]).
+    read_missed: bool,
+    /// When a press on Craft last did nothing: pressed again at once, but not twice within
+    /// [`CRAFT_RETRY`]. (Live, runs 20 to 26: 2 of 597 presses did nothing, the others answered
+    /// within 306 ms; the menu was then waited for, the next press 15 s after.)
+    craft_missed: Option<Instant>,
     /// Bubbles tapped as customers lately, and how many taps in a row the game didn't react to.
     bubble_misses: Vec<((u32, u32), u32, Instant)>,
     /// Since when nothing on screen has been recognized.
@@ -3499,6 +3845,11 @@ pub struct Brain {
     /// picked again (and again) over one that can. Forgotten after [`OFFER_CAP_FOR`].
     offer_caps: Vec<(u64, u64, Instant)>,
     listing_undo: Option<Option<Listing>>,
+    /// The number on the new offer's step, and since when every look has read it (see
+    /// [`NUMBER_STILL`]).
+    offer_number: Option<((OfferStep, u64), Instant)>,
+    /// The new offer's screen, and since when every look has shown it.
+    offer_on: Option<(OfferScreen, Instant)>,
     listings_left: u32,
     /// The item picker's last look found nothing worth listing (see [`NothingSpare`]), and
     /// items that may have come into stock so far (by [`STOCK_PER_COLLECT`]).
@@ -3661,9 +4012,13 @@ impl Brain {
             not_customers: Vec::new(),
             dead_bubbles: Vec::new(),
             craft_locked: Vec::new(),
+            craft_shown: Vec::new(),
+            read_missed: false,
+            craft_missed: None,
             bubble_misses: Vec::new(),
             errand_undo: None,
             view_still: Duration::ZERO,
+            view_moving: false,
             unknown_since: None,
             retry_next: None,
             craft_next: None,
@@ -3708,6 +4063,8 @@ impl Brain {
             listing: None,
             offer_caps: Vec::new(),
             listing_undo: None,
+            offer_number: None,
+            offer_on: None,
             listings_left: LISTINGS_PER_VISIT,
             nothing_spare: None,
             stock_in: 0,
@@ -3881,9 +4238,11 @@ impl Brain {
         self.settings = settings;
     }
 
-    /// The click just decided on couldn't be sent (the user was busy with the mouse): an
-    /// errand repeats that step instead of moving past it.
+    /// The click just decided on couldn't be sent (the user was busy with the mouse, the
+    /// bottom bar still sliding in): an errand repeats that step instead of moving past it, and
+    /// one it was to begin hasn't begun.
     pub fn click_failed(&mut self) {
+        self.unstart();
         if let (Some(i), Some(e)) = (self.errand_undo.take(), self.errand.as_mut()) {
             e.next = i;
         }
@@ -3900,6 +4259,23 @@ impl Brain {
         self.tapped_bubble = None;
         self.decided = None;
         self.spending = None;
+    }
+
+    /// The click on the bottom bar that was to begin a round (crafting, Goals, the city, a look
+    /// into expanding) wasn't sent: it is as due as it was before. (Live, 143 of 439 presses on
+    /// Craft were dropped for the bar sliding in, and its timer kept: the next came 8 s later, a
+    /// dropped look in Goals 10 minutes later. A re-centring goes on from the same step instead,
+    /// see [`RECENTER`].)
+    fn unstart(&mut self) {
+        if let Some((t, before)) = self.armed.take_if(|(t, _)| t.on_bar()) {
+            *self.timer(t) = before;
+            if self.errand_undo == Some(0) {
+                self.errand = None;
+            }
+            if matches!(t, Timer::Expand) {
+                self.build = None;
+            }
+        }
     }
 
     /// The click decided on for `at` was held back (the spot changed, or something costly is
@@ -3931,6 +4307,11 @@ impl Brain {
         // left alone while its spot cools.
         if self.crafting.as_ref().is_some_and(|t| !t.in_menu) {
             self.crafting = None;
+        }
+        if let Some(trip) = self.crafting.as_mut()
+            && trip.tapping == Some(at)
+        {
+            trip.card_held = Some(at);
         }
         self.untap();
         if let Some((t, before)) = self.armed.take() {
@@ -3971,10 +4352,12 @@ impl Brain {
         // An errand's next step waits from when this one was sent, not decided on: a click
         // waits out its delay first (up to two seconds), which left the camera half a second
         // to settle on the counter after Go back.
-        if self.errand_undo.is_some()
+        if let Some(i) = self.errand_undo
             && let Some(e) = self.errand.as_mut()
         {
             e.since = e.since.max(now);
+            // (Not moved on: the step before was pressed once more.)
+            e.again = i == e.next;
         }
         // Only taps actually sent count towards a burst (one held back or failed doesn't), and
         // only they are judged by the "Ready" labels after them.
@@ -3998,6 +4381,9 @@ impl Brain {
             });
         }
         if self.complete_at.take() == Some(at) {
+            // (Tapping it can take the camera to it, away from the counter. Only once sent:
+            // live, 6 taps held back in 6 minutes each led to a re-centring, 3 s.)
+            self.recenter_soon = true;
             self.complete_taps.push((at, now));
             self.complete_any.push(now);
         }
@@ -4036,6 +4422,13 @@ impl Brain {
             && p.sent.is_none()
         {
             p.sent = Some(now);
+        }
+        // ...and a tap that leads to its next screen: the wait for that.
+        if let Some(t) = self.listing.as_mut().and_then(|l| l.leaving.as_mut())
+            && t.at == at
+            && t.sent.is_none()
+        {
+            t.sent = Some(now);
         }
         // A card on the market's Offers tab: opened (only now).
         if let Some(look) = self.trade_look.as_mut()
@@ -4094,9 +4487,27 @@ impl Brain {
                 ));
             }
         }
-        // A kind of the crafting menu that didn't react: tapped again at once (no cooldown),
-        // and if that does nothing either it is locked: it counts as looked at (not as one the
-        // trip couldn't get to), and isn't tapped again for a while.
+        // Craft pressed, and the menu didn't open: no trip to wait on.
+        if self
+            .crafting
+            .as_ref()
+            .is_some_and(|t| !t.in_menu && !t.peek)
+            && self
+                .decided
+                .is_some_and(|d| d.at == at && d.intent == Intent::Navigate)
+            && self
+                .craft_missed
+                .replace(now)
+                .is_none_or(|t| now.saturating_duration_since(t) >= CRAFT_RETRY)
+        {
+            self.crafting = None;
+            self.craft_next = None;
+            self.recent.retain(|&(q, _)| q != at);
+        }
+        // A kind of the crafting menu that didn't react: tapped once more (no cooldown), and if
+        // that does nothing either it counts as looked at. It may be locked (see
+        // `CRAFT_LOCKED_LOOKS`): then it isn't tapped again for a while. One known to work is
+        // tapped up to `CRAFT_KNOWN_TRIES` times instead.
         if let Some(trip) = self.crafting.as_mut().filter(|t| t.in_menu)
             && let Some(((_, None), p)) = trip.nav_at
             && p == at
@@ -4110,34 +4521,61 @@ impl Brain {
         {
             trip.nav_at = None;
             self.recent.retain(|&(q, _)| q != at);
-            if trip.view_was.is_none_or(|v| v.0 != tab) {
+            let unknown = trip.view_was.is_none_or(|v| v.0 != tab);
+            let again = trip.nav_missed.contains(&(tab, kind));
+            let known = self.craft_shown.contains(&(tab, kind));
+            // The view is still the one before (not the one asked for: taking that for what
+            // shows would forget a lock, and file what shows under it).
+            trip.view = trip.view_was;
+            if unknown && trip.surveying {
                 // Which kind showed didn't read (as a category opens on its first): this one may
                 // have been selected already, and a tap on it does nothing. Taken as showing.
+                // (Not on the way to a recipe: its card would show, so the tap was ignored. It
+                // is tapped again, up to `CRAFT_NAV_TRIES`.)
                 trip.view = Some((tab, kind));
-            } else if trip.nav_missed.contains(&(tab, kind)) {
-                // The view is still the one before (not the one asked for: taking that for
-                // what shows would forget this lock, and file what shows under it).
-                trip.view = trip.view_was;
+                trip.guessed = true;
+            } else if again && trip.guessed {
+                // It may be the one showing, the guess wrong: no lock, just not this trip.
+                trip.skipped = true;
                 if !trip.seen.contains(&(tab, kind)) {
                     trip.seen.push((tab, kind));
                 }
-                self.craft_locked.retain(|&(v, t)| {
-                    v != (tab, kind) && now.saturating_duration_since(t) < CRAFT_LOCKED_FOR
-                });
-                self.craft_locked.push(((tab, kind), now));
-            } else {
-                trip.view = trip.view_was;
+            } else if again && !unknown && !known {
+                if !trip.seen.contains(&(tab, kind)) {
+                    trip.seen.push((tab, kind));
+                }
+                let i = self.craft_locked.iter().position(|l| l.0 == (tab, kind));
+                let looks = i.map_or(0, |i| self.craft_locked.swap_remove(i).1) + 1;
+                self.craft_locked.push(((tab, kind), looks, now));
+                // (Not locked: one the trip couldn't get to.)
+                trip.skipped |= looks < CRAFT_LOCKED_LOOKS;
+            } else if !again {
                 trip.nav_missed.push((tab, kind));
             }
+        }
+        // A crafting card that didn't react may be tapped again at once if it still shows
+        // craftable (live: 5.2 s each time, waiting for its spot to cool). The tap keeps the
+        // slot it was counted for ([`Brain::clicked`]): should the craft have started after all,
+        // no more cards are tapped than there are free slots (past that, the game offers to buy
+        // one with gems).
+        if self.crafting.as_ref().is_some_and(|t| t.in_menu)
+            && self
+                .decided
+                .is_some_and(|d| d.at == at && d.intent == Intent::StartCraft)
+        {
+            self.recent.retain(|&(q, _)| q != at);
         }
         if self
             .decided
             .is_some_and(|d| d.at == at && d.intent == Intent::Read)
-            && let Some(soon) = now.checked_sub(CLICK_COOLDOWN.saturating_sub(READ_RETRY))
         {
-            for (p, t) in &mut self.recent {
-                if *p == at {
-                    *t = (*t).min(soon);
+            if !std::mem::replace(&mut self.read_missed, true) {
+                self.recent.retain(|&(q, _)| q != at);
+            } else if let Some(soon) = now.checked_sub(CLICK_COOLDOWN.saturating_sub(READ_RETRY)) {
+                for (p, t) in &mut self.recent {
+                    if *p == at {
+                        *t = (*t).min(soon);
+                    }
                 }
             }
         }
@@ -4189,7 +4627,6 @@ impl Brain {
                 .saturating_mul(1 << (times - 1).min(8))
                 .min(DEAD_BUBBLE_MAX);
             self.not_customers.push((at, now + alone));
-            self.tapped_bubble = None;
             self.notes.push(format!(
                 "A bubble at {},{} didn't react to {misses} taps; leaving it alone for {} min",
                 at.0,
@@ -4209,12 +4646,26 @@ impl Brain {
     }
 
     /// The click at `at` taps a kind of the crafting menu a second time, the first tap having
-    /// done nothing: nothing again locks it (see [`Brain::no_reaction`]).
+    /// done nothing: nothing again locks it (see [`Brain::no_reaction`]), unless it is known to
+    /// work.
     pub fn retries_kind(&self, at: (u32, u32)) -> bool {
+        !self.knows_kind(at)
+            && self.crafting.as_ref().is_some_and(|t| {
+                t.in_menu
+                    && t.nav_at.is_some_and(|((tab, kind), p)| {
+                        p == at && kind.is_some_and(|k| t.nav_missed.contains(&(tab, k)))
+                    })
+            })
+    }
+
+    /// The click at `at` taps a kind of the crafting menu that has shown this session: it works,
+    /// so a tap on it that does nothing was ignored (live: one in five on the seventh kind, often
+    /// a few in a row, against 4 in some 1,000 on the others).
+    pub fn knows_kind(&self, at: (u32, u32)) -> bool {
         self.crafting.as_ref().is_some_and(|t| {
             t.in_menu
                 && t.nav_at.is_some_and(|((tab, kind), p)| {
-                    p == at && kind.is_some_and(|k| t.nav_missed.contains(&(tab, k)))
+                    p == at && kind.is_some_and(|k| self.craft_shown.contains(&(tab, k)))
                 })
         })
     }
@@ -4223,10 +4674,21 @@ impl Brain {
     /// away (e.g. Sell for the next customer, the next line of a dialog). A click meant to get
     /// something done is judged by the next screen ([`Brain::decide`]).
     pub fn reacted(&mut self, at: (u32, u32)) {
-        self.recent.retain(|&(p, _)| p != at);
-        let Some(d) = self.decided.take().filter(|d| d.at == at) else {
+        let decided = self.decided.take().filter(|d| d.at == at);
+        if decided.is_some_and(|d| d.to_shop) {
+            // (Its spot cools for [`SHOP_RETRY`] from the press.)
+            for (_, t) in self.recent.iter_mut().filter(|(p, _)| *p == at) {
+                *t = t.checked_sub(CLICK_COOLDOWN - SHOP_RETRY).unwrap_or(*t);
+            }
+        } else {
+            self.recent.retain(|&(p, _)| p != at);
+        }
+        let Some(d) = decided else {
             return;
         };
+        if d.intent == Intent::Read {
+            self.read_missed = false;
+        }
         // What may bring items into stock (see `NothingSpare`). A finished trade that isn't
         // known to pay gold may be an offer that didn't sell, its items back: any number.
         // Quest loot, a reward or a gift is any number of items (a quest brings back a
@@ -4247,10 +4709,28 @@ impl Brain {
                 ));
             }
         }
+        if d.intent == Intent::Refuse {
+            // The next customer's dialog, straight in this one's place, gets its own time.
+            self.no_sell_since = None;
+        }
         if d.intent == Intent::ConfirmRefuse {
             // That customer is leaving; the next one (whose dialog may open straight away,
             // without the shop showing in between) starts afresh.
             self.next_customer();
+        }
+        // (The tap on it taken, the kind it was for shows: no guess.)
+        if d.intent == Intent::Navigate
+            && let Some(trip) = self.crafting.as_mut()
+        {
+            trip.guessed = false;
+        }
+        // Another tab or kind of the crafting menu shows: the card held back is gone, the one in
+        // its place needn't cool. (Live: the best recipe of the next view was often there, and
+        // waited 0.65 s for nothing.)
+        if d.intent == Intent::Navigate
+            && let Some(card) = self.crafting.as_mut().and_then(|t| t.card_held.take())
+        {
+            self.recent.retain(|&(p, _)| p != card);
         }
         if d.intent.finishes() {
             self.attempt = Some(d);
@@ -4265,6 +4745,7 @@ impl Brain {
     /// [`Step::settle`]).
     pub fn view_still(&mut self, still: Duration) {
         self.view_still = still;
+        self.view_moving = still < VIEW_STILL_FOR;
     }
 
     pub fn observe(&mut self, r: &Reading) {
@@ -4276,12 +4757,42 @@ impl Brain {
         }
         // Sell (or Accept) showing on any look, settled or not: the dialog without it is waited
         // on afresh (see `REFUSE_AFTER`, `UNSOLD_FOR`).
-        if r.button(Button::Sell).is_some() || r.button(Button::Accept).is_some() {
+        if r.sellable() {
             self.no_sell_since = None;
             if let Some(a) = &mut self.attempt {
                 a.unsold = None;
             }
         }
+    }
+
+    /// A customer's dialog without Sell counts towards [`REFUSE_AFTER`] from its first look, while
+    /// it opens too: waiting out [`SALE_DIALOG_LOCK`] first and only then counting turned them
+    /// away some 740 ms after it opened (measured live), not 400. (`r`: every screen read. A
+    /// sale still being judged has its own count: see [`UNSOLD_FOR`].)
+    pub fn watch_unsold(&mut self, r: &Reading, now: Instant) {
+        if !r.selling() {
+            self.no_sell_since = None;
+        } else if self.attempt.is_none()
+            && r.button(Button::Sell).is_none()
+            && r.button(Button::Accept).is_none()
+        {
+            self.no_sell_since.get_or_insert(now);
+        }
+    }
+
+    /// Every screen read, also the ones passed by while the screen still moves: since when the
+    /// new offer's screen, and the number on its step, have read the same (see
+    /// [`NUMBER_STILL`]).
+    pub fn offer_shows(&mut self, r: &Reading, now: Instant) {
+        let on = offer_screen(r);
+        if self.offer_on.is_none_or(|(was, _)| was != on) {
+            self.offer_on = Some((on, now));
+        }
+        let shown = r.offer.and_then(|f| Some((f.step, f.value?)));
+        self.offer_number = shown.map(|n| match self.offer_number {
+            Some((was, since)) if was == n => (n, since),
+            _ => (n, now),
+        });
     }
 
     /// A customer showed: the camera is on the counter. Only customers showing steadily
@@ -4808,6 +5319,7 @@ impl Brain {
     fn timer(&mut self, t: Timer) -> &mut Option<Instant> {
         match t {
             Timer::Craft => &mut self.craft_next,
+            Timer::Peek => &mut self.craft_peek_next,
             Timer::Goals => &mut self.goals_next,
             Timer::City => &mut self.city_next,
             Timer::Quest => &mut self.quest_next,
@@ -4861,6 +5373,7 @@ impl Brain {
             steps,
             next: 0,
             since: now,
+            again: false,
         });
         // Every errand is paced by its timer (the city, Goals, the market, a re-centring).
         // Crafting is not an errand: see `start_crafting`.
@@ -4947,6 +5460,7 @@ impl Brain {
                     _ => None,
                 },
                 spend: self.spending,
+                to_shop: r.button(Button::Shop) == Some(at),
             }),
             Action::Wait(_) => None,
         };
@@ -5169,11 +5683,12 @@ impl Brain {
         ] {
             if let Some(at) = r.button(b)
                 && !self.cooling(at, now)
-                && (b != Button::FurnitureComplete || !self.complete_wont_fit(at, now))
+                // (Not a tag passing by as the camera glides: live, 11 taps of 11 on one missed
+                // it or were held back.)
+                && (b != Button::FurnitureComplete
+                    || (!self.view_moving && !self.complete_wont_fit(at, now)))
             {
                 if b == Button::FurnitureComplete {
-                    // (Tapping it can take the camera to it, away from the counter.)
-                    self.recenter_soon = true;
                     self.complete_at = Some(at);
                 }
                 return click(at, why, intent);
@@ -5316,7 +5831,7 @@ impl Brain {
                 && let Some(at) = r.button(Button::Craft)
                 && !self.cooling(at, now)
             {
-                self.craft_peek_next = Some(now + NOTHING_TO_CRAFT_WAIT);
+                self.arm(Timer::Peek, Some(now + NOTHING_TO_CRAFT_WAIT));
                 self.start_crafting(now, true);
                 return click(
                     at,
@@ -5609,7 +6124,10 @@ impl Brain {
             }
             self.listings_left -= 1;
             self.listing_undo = Some(self.listing);
-            self.listing = Some(Listing::new(now));
+            self.listing = Some(Listing {
+                leaving: Some(Leaving::new(offer_screen(r), at)),
+                ..Listing::new(now)
+            });
             return click(at, "Putting an item up for sale".into(), Intent::Navigate);
         }
         // Every slot in use: another one?
@@ -5700,8 +6218,8 @@ impl Brain {
     /// right before the press ([`Recheck`]).
     fn list_offer(&mut self, r: &Reading, now: Instant) -> Option<Action> {
         let mut l = self.listing?;
-        let picker = !r.offer_cards.is_empty() || r.button(Button::OfferEquipment).is_some();
-        let screen = r.offer.is_some() || picker || r.button(Button::CreateOffer).is_some();
+        let on = offer_screen(r);
+        let screen = on != OfferScreen::default();
         if now.duration_since(l.since) >= LISTING_MAX {
             return if screen {
                 self.stop_listing(now, "it took too long")
@@ -5709,6 +6227,28 @@ impl Brain {
                 self.listing = None;
                 None
             };
+        }
+        // The next screen not there yet: wait for it (what shows in between is no dialog to
+        // close, and the same Next pressed again would skip a step).
+        if let Some(t) = l.leaving {
+            // (Once it holds still: one seen in passing, with the step before back on the next
+            // look, would let that step's Next be pressed again.)
+            self.offer_shows(r, now);
+            let there = self
+                .offer_on
+                .is_some_and(|(_, since)| now.saturating_duration_since(since) >= NUMBER_STILL);
+            if screen && on != t.from && there {
+                // There: that tap did its job, reaction seen or not, and what sits at its spot
+                // now (every step's Next is at the same place) may be pressed.
+                self.recent.retain(|&(p, _)| p != t.at);
+                l.leaving = None;
+                self.listing = Some(l);
+            } else if t
+                .sent
+                .is_some_and(|s| now.saturating_duration_since(s) < OFFER_SCREEN_WAIT)
+            {
+                return Some(Action::Wait("Waiting for the offer's next screen".into()));
+            }
         }
         if !screen {
             return None;
@@ -5732,7 +6272,10 @@ impl Brain {
                 return Some(Action::Wait("Waiting for the market".into()));
             }
             me.listing_undo = undo;
-            me.listing = l;
+            me.listing = l.map(|l| Listing {
+                leaving: Some(Leaving::new(on, at)),
+                ..l
+            });
             Some(Action::Click { at, why, intent })
         };
         // An arrow: pressed again only once the number showed the last press (see
@@ -5863,6 +6406,15 @@ impl Brain {
         }
         let form = r.offer?;
         let next = r.button(Button::Next);
+        // (The summary's numbers are only ever checked against the ones set.)
+        self.offer_shows(r, now);
+        if form.step != OfferStep::Summary
+            && self
+                .offer_number
+                .is_some_and(|(_, since)| now.saturating_duration_since(since) < NUMBER_STILL)
+        {
+            return wait("Waiting for the number to hold still");
+        }
         match form.step {
             OfferStep::Quantity => {
                 let Some(q) = form.value else {
@@ -6842,7 +7394,9 @@ impl Brain {
             skipped: false,
             view: None,
             view_was: None,
+            guessed: false,
             tapping: None,
+            card_held: None,
             tapped: None,
             tries: Vec::new(),
             nav_at: None,
@@ -6872,7 +7426,7 @@ impl Brain {
     }
 
     /// A click at `at` to get to tab or kind `key` of the crafting menu on `trip`: never on a
-    /// spot left alone for good, at most [`CRAFT_NAV_TRIES`] in a row, and not while the spot
+    /// spot left alone for good, at most [`CRAFT_NAV_TRIES`] in a row ([`CRAFT_KNOWN_TRIES`]), and not while the spot
     /// cools (a click there a moment ago, with no reaction or held back).
     fn nav(
         &self,
@@ -6891,7 +7445,13 @@ impl Brain {
                 trip.tries.len() - 1
             }
         };
-        if trip.tries[i].1 >= CRAFT_NAV_TRIES {
+        let known = (key.1).is_some_and(|k| self.craft_shown.contains(&(key.0, k)));
+        let tries = if known {
+            CRAFT_KNOWN_TRIES
+        } else {
+            CRAFT_NAV_TRIES
+        };
+        if trip.tries[i].1 >= tries {
             return Nav::GiveUp;
         }
         if self.cooling(at, now) {
@@ -7023,6 +7583,13 @@ impl Brain {
                 .or_else(|| trip.view.filter(|v| v.0 == t).map(|v| v.1))
                 .map(|k| (t, k))
         });
+        // A kind that reads as selected is no guess.
+        if let Some(v) = view.filter(|_| r.craft_kind.is_some()) {
+            (trip.view, trip.guessed) = (view, false);
+            if !self.craft_shown.contains(&v) {
+                self.craft_shown.push(v);
+            }
+        }
         // Got to that category and kind: clicks to get there start over.
         if let Some(t) = tab {
             trip.tries.retain(|(k, _)| *k != (t, None));
@@ -7030,7 +7597,7 @@ impl Brain {
         // What it shows craftable replaces what was known of it (the recipes still there keep
         // their place in the list, which settles ties).
         if let Some((t, k)) = view {
-            self.craft_locked.retain(|&(v, _)| v != (t, k));
+            self.craft_locked.retain(|l| l.0 != (t, k));
             trip.tries.retain(|(key, _)| *key != (t, Some(k)));
             if !trip.tabs_seen.contains(&t) {
                 trip.tabs_seen.push(t);
@@ -7071,23 +7638,24 @@ impl Brain {
                 break;
             }
             if trip.surveying {
-                // Next, a kind of the category showing not seen yet (the first, if which one
-                // is selected doesn't read), else a category not looked in yet. A view counts
-                // as seen once it shows (not for a click toward it that was held back).
+                // Next, a kind of the category showing not seen yet (also if which one is
+                // selected doesn't read), else a category not looked in yet. A view counts as
+                // seen once it shows (not for a click toward it that was held back). One that
+                // ignored a tap comes after the others, from another view.
                 let here = tab.filter(|t| CRAFT_SURVEY_TABS.contains(t));
                 let kind = here.and_then(|t| {
                     let unseen = |k: &usize| {
                         !trip.seen.contains(&(t, *k))
-                            && !self.craft_locked.iter().any(|&(v, at)| {
-                                v == (t, *k) && now.saturating_duration_since(at) < CRAFT_LOCKED_FOR
+                            && !self.craft_locked.iter().any(|&(v, looks, at)| {
+                                v == (t, *k)
+                                    && looks >= CRAFT_LOCKED_LOOKS
+                                    && now.saturating_duration_since(at) < CRAFT_LOCKED_FOR
                             })
                     };
-                    let k = if view.is_none() {
-                        Some(0).filter(unseen)
-                    } else {
-                        (0..r.craft_kinds.len()).find(unseen)
-                    };
-                    k.and_then(|k| Some((r.craft_kinds.get(k).copied()?, (t, k))))
+                    let k = (0..r.craft_kinds.len())
+                        .filter(unseen)
+                        .min_by_key(|&k| (trip.nav_missed.contains(&(t, k)), k))?;
+                    Some((r.craft_kinds[k], (t, k)))
                 });
                 if let Some((at, v)) = kind {
                     match self.nav(&mut trip, (v.0, Some(v.1)), at, now) {
@@ -7231,7 +7799,10 @@ impl Brain {
                 continue;
             };
             match self.nav(&mut trip, key, at, now) {
-                Nav::GiveUp => drop(&mut trip),
+                Nav::GiveUp => {
+                    trip.skipped = true;
+                    drop(&mut trip);
+                }
                 Nav::Wait => {
                     action = Some(Action::Wait(
                         "Going to the best recipe there is everything for...".into(),
@@ -7286,7 +7857,33 @@ impl Brain {
     fn errand_step(&mut self, r: &Reading, now: Instant) -> Option<Action> {
         let e = self.errand.as_mut()?;
         loop {
+            let waited = now.saturating_duration_since(e.since);
+            // The step before, its button still showing (see `LEAVES`), and whether to press it
+            // again now.
+            let unanswered = e
+                .next
+                .checked_sub(1)
+                .and_then(|i| e.steps.get(i))
+                .filter(|s| LEAVES.contains(&s.button))
+                .and_then(|s| Some((s.intent, r.button(s.button)?)))
+                .filter(|&(_, at)| !blocked_at(&self.blocked, at, now));
+            let press_again = unanswered
+                .filter(|_| {
+                    waited >= PRESS_AGAIN_AFTER && !e.again && self.view_still >= VIEW_STILL_FOR
+                })
+                .map(|(intent, at)| Action::Click {
+                    at,
+                    why: e.name.to_string(),
+                    intent,
+                });
             let Some(s) = e.steps.get(e.next).copied() else {
+                if press_again.is_some() {
+                    self.errand_undo = Some(e.next);
+                    return press_again;
+                }
+                if unanswered.is_some() && waited < PRESS_AGAIN_AFTER {
+                    return Some(Action::Wait(format!("{}...", e.name)));
+                }
                 if e.steps == RECENTER {
                     self.recenter_fails = 0;
                 }
@@ -7296,7 +7893,6 @@ impl Brain {
             let showing = r
                 .button(s.button)
                 .filter(|&at| !blocked_at(&self.blocked, at, now));
-            let waited = now.saturating_duration_since(e.since);
             let rested = waited >= s.settle / 5 && self.view_still >= VIEW_STILL_FOR;
             if showing.is_some() && waited < s.settle && !rested {
                 return Some(Action::Wait(format!("{}...", e.name)));
@@ -7331,12 +7927,21 @@ impl Brain {
                 self.errand = None;
                 return None;
             }
-            // (A screen that came to rest without the button won't grow it: live, v0.5.1, the
-            // quest area's dialog without Explore, waited on for the whole timeout.)
+            if press_again.is_some() {
+                self.errand_undo = Some(e.next);
+                return press_again;
+            }
+            // (A screen that came to rest without the button won't grow it.)
             let stuck = waited >= ERRAND_STILL_GIVE_UP
                 && self.view_still >= ERRAND_STILL_GIVE_UP
                 && r.recognized();
-            if waited >= ERRAND_STEP_TIMEOUT || stuck {
+            // (The dialog is up, not the list of areas behind it.)
+            let no_explore = s.button == Button::Explore
+                && waited >= NO_EXPLORE_AFTER
+                && self.view_still >= VIEW_STILL_FOR
+                && r.button(Button::Close).is_some()
+                && r.button(Button::QuestArea).is_none();
+            if waited >= ERRAND_STEP_TIMEOUT || stuck || no_explore {
                 self.end_errand();
                 return None;
             }
@@ -7582,6 +8187,14 @@ pub mod vision {
             };
             let cols: Vec<(usize, usize)> = (0..w).map(|x| span(x, w, sw)).collect();
             let mut px = vec![[0u8; 3]; w * h];
+            // Dividing by a source area `n` is most of the work: times 2^32 / n, rounded up,
+            // instead. (The same for every sum there can be, under 256 n, while n is under 4096.)
+            let widest = cols.iter().map(|&(a, b)| b - a).max().unwrap_or(1);
+            let tallest = (0..h).map(|y| span(y, h, sh)).map(|(a, b)| b - a).max();
+            let most = widest * tallest.unwrap_or(1);
+            let shares: Vec<u64> = (0..=most.min(4095) as u64)
+                .map(|n| (1u64 << 32).div_ceil(n.max(1)))
+                .collect();
             // Output rows `first..` into `out` (whole rows): each one's source rows summed down
             // every column, then across each output pixel's columns.
             let rows = |first: usize, out: &mut [[u8; 3]]| {
@@ -7603,7 +8216,10 @@ pub mod vision {
                             a[2] += p[2];
                         }
                         let n = ((y1 - y0) * (x1 - x0)) as u32;
-                        *o = a.map(|v| ((v + n / 2) / n) as u8);
+                        *o = match shares.get(n as usize) {
+                            Some(&share) => a.map(|v| (((v + n / 2) as u64 * share) >> 32) as u8),
+                            None => a.map(|v| ((v + n / 2) / n) as u8),
+                        };
                     }
                 }
             };
@@ -7635,9 +8251,7 @@ pub mod vision {
             let r = r.clamp(self.w, self.h);
             let mut px = Vec::with_capacity((r.w * r.h) as usize);
             for y in r.y..r.y + r.h {
-                for x in r.x..r.x + r.w {
-                    px.push(self.get(x, y));
-                }
+                px.extend_from_slice(&self.px[(y * self.w + r.x) as usize..][..r.w as usize]);
             }
             Self { w: r.w, h: r.h, px }
         }
@@ -7765,8 +8379,11 @@ pub mod vision {
         ch: Vec<Vec<f32>>,
         /// Squares of `ch`, built when a masked template first needs them.
         sq: std::sync::OnceLock<Vec<Vec<f32>>>,
-        isum: Vec<f64>,
-        isq: Vec<f64>,
+        /// The plane as whole numbers, built when a rough pass first needs them.
+        whole: std::sync::OnceLock<Whole>,
+        /// The integral images of the sum and the squared sum, built when an unmasked template
+        /// first needs them.
+        integrals: std::sync::OnceLock<(Vec<f64>, Vec<f64>)>,
     }
 
     impl Plane {
@@ -7781,7 +8398,44 @@ pub mod vision {
             Self::from_channels(img.w as usize, img.h as usize, ch)
         }
 
+        /// `img` at half its size (what [`Self::half`] of its own plane would be, without
+        /// making that one: most of the time the planes took went into it, and it is only ever
+        /// looked at in small pieces, see [`Canvas::scores`]).
+        fn from_image_half(img: &Image, gray: bool) -> Self {
+            let (sw, w, h) = (img.w as usize, img.w as usize / 2, img.h as usize / 2);
+            let mut ch = vec![vec![0f32; w * h]; if gray { 1 } else { 3 }];
+            // Four pixels' values, less 128 each, over four.
+            let mean = |sum: u32| (sum as f32 - 512.0) * 0.25;
+            for y in 0..h {
+                let r0 = img.px[2 * y * sw..][..2 * w].as_chunks::<2>().0;
+                let r1 = img.px[(2 * y + 1) * sw..][..2 * w].as_chunks::<2>().0;
+                for (c, ch) in ch.iter_mut().enumerate() {
+                    let value = |p: [u8; 3]| (if gray { luma(p) } else { p[c] }) as u32;
+                    for ((o, a), b) in ch[y * w..][..w].iter_mut().zip(r0).zip(r1) {
+                        *o = mean(value(a[0]) + value(a[1]) + value(b[0]) + value(b[1]));
+                    }
+                }
+            }
+            Self::from_channels(w, h, ch)
+        }
+
         fn from_channels(w: usize, h: usize, ch: Vec<Vec<f32>>) -> Self {
+            Self {
+                w,
+                h,
+                ch,
+                sq: std::sync::OnceLock::new(),
+                whole: std::sync::OnceLock::new(),
+                integrals: std::sync::OnceLock::new(),
+            }
+        }
+
+        fn integrals(&self) -> &(Vec<f64>, Vec<f64>) {
+            self.integrals.get_or_init(|| self.sum_up())
+        }
+
+        fn sum_up(&self) -> (Vec<f64>, Vec<f64>) {
+            let (w, h, ch) = (self.w, self.h, &self.ch);
             let s = w + 1;
             let mut isum = vec![0f64; s * (h + 1)];
             let mut isq = vec![0f64; s * (h + 1)];
@@ -7789,7 +8443,7 @@ pub mod vision {
             for y in 0..h {
                 rs.fill(0.0);
                 rq.fill(0.0);
-                for c in &ch {
+                for c in ch {
                     for ((a, b), &v) in rs.iter_mut().zip(rq.iter_mut()).zip(&c[y * w..][..w]) {
                         *a += v;
                         *b += v * v;
@@ -7805,14 +8459,7 @@ pub mod vision {
                     rowq[x + 1] = prevq[y * s + x + 1] + accq;
                 }
             }
-            Self {
-                w,
-                h,
-                ch,
-                sq: std::sync::OnceLock::new(),
-                isum,
-                isq,
-            }
+            (isum, isq)
         }
 
         fn sq(&self) -> &[Vec<f32>] {
@@ -7847,13 +8494,6 @@ pub mod vision {
             Self::from_channels(w, h, ch)
         }
 
-        /// Top-left positions at which a `tw` x `th` template lies wholly inside `r`.
-        fn positions(&self, r: Rect, tw: usize, th: usize) -> Option<Rect> {
-            let r = r.clamp(self.w as u32, self.h as u32);
-            let (tw, th) = (tw as u32, th as u32);
-            (r.w >= tw && r.h >= th).then(|| Rect::new(r.x, r.y, r.w - tw + 1, r.h - th + 1))
-        }
-
         /// ZNCC of `t` with its top-left at every position in `at` (which must keep the
         /// template inside the plane), row-major.
         fn scores(&self, t: &Prep, at: Rect) -> Vec<f32> {
@@ -7862,7 +8502,7 @@ pub mod vision {
             let w = self.w;
             let sq: &[Vec<f32>] = if t.masked { self.sq() } else { &[] };
             // (The kernel's loads rely on these: every point's channel is there, as long as
-            // the plane.)
+            // the plane; and no point is past `reach`, which `Prep::new` made sure of.)
             let len = w * self.h;
             assert!(
                 self.ch.iter().chain(sq).all(|c| c.len() >= len)
@@ -7928,6 +8568,12 @@ pub mod vision {
                 }
             };
             let st = self.w + 1;
+            let (isum, isq) = if t.masked {
+                (&[][..], &[][..])
+            } else {
+                let (sum, sq) = self.integrals();
+                (&sum[..], &sq[..])
+            };
             for (y, row) in out.chunks_mut(cols.max(1)).enumerate() {
                 if t.masked {
                     let (s, q) = (&s[y * cols..][..cols], &q[y * cols..][..cols]);
@@ -7947,8 +8593,8 @@ pub mod vision {
                         &i[bottom..][..n],
                     )
                 };
-                let (a, b, c, d) = corners(&self.isum);
-                let (aq, bq, cq, dq) = corners(&self.isq);
+                let (a, b, c, d) = corners(isum);
+                let (aq, bq, cq, dq) = corners(isq);
                 for (x, o) in row.iter_mut().enumerate() {
                     let sum = a[x] + b[x] - c[x] - d[x];
                     let sq = aq[x] + bq[x] - cq[x] - dq[x];
@@ -7957,22 +8603,47 @@ pub mod vision {
             }
         }
 
-        /// Best score of `t` with its top-left within `r` pixels of `at` (clamped to fit).
-        fn best_near(&self, t: &Prep, at: (i64, i64), r: i64) -> Option<(u32, u32, f32)> {
-            let max_x = self.w as i64 - t.w as i64;
-            let max_y = self.h as i64 - t.h as i64;
-            if max_x < 0 || max_y < 0 {
-                return None;
+        /// [`Self::scores`] (this plane being pyramid level `level`) for a search that drops
+        /// every score under `floor`: such a one may read -1 instead; every other is the same to
+        /// the last bit. Each position is scored roughly first (see [`RoughPass`]), and exactly
+        /// only where that may reach `floor`: a handful of the tens of thousands on a frame.
+        fn scores_from(&self, t: &Prep, at: Rect, floor: f32, level: usize) -> Vec<f32> {
+            let Some(rough) = t
+                .rough
+                .as_ref()
+                .filter(|r| floor as f64 >= r.slack + ROUGH_FLOOR)
+            else {
+                return self.scores(t, at);
+            };
+            let pass = RoughPass {
+                p: self,
+                t,
+                rough,
+                whole: self.whole.get_or_init(|| Whole::new(self, level)),
+                floor,
+            };
+            let (cols, rows) = (at.w as usize, at.h as usize);
+            let mut out = vec![-1f32; cols * rows];
+            let mut sums = vec![0i32; cols * ROUGH_ROWS];
+            let mut may = vec![false; cols];
+            for y in (0..rows).step_by(ROUGH_ROWS) {
+                let strip = ROUGH_ROWS.min(rows - y);
+                let from = (at.y as usize + y) * self.w + at.x as usize;
+                pass.sum(from, cols, strip, &mut sums);
+                for (row, sums) in sums.chunks(cols).take(strip).enumerate() {
+                    pass.may_reach(from + row * self.w, sums, &mut may);
+                    // Each run of positions left, exactly.
+                    let mut x = 0;
+                    while let Some(skip) = may[x..].iter().position(|&m| m) {
+                        x += skip;
+                        let n = may[x..].iter().take_while(|&&m| m).count();
+                        let run = Rect::new(at.x + x as u32, at.y + (y + row) as u32, n as u32, 1);
+                        out[(y + row) * cols + x..][..n].copy_from_slice(&self.scores(t, run));
+                        x += n;
+                    }
+                }
             }
-            let (x0, x1) = ((at.0 - r).clamp(0, max_x), (at.0 + r).clamp(0, max_x));
-            let (y0, y1) = ((at.1 - r).clamp(0, max_y), (at.1 + r).clamp(0, max_y));
-            let area = Rect::new(
-                x0 as u32,
-                y0 as u32,
-                (x1 - x0 + 1) as u32,
-                (y1 - y0 + 1) as u32,
-            );
-            best_of(&self.scores(t, area), area)
+            out
         }
     }
 
@@ -8236,6 +8907,310 @@ pub mod vision {
         }
     }
 
+    // The rough pass: the template sums of a search over a wide area in whole numbers, several
+    // times as fast as exactly (16-bit pixels and weights, two products an instruction), with a
+    // proven limit on how far off a score can be. Only positions that may reach the search's
+    // floor are then scored exactly, so what it finds is the same to the last bit.
+
+    /// Positions summed at once (a multiple of 16), and rows of them.
+    const ROUGH_COLS: usize = 32;
+    const ROUGH_ROWS: usize = 2;
+    /// Whole pixels kept past a channel's end, for sums that run on past the last position.
+    const ROUGH_PAD: usize = 2 * ROUGH_COLS;
+    /// The lowest floor (after a template's [`Rough::slack`]) worth a rough pass.
+    const ROUGH_FLOOR: f64 = 0.1;
+    /// A floor under every score: each is wanted exactly.
+    const EVERY_SCORE: f32 = -1.0;
+    /// Most a rounded sum of `f32`s can be off, per number added, as a share of the sum of
+    /// their sizes.
+    const SUM_ERR: f64 = 1.0 / (1u32 << 24) as f64;
+
+    /// A plane's pixels as whole numbers: a pixel at pyramid level l is a multiple of 1/4^l.
+    struct Whole {
+        /// How many units a pixel value of 1 is.
+        scale: f64,
+        /// Per channel, with [`ROUGH_PAD`] zeros after it.
+        ch: Vec<Vec<i16>>,
+        /// Running sums (wrapping) of the pixels, and of their squares, over all channels
+        /// together: a stretch's sum is the difference of its ends'. Built when a masked
+        /// template first needs them.
+        runs: std::sync::OnceLock<(Vec<i32>, Vec<u32>)>,
+    }
+
+    impl Whole {
+        fn new(p: &Plane, level: usize) -> Self {
+            let scale = (1u32 << (2 * level)) as f32;
+            let ch = |c: &Vec<f32>| {
+                let mut out = Vec::with_capacity(c.len() + ROUGH_PAD);
+                out.extend(c.iter().map(|&v| (v * scale) as i16));
+                out.resize(c.len() + ROUGH_PAD, 0);
+                out
+            };
+            Self {
+                scale: scale as f64,
+                ch: p.ch.iter().map(ch).collect(),
+                runs: std::sync::OnceLock::new(),
+            }
+        }
+
+        fn runs(&self) -> &(Vec<i32>, Vec<u32>) {
+            self.runs.get_or_init(|| {
+                let len = self.ch.first().map_or(0, |c| c.len());
+                let (mut sums, mut sqs) = (vec![0i32; len + 1], vec![0u32; len + 1]);
+                let (mut s, mut q) = (0i32, 0u32);
+                for i in 0..len {
+                    for c in &self.ch {
+                        let v = c[i] as i32;
+                        s = s.wrapping_add(v);
+                        q = q.wrapping_add((v * v) as u32);
+                    }
+                    (sums[i + 1], sqs[i + 1]) = (s, q);
+                }
+                (sums, sqs)
+            })
+        }
+    }
+
+    /// Two side-by-side template points: their channel, the left one's place (row, column) and
+    /// both weights (0 for a pixel that doesn't count).
+    type Pair = (usize, usize, usize, [i16; 2]);
+
+    /// A template's weights ([`Prep::vals`]) as whole numbers, for the rough pass.
+    struct Rough {
+        pairs: Vec<Pair>,
+        /// How many units a weight of 1 is.
+        scale: f64,
+        /// The most a rough score can be under the exact one.
+        slack: f64,
+        /// Masked templates: the stretches of pixels that count (row, first column, end).
+        runs: Vec<(usize, usize, usize)>,
+    }
+
+    impl Rough {
+        /// `None` where the sums could overflow. `level`: the pyramid level it is for.
+        fn new(t: &Prep, level: usize) -> Option<Self> {
+            // The biggest whole pixel, and the sums it lets a template have.
+            let px = 128.0 * (1u32 << (2 * level)) as f64;
+            let size: f64 = t.vals.iter().map(|&v| v.abs() as f64).sum();
+            let most = t.vals.iter().fold(0f32, |m, v| m.max(v.abs())) as f64;
+            let fits = i32::MAX as f64 / px - t.n;
+            if t.norm < 1.0 || fits < t.n || (t.masked && t.n * px * px >= u32::MAX as f64) {
+                return None;
+            }
+            let scale = (fits / size).min(i16::MAX as f64 / most);
+            let mut grid =
+                vec![[0i16; 2]; t.pts.iter().map(|p| p.0 + 1).max()? * t.h * t.w.div_ceil(2)];
+            let mut on = vec![false; t.h * t.w];
+            let (mut off, mut off_sq) = (0f64, 0f64);
+            for (&(c, y, x), &v) in t.pts.iter().zip(&t.vals) {
+                let whole = (v as f64 * scale).round();
+                grid[(c * t.h + y) * t.w.div_ceil(2) + x / 2][x % 2] = whole as i16;
+                on[y * t.w + x] = true;
+                let d = v as f64 - whole / scale;
+                off += d;
+                off_sq += d * d;
+            }
+            let pairs = grid.iter().enumerate().filter(|(_, w)| **w != [0, 0]);
+            let pairs = pairs.map(|(i, &w)| {
+                let (row, half) = (i / t.w.div_ceil(2), i % t.w.div_ceil(2));
+                (row / t.h, row % t.h, 2 * half, w)
+            });
+            let mut runs = Vec::new();
+            for (y, row) in on.chunks(t.w).enumerate().filter(|_| t.masked) {
+                let mut x = 0;
+                while let Some(skip) = row[x..].iter().position(|&o| o) {
+                    let x0 = x + skip;
+                    x = x0 + row[x0..].iter().take_while(|&&o| o).count();
+                    runs.push((y, x0, x));
+                }
+            }
+            // How far off a score can be: the weights' rounding (as much as it lines up with
+            // the pixels, and as their mean, at most 128, shifts it), and the exact score's own
+            // (its sum's, at most SUM_ERR a point of |weights| * |pixels|; the pixels are at
+            // most 129 times as big as their spread, or the score is 0; doubled, as a masked
+            // template's spread is rounded too).
+            let slack = off_sq.sqrt() / t.norm
+                + 128.0 * off.abs() / (t.n.sqrt() * t.norm)
+                + 2.0 * 129.0 * t.n * SUM_ERR;
+            Some(Self {
+                pairs: pairs.collect(),
+                scale,
+                slack,
+                runs,
+            })
+        }
+    }
+
+    /// One template's rough pass over a plane: finds the positions that may score `floor`.
+    struct RoughPass<'a> {
+        p: &'a Plane,
+        t: &'a Prep,
+        rough: &'a Rough,
+        whole: &'a Whole,
+        floor: f32,
+    }
+
+    impl RoughPass<'_> {
+        /// The rough template sums at `cols` positions from `from` (in a channel) on and, for
+        /// `rows` over 1, those right below, into `out` (rows of `cols`).
+        fn sum(&self, from: usize, cols: usize, rows: usize, out: &mut [i32]) {
+            // (The sums run on past the last position to a whole block.)
+            let last = from + (rows - 1 + self.t.h - 1) * self.p.w + cols + self.t.w;
+            assert!(self.whole.ch.iter().all(|c| last + ROUGH_COLS <= c.len()));
+            assert!(rows <= ROUGH_ROWS && out.len() >= rows * cols);
+            for x in (0..cols).step_by(ROUGH_COLS) {
+                let mut block = [[0i32; ROUGH_COLS]; ROUGH_ROWS];
+                match simd() {
+                    // SAFETY: this CPU has AVX2, and the block is inside every channel (above).
+                    #[cfg(target_arch = "x86_64")]
+                    Simd::Avx2 => unsafe {
+                        if rows == ROUGH_ROWS {
+                            self.block_avx2::<ROUGH_ROWS>(from + x, &mut block);
+                        } else {
+                            self.block_avx2::<1>(from + x, &mut block);
+                        }
+                    },
+                    _ => self.block_plain(from + x, rows, &mut block),
+                }
+                let n = ROUGH_COLS.min(cols - x);
+                for (row, sums) in block.iter().take(rows).enumerate() {
+                    out[row * cols + x..][..n].copy_from_slice(&sums[..n]);
+                }
+            }
+        }
+
+        /// The sums of one block, its first position at `from`: a loop the compiler vectorizes.
+        fn block_plain(&self, from: usize, rows: usize, out: &mut [[i32; ROUGH_COLS]; ROUGH_ROWS]) {
+            for (row, sums) in out.iter_mut().take(rows).enumerate() {
+                for &(c, dy, dx, [a, b]) in &self.rough.pairs {
+                    let px = &self.whole.ch[c][from + (row + dy) * self.p.w + dx..];
+                    let px: &[i16; ROUGH_COLS + 1] = px.first_chunk().expect("inside the channel");
+                    for (x, sum) in sums.iter_mut().enumerate() {
+                        *sum += a as i32 * px[x] as i32 + b as i32 * px[x + 1] as i32;
+                    }
+                }
+            }
+        }
+
+        /// [`Self::block_plain`] of `R` rows: one instruction multiplies 16 pixels by a pair's
+        /// weights in turn and adds each two up, which is the pair's sum at every other
+        /// position; the same a pixel on is the sum at those between.
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx2")]
+        unsafe fn block_avx2<const R: usize>(
+            &self,
+            from: usize,
+            out: &mut [[i32; ROUGH_COLS]; ROUGH_ROWS],
+        ) {
+            use std::arch::x86_64::*;
+            const V: usize = ROUGH_COLS / 16;
+            // SAFETY: the caller keeps every pixel read inside the channels.
+            unsafe {
+                let mut even = [[_mm256_setzero_si256(); V]; R];
+                let mut odd = even;
+                for &(c, dy, dx, [a, b]) in &self.rough.pairs {
+                    let weights = _mm256_set1_epi32((b as i32) << 16 | (a as u16) as i32);
+                    let px = self.whole.ch[c].as_ptr().add(from + dy * self.p.w + dx);
+                    for r in 0..R {
+                        for v in 0..V {
+                            let px = px.add(r * self.p.w + 16 * v);
+                            let at = |d: usize| _mm256_loadu_si256(px.add(d).cast());
+                            let (e, o) = (
+                                _mm256_madd_epi16(at(0), weights),
+                                _mm256_madd_epi16(at(1), weights),
+                            );
+                            even[r][v] = _mm256_add_epi32(even[r][v], e);
+                            odd[r][v] = _mm256_add_epi32(odd[r][v], o);
+                        }
+                    }
+                }
+                for r in 0..R {
+                    for v in 0..V {
+                        let lo = _mm256_unpacklo_epi32(even[r][v], odd[r][v]);
+                        let hi = _mm256_unpackhi_epi32(even[r][v], odd[r][v]);
+                        let to = out[r][16 * v..][..16].as_mut_ptr();
+                        _mm256_storeu_si256(to.cast(), _mm256_permute2x128_si256::<0x20>(lo, hi));
+                        let to = to.add(8);
+                        _mm256_storeu_si256(to.cast(), _mm256_permute2x128_si256::<0x31>(lo, hi));
+                    }
+                }
+            }
+        }
+
+        /// Which positions of a row, the first at `from` (in a channel), may score the floor,
+        /// from their rough sums.
+        fn may_reach(&self, from: usize, sums: &[i32], may: &mut [bool]) {
+            match simd() {
+                // SAFETY: this CPU has AVX2.
+                #[cfg(target_arch = "x86_64")]
+                Simd::Avx2 => unsafe { self.may_reach_avx2(from, sums, may) },
+                _ => self.may_reach_plain(from, sums, may),
+            }
+        }
+
+        /// [`Self::may_reach_plain`] built for AVX2.
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx2")]
+        unsafe fn may_reach_avx2(&self, from: usize, sums: &[i32], may: &mut [bool]) {
+            self.may_reach_plain(from, sums, may);
+        }
+
+        /// [`Self::may_reach`], loops the compiler vectorizes.
+        #[inline(always)]
+        fn may_reach_plain(&self, from: usize, sums: &[i32], may: &mut [bool]) {
+            let (p, t) = (self.p, self.t);
+            let n = sums.len();
+            let may = &mut may[..n];
+            // A score is sum / (norm * sqrt(var)): it may reach the floor where
+            // sum^2 >= (floor * norm)^2 * var (no square root or division).
+            let least = (self.floor as f64 - self.rough.slack)
+                * t.norm
+                * self.rough.scale
+                * self.whole.scale;
+            let (least, share, err) = (least * least, 1.0 / t.n, t.n * SUM_ERR);
+            let test = |num: i32, sum: f64, sq: f64| {
+                // (A window this flat scores 0.)
+                let (num, var) = (num as f64, sq - sum * sum * share);
+                (num > 0.0)
+                    & (var + err * sq >= t.n * 0.999)
+                    & (num * num >= least * (var - err * sq))
+            };
+            if t.masked {
+                let (run_sums, run_sqs) = self.whole.runs();
+                let (mut s, mut q) = (vec![0i32; n], vec![0u32; n]);
+                for &(dy, x0, x1) in &self.rough.runs {
+                    let at = from + dy * p.w;
+                    let (a, b) = (&run_sums[at + x0..][..n], &run_sums[at + x1..][..n]);
+                    for ((s, &a), &b) in s.iter_mut().zip(a).zip(b) {
+                        *s = s.wrapping_add(b.wrapping_sub(a));
+                    }
+                    let (a, b) = (&run_sqs[at + x0..][..n], &run_sqs[at + x1..][..n]);
+                    for ((q, &a), &b) in q.iter_mut().zip(a).zip(b) {
+                        *q = q.wrapping_add(b.wrapping_sub(a));
+                    }
+                }
+                let k = 1.0 / self.whole.scale;
+                for (((m, &num), &s), &q) in may.iter_mut().zip(sums).zip(&s).zip(&q) {
+                    *m = test(num, s as f64 * k, q as f64 * (k * k));
+                }
+                return;
+            }
+            // (The window's sums from the integral images, as in [`Plane::finish`].)
+            let top = from / p.w * (p.w + 1) + from % p.w;
+            let bottom = top + t.h * (p.w + 1);
+            let (isum, isq) = p.integrals();
+            let (sa, qa) = (&isum[bottom + t.w..][..n], &isq[bottom + t.w..][..n]);
+            let (sb, qb) = (&isum[top..][..n], &isq[top..][..n]);
+            let (sc, qc) = (&isum[top + t.w..][..n], &isq[top + t.w..][..n]);
+            let (sd, qd) = (&isum[bottom..][..n], &isq[bottom..][..n]);
+            for x in 0..n {
+                let sum = sa[x] + sb[x] - sc[x] - sd[x];
+                let sq = qa[x] + qb[x] - qc[x] - qd[x];
+                may[x] = test(sums[x], sum, sq);
+            }
+        }
+    }
+
     /// Highest score in a grid of scores over `area`, with its position.
     fn best_of(scores: &[f32], area: Rect) -> Option<(u32, u32, f32)> {
         let (i, &s) = scores
@@ -8255,10 +9230,27 @@ pub mod vision {
         n: f64,
         norm: f64,
         masked: bool,
+        rough: Option<Rough>,
     }
 
     impl Prep {
-        fn new(img: &Image, mask: Option<&Image>, gray: bool) -> Self {
+        /// `level`: the pyramid level it is for.
+        ///
+        /// Panics unless `img` (and `mask`) hold exactly the pixels their size says: every
+        /// point is then inside `w` x `h`, which the vector loads rely on (see
+        /// [`Plane::scores`]).
+        fn new(img: &Image, mask: Option<&Image>, gray: bool, level: usize) -> Self {
+            for i in [Some(img), mask].into_iter().flatten() {
+                assert!(
+                    (i.w, i.h) == (img.w, img.h) && i.px.len() == i.w as usize * i.h as usize,
+                    "a {}x{} template with a {}x{} picture of {} pixels",
+                    img.w,
+                    img.h,
+                    i.w,
+                    i.h,
+                    i.px.len()
+                );
+            }
             let on = |i: usize| mask.is_none_or(|m| m.px[i][0] >= 128);
             let w = img.w as usize;
             let mut pts = Vec::new();
@@ -8276,7 +9268,7 @@ pub mod vision {
             let mean = raw.iter().sum::<f64>() / n;
             let vals: Vec<f32> = raw.iter().map(|v| (v - mean) as f32).collect();
             let norm = vals.iter().map(|&v| (v as f64).powi(2)).sum::<f64>().sqrt();
-            Self {
+            let mut prep = Self {
                 w,
                 h: img.h as usize,
                 masked: pts.len() < img.px.len() * channels,
@@ -8284,7 +9276,10 @@ pub mod vision {
                 vals,
                 n,
                 norm,
-            }
+                rough: None,
+            };
+            prep.rough = Rough::new(&prep, level);
+            prep
         }
     }
 
@@ -8301,14 +9296,14 @@ pub mod vision {
     impl Template {
         /// `mask`: white = pixel counts, black = ignore (background showing through).
         pub fn new(name: &'static str, img: &Image, mask: Option<&Image>, gray: bool) -> Self {
-            let mut levels = vec![Prep::new(img, mask, gray)];
+            let mut levels = vec![Prep::new(img, mask, gray, 0)];
             for l in 1..LEVELS {
                 let (w, h) = (img.w >> l, img.h >> l);
                 if w < 6 || h < 6 {
                     break;
                 }
                 let m = mask.map(|m| m.resize(w, h));
-                levels.push(Prep::new(&img.resize(w, h), m.as_ref(), gray));
+                levels.push(Prep::new(&img.resize(w, h), m.as_ref(), gray, l));
             }
             Self {
                 name,
@@ -8356,8 +9351,9 @@ pub mod vision {
         /// How much bigger than usual the game draws its HUD (see [`HUD_SIZES`]); the work
         /// space is that much smaller, so the HUD in it is the size of the templates.
         hud: f32,
-        color: [std::sync::OnceLock<Plane>; LEVELS],
-        gray: [std::sync::OnceLock<Plane>; LEVELS],
+        /// The pyramid's levels above the full size (see [`Canvas::scores`] for that one).
+        color: [std::sync::OnceLock<Plane>; LEVELS - 1],
+        gray: [std::sync::OnceLock<Plane>; LEVELS - 1],
     }
 
     impl Canvas {
@@ -8397,10 +9393,22 @@ pub mod vision {
         }
 
         pub fn from_frame_hud(frame: &Frame, hud: f32) -> Self {
-            Self::with_hud(
-                Image::from_rgba(frame.width, frame.height, &frame.rgba),
-                hud,
-            )
+            // (Shared out to the reading threads, as [`Image::resize`].)
+            let (w, n) = (frame.width as usize, (frame.width * frame.height) as usize);
+            let rows = (frame.height as usize).div_ceil(4).max(1);
+            let mut px = vec![[0u8; 3]; n.min(frame.rgba.len() / 4)];
+            pool().in_place_scope(|s| {
+                let from = frame.rgba.chunks((rows * w * 4).max(4));
+                for (to, from) in px.chunks_mut((rows * w).max(1)).zip(from) {
+                    s.spawn(move |_| {
+                        for (o, p) in to.iter_mut().zip(from.as_chunks::<4>().0) {
+                            *o = [p[0], p[1], p[2]];
+                        }
+                    });
+                }
+            });
+            let (w, h) = (frame.width, frame.height);
+            Self::with_hud(Image { w, h, px }, hud)
         }
 
         /// A piece of a picture that is already in work space, searched as it is.
@@ -8431,18 +9439,94 @@ pub mod vision {
 
         /// Build every pyramid level now (else each is built when first searched).
         pub fn prepare(&self) {
-            for l in 0..LEVELS {
+            for l in 1..LEVELS {
                 self.plane(false, l);
                 self.plane(true, l);
             }
         }
 
+        /// Pyramid level `level`, from 1 up.
         fn plane(&self, gray: bool, level: usize) -> &Plane {
             let set = if gray { &self.gray } else { &self.color };
-            set[level].get_or_init(|| match level {
-                0 => Plane::from_image(&self.work, gray),
+            set[level - 1].get_or_init(|| match level {
+                1 => Plane::from_image_half(&self.work, gray),
                 l => self.plane(gray, l - 1).half(),
             })
+        }
+
+        /// Size of pyramid level `level`.
+        fn level_size(&self, level: usize) -> (u32, u32) {
+            (self.work.w >> level, self.work.h >> level)
+        }
+
+        /// Top-left positions at which `prep` lies wholly inside `r` at `level`.
+        fn positions(&self, r: Rect, prep: &Prep, level: usize) -> Option<Rect> {
+            let (w, h) = self.level_size(level);
+            let r = r.clamp(w, h);
+            let (tw, th) = (prep.w as u32, prep.h as u32);
+            (r.w >= tw && r.h >= th).then(|| Rect::new(r.x, r.y, r.w - tw + 1, r.h - th + 1))
+        }
+
+        /// ZNCC of `t` at `level` with its top-left at every position in `at` (which must keep
+        /// it inside the picture), row-major; one under `floor` may read -1 instead. At full
+        /// size, and for a small area of a level nothing has needed whole yet (what is inside a
+        /// bubble), only the piece of the picture under those positions is made into a plane:
+        /// the same pixels, without the time a whole one takes.
+        fn scores(&self, t: &Template, level: usize, at: Rect, floor: f32) -> Vec<f32> {
+            let prep = &t.levels[level];
+            let under = Rect::new(
+                at.x << level,
+                at.y << level,
+                (at.w + prep.w as u32 - 1) << level,
+                (at.h + prep.h as u32 - 1) << level,
+            );
+            if level > 0 {
+                let set = if t.gray { &self.gray } else { &self.color };
+                let small = under.w * under.h * 8 < self.work.w * self.work.h;
+                if set[level - 1].get().is_some() || !small {
+                    return self
+                        .plane(t.gray, level)
+                        .scores_from(prep, at, floor, level);
+                }
+            }
+            let mut piece = self.work.crop(under);
+            // (A row more, so that no vector of the last positions reaches past the end.)
+            piece.h += 1 << level;
+            piece.px.resize((piece.w * piece.h) as usize, [0; 3]);
+            let mut plane = match level {
+                0 => Plane::from_image(&piece, t.gray),
+                _ => Plane::from_image_half(&piece, t.gray),
+            };
+            for _ in 1..level {
+                plane = plane.half();
+            }
+            plane.scores_from(prep, Rect::new(0, 0, at.w, at.h), floor, level)
+        }
+
+        /// Best score of `t` at `level` with its top-left within `r` pixels of `at` (clamped
+        /// to fit).
+        fn best_near(
+            &self,
+            t: &Template,
+            level: usize,
+            at: (i64, i64),
+            r: i64,
+        ) -> Option<(u32, u32, f32)> {
+            let ((w, h), prep) = (self.level_size(level), &t.levels[level]);
+            let max_x = w as i64 - prep.w as i64;
+            let max_y = h as i64 - prep.h as i64;
+            if max_x < 0 || max_y < 0 {
+                return None;
+            }
+            let (x0, x1) = ((at.0 - r).clamp(0, max_x), (at.0 + r).clamp(0, max_x));
+            let (y0, y1) = ((at.1 - r).clamp(0, max_y), (at.1 + r).clamp(0, max_y));
+            let area = Rect::new(
+                x0 as u32,
+                y0 as u32,
+                (x1 - x0 + 1) as u32,
+                (y1 - y0 + 1) as u32,
+            );
+            best_of(&self.scores(t, level, area, EVERY_SCORE), area)
         }
 
         /// A work-space rect mapped onto the original frame.
@@ -8462,16 +9546,15 @@ pub mod vision {
 
         /// Best match of `t` with its top-left inside `area` (full resolution, exhaustive).
         pub fn best_in(&self, t: &Template, area: Rect) -> Option<Match> {
-            let p = self.plane(t.gray, 0);
-            let (tw, th) = (t.w as usize, t.h as usize);
-            if tw > p.w || th > p.h {
+            let (w, h) = self.size();
+            if t.w > w || t.h > h {
                 return None;
             }
-            let a = area.clamp((p.w - tw + 1) as u32, (p.h - th + 1) as u32);
+            let a = area.clamp(w - t.w + 1, h - t.h + 1);
             if a.w == 0 || a.h == 0 {
                 return None;
             }
-            best_of(&p.scores(&t.levels[0], a), a).map(|(x, y, score)| Match {
+            best_of(&self.scores(t, 0, a, EVERY_SCORE), a).map(|(x, y, score)| Match {
                 rect: Rect::new(x, y, t.w, t.h),
                 score,
             })
@@ -8511,19 +9594,17 @@ pub mod vision {
             max: usize,
         ) -> Vec<(usize, u32, u32)> {
             let level = self.coarse_level(t, region);
-            let p = self.plane(t.gray, level);
-            let prep = &t.levels[level];
             let r = Rect::new(
                 region.x >> level,
                 region.y >> level,
                 region.w >> level,
                 region.h >> level,
             );
-            let Some(at) = p.positions(r, prep.w, prep.h) else {
+            let Some(at) = self.positions(r, &t.levels[level], level) else {
                 return Vec::new();
             };
-            let scores = p.scores(prep, at);
             let floor = threshold - COARSE_MARGIN[level];
+            let scores = self.scores(t, level, at, floor);
             let (cols, rows) = (at.w as i64, at.h as i64);
             let get = |x: i64, y: i64| scores[(y * cols + x) as usize];
             let mut peaks: Vec<(f32, u32, u32)> = Vec::new();
@@ -8562,7 +9643,7 @@ pub mod vision {
             let mut score = 0.0;
             for l in (0..=level.min(t.levels.len() - 1)).rev() {
                 let radius = if l == level { 1 } else { 2 };
-                let (x, y, s) = self.plane(t.gray, l).best_near(&t.levels[l], pos, radius)?;
+                let (x, y, s) = self.best_near(t, l, pos, radius)?;
                 if s < threshold - COARSE_MARGIN[l] {
                     return None;
                 }
@@ -8868,6 +9949,27 @@ pub mod vision {
                 Button::City | Button::Goals | Button::Design | Button::Craft
             )
         }
+
+        /// Only counts with something else on screen (its dialog's title), so a read looks for
+        /// that first (see [`Library::read`]).
+        fn waits(self) -> bool {
+            matches!(
+                self,
+                Button::ConfirmRefuse
+                    | Button::GiftConfirm
+                    | Button::Masterpiece
+                    | Button::UpgradeGold
+                    | Button::ExpandGold
+                    | Button::SlotGold
+                    | Button::RequestsTab
+                    | Button::ListingsTab
+                    | Button::OffersTab
+                    | Button::Expired
+                    | Button::BuyGold
+                    | Button::BuyGems
+                    | Button::FillRequest
+            )
+        }
     }
 
     /// Everything the bot can tell from one frame. Coordinates are work-space pixels.
@@ -9048,6 +10150,12 @@ pub mod vision {
                 || self.button(Button::Accept).is_some()
         }
 
+        /// The open customer's dialog offers to take what they came with (Sell, or a gift's
+        /// Accept).
+        pub fn sellable(&self) -> bool {
+            self.button(Button::Sell).is_some() || self.button(Button::Accept).is_some()
+        }
+
         /// The game window is too tall and narrow to read (the game lays itself out
         /// differently in portrait windows).
         pub fn too_tall(&self) -> bool {
@@ -9082,6 +10190,14 @@ pub mod vision {
         /// The shop's bottom bar where it was in `other` (see [`Button::on_bar`]).
         pub fn same_bar(&self, other: &Reading) -> bool {
             self.same_buttons(other, Button::on_bar)
+        }
+
+        /// The same as in `other`, as [`Reading::same_ui`] has it, but for Surcharge and Discount
+        /// (see [`super::Repriced`]).
+        pub fn same_but_prices(&self, other: &Reading) -> bool {
+            self.same_buttons(other, |b| {
+                !b.floats() && !b.on_bar() && !matches!(b, Button::Surcharge | Button::Discount)
+            })
         }
 
         /// The buttons `which` picks the same, in the same places (within 2 px), as `other`'s.
@@ -9424,6 +10540,105 @@ pub mod vision {
                 }
             }
             best
+        }
+    }
+
+    /// The searches of a read besides the buttons', as far as [`Part`] tells them apart.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Search {
+        /// The titles of the refusal's "Warning!", "MASTERPIECE!" and the crafting menu.
+        Warning,
+        Masterpiece,
+        CraftTitle,
+        /// "PAGE UNLOCKED" and its OK.
+        Page,
+        /// The item picker of a new market offer.
+        Picker,
+        /// The market's title and its selected tab.
+        Market,
+        /// Customers' bubbles, and the "more" marker of a dialog in front of them.
+        Floor,
+        /// The world's "COMPLETE" tags.
+        Marks,
+        /// Everything else.
+        Rest,
+    }
+
+    /// What of a read decides whether, and where, it lists one label ([`Reading::seen`]).
+    struct Part {
+        buttons: Vec<Button>,
+        searches: &'static [Search],
+    }
+
+    impl Part {
+        /// `None` for a label not taken apart: it takes a whole read. (A new condition on
+        /// a label in [`Library::read_part`] belongs here too; the tests hold every label
+        /// here against the whole read of every screenshot.)
+        fn of(label: &str) -> Option<Self> {
+            use Button as B;
+            // Reported wherever they match, whatever else is on screen.
+            const ALONE: &[Button] = &[
+                B::City,
+                B::Shop,
+                B::Market,
+                B::Craft,
+                B::Goals,
+                B::Quest,
+                B::QuestArea,
+                B::Explore,
+                B::SkipBattle,
+                B::Design,
+                B::EditShop,
+                B::DesignDone,
+                B::GoBack,
+                B::FurnitureUpgrade,
+                B::MenuClose,
+                B::Close,
+                B::ClaimReward,
+                B::MarketSlot,
+                B::CollectMarket,
+                B::CreateOffer,
+                B::OfferEquipment,
+                B::Next,
+                B::Confirm,
+                B::Relist,
+            ];
+            // The sale dialog's, which count unless the "Warning!" is over it.
+            const SALE: &[Button] = &[B::Sell, B::Surcharge, B::Discount, B::Refuse, B::Accept];
+            let named = |l: &[Button]| l.iter().copied().find(|b| format!("{b:?}") == label);
+            let (buttons, searches): (Vec<Button>, &'static [Search]) = match label {
+                "Customer" | "Talk" => (
+                    vec![B::Sell, B::Refuse, B::Accept, B::City, B::Craft],
+                    &[Search::Warning, Search::Floor],
+                ),
+                "Craftable" | "Missing resources" => (
+                    vec![B::Close, B::Sell, B::Refuse, B::Accept],
+                    &[Search::Warning, Search::CraftTitle],
+                ),
+                // (In the city a party back from its quest.)
+                "CollectCraft" | "CollectQuest" => {
+                    (vec![B::CollectCraft, B::Shop, B::Market, B::Quest], &[])
+                }
+                "Masterpiece" => (vec![B::Masterpiece], &[Search::Masterpiece]),
+                "CollectLoot" => (vec![B::CollectLoot], &[Search::Masterpiece]),
+                "ConfirmRefuse" => (vec![B::ConfirmRefuse], &[Search::Warning]),
+                "Continue" => (vec![B::Continue], &[Search::Page]),
+                "Complete" | "FurnitureComplete" => {
+                    (vec![B::Shop, B::Market, B::City], &[Search::Marks])
+                }
+                "OfferItem" => (vec![], &[Search::Picker]),
+                "OfferLess" | "OfferMore" | "OfferMax" => (vec![B::Next], &[]),
+                "RequestsTab" | "ListingsTab" | "OffersTab" | "Request" | "Offer" => (
+                    vec![B::RequestsTab, B::ListingsTab, B::OffersTab],
+                    &[Search::Market],
+                ),
+                _ => match (named(ALONE), named(SALE)) {
+                    (Some(b), _) => (vec![b], &[]),
+                    (_, Some(b)) => (vec![b], &[Search::Warning]),
+                    _ => return None,
+                },
+            };
+            Some(Self { buttons, searches })
         }
     }
 
@@ -10019,27 +11234,36 @@ pub mod vision {
         }
 
         pub fn read(&self, c: &Canvas) -> Reading {
+            self.read_part(c, None)
+        }
+
+        /// The areas of everything [`Self::read`] would list as `label` in [`Reading::seen`]
+        /// (exactly those), looking only for what that depends on: a check that one thing is
+        /// still there, for a fraction of a read. `None` for a label only a whole read tells.
+        pub fn seen_as(&self, c: &Canvas, label: &str) -> Option<Vec<Rect>> {
+            let r = self.read_part(c, Some(&Part::of(label)?));
+            let seen = r.seen.into_iter().filter(|(l, _)| l == label);
+            Some(seen.map(|(_, rect)| rect).collect())
+        }
+
+        /// [`Self::read`], or only the `part` of it one label depends on (nothing else in the
+        /// reading then counts).
+        fn read_part(&self, c: &Canvas, part: Option<&Part>) -> Reading {
             use std::sync::OnceLock;
+            let wants = |b: Button| part.is_none_or(|p| p.buttons.contains(&b));
+            let wanted = |s: Search| part.is_none_or(|p| p.searches.contains(&s));
             let mut r = Reading {
                 size: c.size(),
                 ..Reading::default()
             };
             // Bubbles (and the city's upgrade bars) hang over the world, whose size the HUD
             // setting doesn't change: with a bigger HUD, look for them in a usual-size copy and
-            // scale what is found into this canvas. (Made before the searches, so its resize can
-            // be shared out: not under a lock the searches wait on, see [`Image::resize`].)
-            let world_canvas = (c.hud != 1.0).then(|| Canvas::with_hud_of(c.orig.clone(), 1.0));
-            let world = || -> &Canvas { world_canvas.as_ref().unwrap_or(c) };
-            let k = c.hud;
-            let to_hud = |(x, y): (u32, u32)| {
-                (
-                    ((x as f32 / k).round() as u32).min(r.size.0.saturating_sub(1)),
-                    ((y as f32 / k).round() as u32).min(r.size.1.saturating_sub(1)),
-                )
-            };
-            // Every search is independent: run them on a few threads, slowest first.
-            let tails: Vec<OnceLock<Vec<(usize, Match)>>> =
-                self.bubbles.iter().map(|_| OnceLock::new()).collect();
+            // scale what is found into this canvas. (Made next to the first searches, none of
+            // which waits on it: see [`Image::resize`].)
+            let world_canvas: OnceLock<Canvas> = OnceLock::new();
+            // Every search is independent: run them on a few threads. Those that count only with
+            // something else on screen (a button only its dialog has) wait for a second round,
+            // and are left out where it isn't: about a quarter of the searches.
             let buttons: Vec<OnceLock<Option<Found>>> =
                 self.buttons.iter().map(|_| OnceLock::new()).collect();
             let (tbox, more, arrow) = (OnceLock::new(), OnceLock::new(), OnceLock::new());
@@ -10054,99 +11278,194 @@ pub mod vision {
                 (OnceLock::new(), OnceLock::new(), OnceLock::new());
             let (offers_on, buy_title) = (OnceLock::new(), OnceLock::new());
             let mut jobs: Vec<Box<dyn Fn() + Sync + '_>> = Vec::new();
-            // First the gray and colour pyramids, side by side (the searches wait for them),
-            // and the world's copy's.
-            jobs.push(Box::new(|| {
-                c.plane(true, LEVELS - 1);
-            }));
-            jobs.push(Box::new(|| {
-                c.plane(false, LEVELS - 1);
-            }));
-            if c.hud != 1.0 {
+            // First the gray and colour pyramids, side by side (the searches wait for them).
+            if part.is_none() {
                 jobs.push(Box::new(|| {
-                    world().plane(true, LEVELS - 1);
+                    c.plane(true, LEVELS - 1);
+                }));
+                jobs.push(Box::new(|| {
+                    c.plane(false, LEVELS - 1);
                 }));
             }
-            // Then the slowest searches, so none of them is left running alone at the end.
-            for (i, slot) in tails.iter().enumerate() {
-                jobs.push(Box::new(move || {
-                    let _ = slot.set(self.tails(world(), k, i));
-                }));
-            }
-            // (And the world's colour pyramid, which what is inside a bubble is looked for in
-            // after these searches, one thread alone.)
-            if c.hud != 1.0 {
+            if c.hud != 1.0 && (wanted(Search::Floor) || wanted(Search::Marks)) {
                 jobs.push(Box::new(|| {
-                    world().plane(false, LEVELS - 1);
+                    let world = Canvas::with_hud_of(c.orig.clone(), 1.0);
+                    world.plane(true, LEVELS - 1);
+                    let _ = world_canvas.set(world);
                 }));
             }
             let flags = [
-                (&self.tutorial_box, &tbox),
-                (&self.craft_title, &title),
-                (&self.warn_title, &warning),
-                (&self.gift_title, &gift),
-                (&self.masterpiece_title, &masterpiece),
-                (&self.offer_tab_on, &picker),
-                (&self.slot_title, &slot_title),
-                (&self.expand_title, &expand),
-                (&self.upgrade_busy, &busy),
-                (&self.upgrade_finished, &finished),
-                (&self.pet_feed, &pet),
+                (&self.tutorial_box, &tbox, Search::Rest),
+                (&self.craft_title, &title, Search::CraftTitle),
+                (&self.warn_title, &warning, Search::Warning),
+                (&self.gift_title, &gift, Search::Rest),
+                (&self.masterpiece_title, &masterpiece, Search::Masterpiece),
+                (&self.offer_tab_on, &picker, Search::Picker),
+                (&self.slot_title, &slot_title, Search::Rest),
+                (&self.expand_title, &expand, Search::Rest),
+                (&self.upgrade_busy, &busy, Search::Rest),
+                (&self.upgrade_finished, &finished, Search::Rest),
             ];
-            for (ui, slot) in flags {
+            for (ui, slot, _) in flags.into_iter().filter(|f| wanted(f.2)) {
                 jobs.push(Box::new(move || {
                     let _ = slot.set(ui.find(c).is_some());
                 }));
             }
-            jobs.push(Box::new(|| {
-                let _ = more.set(self.more.find(c).map(|m| m.rect.center()));
-            }));
-            jobs.push(Box::new(|| {
-                let ok = self.page_title.find(c).and_then(|_| self.page_ok.click(c));
-                let _ = page.set(ok);
-            }));
-            for (ui, slot) in [
-                (&self.market_title, &market),
-                (&self.requests_on, &requests_on),
-                (&self.fulfill_title, &fulfill),
-                (&self.offers_on, &offers_on),
-                (&self.buy_title, &buy_title),
-            ] {
+            if wanted(Search::Floor) {
+                jobs.push(Box::new(|| {
+                    let _ = more.set(self.more.find(c).map(|m| m.rect.center()));
+                }));
+            }
+            if wanted(Search::Page) {
+                jobs.push(Box::new(|| {
+                    let ok = self.page_title.find(c).and_then(|_| self.page_ok.click(c));
+                    let _ = page.set(ok);
+                }));
+            }
+            let titles = [
+                (&self.market_title, &market, Search::Market),
+                (&self.fulfill_title, &fulfill, Search::Rest),
+                (&self.buy_title, &buy_title, Search::Rest),
+            ];
+            for (ui, slot, _) in titles.into_iter().filter(|t| wanted(t.2)) {
                 jobs.push(Box::new(move || {
                     let _ = slot.set(ui.find(c).map(|m| m.rect));
                 }));
             }
-            for ((_, ui), slot) in self.buttons.iter().zip(&buttons) {
-                jobs.push(Box::new(move || {
-                    let _ = slot.set(ui.click(c));
+            for ((b, ui), slot) in self.buttons.iter().zip(&buttons) {
+                if !b.waits() && wants(*b) {
+                    jobs.push(Box::new(move || {
+                        let _ = slot.set(ui.click(c));
+                    }));
+                }
+            }
+            if wanted(Search::Rest) {
+                jobs.push(Box::new(|| {
+                    let _ = arrow.set(self.arrow(c));
+                }));
+                jobs.push(Box::new(|| {
+                    let _ = energy.set(self.energy(c));
+                    let _ = level.set(self.level(c));
+                }));
+                jobs.push(Box::new(|| {
+                    let _ = gold.set(self.counter(c, &self.gold_icon));
+                    let _ = gems.set(self.counter(c, &self.gem_icon));
                 }));
             }
-            jobs.push(Box::new(|| {
-                let _ = arrow.set(self.arrow(c));
-            }));
-            jobs.push(Box::new(|| {
-                let _ = energy.set(self.energy(c));
-                let _ = level.set(self.level(c));
-            }));
-            jobs.push(Box::new(|| {
-                let _ = gold.set(self.counter(c, &self.gold_icon));
-                let _ = gems.set(self.counter(c, &self.gem_icon));
-            }));
-            // Building: the kind label in the upgrade dialog, a finished upgrade's "COMPLETE".
-            jobs.push(Box::new(|| {
-                let _ = kind.set(
-                    self.furniture_kinds
-                        .iter()
-                        .find(|(_, ui)| ui.find(c).is_some())
-                        .map(|&(k, _)| k),
-                );
-            }));
-            jobs.push(Box::new(|| {
-                let _ = complete.set(self.furniture_complete.find(world()).map(|m| m.rect));
-            }));
             run_parallel(&jobs);
             drop(jobs);
-            let world = world();
+
+            // The second round: what the first one found decides which of the rest can count.
+            let on = |flag: &OnceLock<bool>| flag.get().is_some_and(|&f| f);
+            let shows = |rect: &OnceLock<Option<Rect>>| rect.get().is_some_and(|r| r.is_some());
+            let first = |b: Button| {
+                let mut slots = self.buttons.iter().zip(&buttons);
+                slots.any(|((k, _), slot)| *k == b && slot.get().is_some_and(|f| f.is_some()))
+            };
+            let customer = [
+                Button::Sell,
+                Button::Surcharge,
+                Button::Discount,
+                Button::Refuse,
+                Button::Accept,
+            ]
+            .into_iter()
+            .any(&first);
+            let market_shows = shows(&market);
+            let upgrade = first(Button::UpgradeNext) && !customer;
+            let counts = |b: Button| match b {
+                Button::ConfirmRefuse => on(&warning) || on(&busy),
+                Button::GiftConfirm => on(&gift),
+                Button::Masterpiece => on(&masterpiece),
+                Button::ExpandGold => on(&expand),
+                Button::SlotGold => on(&slot_title),
+                // (Without the market's title it still tells the market's "+" from Edit Shop's.)
+                Button::RequestsTab => {
+                    market_shows
+                        || (first(Button::ExpandPlot)
+                            && !first(Button::MarketSlot)
+                            && !first(Button::CollectMarket))
+                }
+                Button::ListingsTab | Button::OffersTab | Button::Expired => market_shows,
+                Button::BuyGold | Button::BuyGems => shows(&buy_title),
+                Button::FillRequest => shows(&fulfill),
+                // (With the piece's kind, below.)
+                _ => false,
+            };
+            // A dialog covers the shop: no bubbles are looked for behind it (see below).
+            let selling = !on(&warning)
+                && [Button::Sell, Button::Refuse, Button::Accept]
+                    .into_iter()
+                    .any(&first);
+            let floor = wanted(Search::Floor) && !selling && more.get().is_none_or(|m| m.is_none());
+            let marks = wanted(Search::Marks);
+            let shop = marks && first(Button::City);
+            let world: &Canvas = world_canvas.get().unwrap_or(c);
+            let k = c.hud;
+            let to_hud = |(x, y): (u32, u32)| {
+                (
+                    ((x as f32 / k).round() as u32).min(r.size.0.saturating_sub(1)),
+                    ((y as f32 / k).round() as u32).min(r.size.1.saturating_sub(1)),
+                )
+            };
+            let tails: Vec<OnceLock<Vec<(usize, Match)>>> =
+                self.bubbles.iter().map(|_| OnceLock::new()).collect();
+            let mut jobs: Vec<Box<dyn Fn() + Sync + '_>> = Vec::new();
+            if floor {
+                // The slowest searches first, so none of them is left running alone at the end.
+                for (i, slot) in tails.iter().enumerate() {
+                    jobs.push(Box::new(move || {
+                        let _ = slot.set(self.tails(world, k, i));
+                    }));
+                }
+            }
+            for ((b, ui), slot) in self.buttons.iter().zip(&buttons) {
+                if counts(*b) && wants(*b) {
+                    jobs.push(Box::new(move || {
+                        let _ = slot.set(ui.click(c));
+                    }));
+                }
+            }
+            if market_shows {
+                for (ui, slot) in [
+                    (&self.requests_on, &requests_on),
+                    (&self.offers_on, &offers_on),
+                ] {
+                    jobs.push(Box::new(move || {
+                        let _ = slot.set(ui.find(c).map(|m| m.rect));
+                    }));
+                }
+            }
+            if first(Button::Back) && wanted(Search::Rest) {
+                jobs.push(Box::new(|| {
+                    let _ = pet.set(self.pet_feed.find(c).is_some());
+                }));
+            }
+            // Building: the kind label in the upgrade dialog (with it, the dialog's gold
+            // button), a finished upgrade's "COMPLETE".
+            if upgrade && wanted(Search::Rest) {
+                jobs.push(Box::new(|| {
+                    let shown = self
+                        .furniture_kinds
+                        .iter()
+                        .find(|(_, ui)| ui.find(c).is_some());
+                    let _ = kind.set(shown.map(|&(k, _)| k));
+                }));
+                for ((b, ui), slot) in self.buttons.iter().zip(&buttons) {
+                    if *b == Button::UpgradeGold {
+                        jobs.push(Box::new(move || {
+                            let _ = slot.set(ui.click(c));
+                        }));
+                    }
+                }
+            }
+            if shop {
+                jobs.push(Box::new(|| {
+                    let _ = complete.set(self.furniture_complete.find(world).map(|m| m.rect));
+                }));
+            }
+            run_parallel(&jobs);
+            drop(jobs);
 
             // A green Yes counts only as the refusal's confirmation under the "Warning!" title
             // (a Yes elsewhere could spend gems). That warning covers the sell dialog, whose
@@ -10181,7 +11500,6 @@ pub mod vision {
             // "Buy With Gold" counts only under "Trade Slot Purchase".
             let slot_dialog = slot_title.into_inner().unwrap_or(false);
             let kind = kind.into_inner().flatten();
-            let customer = found.iter().any(|(k, _)| covered(*k));
             let (upgrade_dialog, furniture_bar) = (
                 has(Button::UpgradeNext) && kind.is_some() && !customer,
                 has(Button::FurnitureUpgrade),
@@ -10340,7 +11658,10 @@ pub mod vision {
                     r.seen.push(("CollectQuest".into(), m.rect));
                 }
             }
-            if city && let Some(bar) = complete_bars(world.image()).first() {
+            if city
+                && marks
+                && let Some(bar) = complete_bars(world.image()).first()
+            {
                 let (x, y) = to_hud((bar.x, bar.y));
                 let bar = Rect::new(x, y, (bar.w as f32 / k) as u32, (bar.h as f32 / k) as u32);
                 r.buttons.push((Button::Complete, bar.center()));
@@ -10351,6 +11672,7 @@ pub mod vision {
             // expansion's tag, drawn at its own size, shows too), the upgrade and expansion
             // dialogs' prices (the number under the gold button's label).
             if r.button(Button::City).is_some()
+                && marks
                 && let Some(bar) = complete
                     .into_inner()
                     .flatten()
@@ -10505,6 +11827,17 @@ pub mod vision {
                 }
             }
             r.more = more.into_inner().flatten();
+            // (Part of a read can't tell a screen with no button at all, as follows, from one
+            // whose buttons weren't looked for.)
+            if let Some(part) = part
+                && r.buttons.is_empty()
+            {
+                return if part.searches.contains(&Search::Floor) {
+                    self.read(c)
+                } else {
+                    r
+                };
+            }
             if r.more.is_none() && r.buttons.is_empty() {
                 r.more = self.story_tap(c);
             }
@@ -11235,6 +12568,9 @@ pub mod vision {
     /// How far round a portrait's centre its circle is sampled (see [`card_locked`]).
     const CARD_RING: f32 = 24.0;
     const CARD_BG_UP: u32 = 133;
+    /// ...and another, between its name and its needs: a green badge counting the crafts of the
+    /// item under way covers the first.
+    const CARD_BG_LOW_UP: u32 = 98;
     const CARD_NEEDS_UP: (u32, u32) = (87, 70);
     const CARD_TOP_UP: u32 = 171;
     const CARD_BOTTOM_UP: u32 = 51;
@@ -11365,6 +12701,13 @@ pub mod vision {
         let purple = (70..115).contains(&r) && (35..62).contains(&g) && (55..85).contains(&b);
         let yellow = r > 230 && (150..225).contains(&g) && b < 120;
         purple || yellow
+    }
+
+    /// The badge on a card counting the crafts of it under way: dark green, filling up with a
+    /// bright one.
+    fn is_badge_green([r, g, b]: [u8; 3]) -> bool {
+        let (r, g, b) = (r as i32, g as i32, b as i32);
+        g > 90 && g > r + 40 && g > b + 25
     }
 
     /// Requirement text the game prints in red: not enough of it.
@@ -11507,6 +12850,18 @@ pub mod vision {
         (h * 2 / 25..h * 11 / 20).filter(|&y| line(y)).count() >= 4
     }
 
+    /// Is the crafting menu's kind at `at` the selected one? Its box shows above its icon (a
+    /// wide icon fills it lower down).
+    pub fn kind_boxed(img: &Image, (cx, y): (u32, u32)) -> bool {
+        let boxed = |[r, g, b]: [u8; 3]| r < 66 && g < 40 && b < 54;
+        let edges = (0..7)
+            .flat_map(|j| [(cx + 3 * j, y), (cx + 3 * j, y + 3)])
+            .filter_map(|(px, py)| Some((px.checked_sub(9)?, py.checked_sub(19)?)))
+            .filter(|&(px, py)| px < img.w && py < img.h && boxed(img.get(px, py)))
+            .count();
+        edges >= 11
+    }
+
     /// The kinds of the crafting menu's selected category along the bottom left: where each
     /// one's icon is (they sit side by side from the left edge, up to the category tabs), and
     /// which is selected (a darker box around a white icon).
@@ -11519,7 +12874,6 @@ pub mod vision {
             let (r, g, b) = (r as i32, g as i32, b as i32);
             (r >= 120 && r >= g + 25 && b >= g + 10) || r.min(g).min(b) >= 180
         };
-        let boxed = |[r, g, b]: [u8; 3]| r < 66 && g < 40 && b < 54;
         let (mut kinds, mut lit) = (Vec::new(), None);
         for i in 0.. {
             let cx = (CRAFT_KIND_X0 + CRAFT_KIND_PITCH * i as f32).round() as u32;
@@ -11534,12 +12888,7 @@ pub mod vision {
             if ink < 5 {
                 break;
             }
-            // The selected one's box shows above its icon (a wide icon fills it lower down).
-            let edges = (0..7)
-                .flat_map(|j| [(cx + 3 * j - 9, y - 19), (cx + 3 * j - 9, y - 16)])
-                .filter(|&(px, py)| boxed(img.get(px, py)))
-                .count();
-            if edges >= 11 {
+            if kind_boxed(img, (cx, y)) {
                 lit.get_or_insert(i);
             }
             kinds.push((cx, y));
@@ -11569,11 +12918,24 @@ pub mod vision {
         for i in 0..9 {
             let cx = (CARD_X0 + CARD_PITCH * i as f32) as u32;
             let x0 = cx - CARD_HALF_W + 3;
-            // A card here at all: its background shows left of the portrait.
-            let bg = (0..6)
-                .filter(|d| is_card_bg(img.get(x0 + d, up(CARD_BG_UP))))
-                .count();
-            if bg < 4 {
+            // A card here at all: its background shows left of the portrait. Or the badge of an
+            // item being crafted does, on a card like any other. (Live, runs 21 to 25: the
+            // recipe just started went missing, so no second craft of the best one was ever
+            // started once its badge showed, 58 taps were held back for it, and a tier 4 gave
+            // way to a tier 2.)
+            let bg = |u: u32| {
+                (0..6)
+                    .filter(|d| is_card_bg(img.get(x0 + d, up(u))))
+                    .count()
+                    >= 4
+            };
+            let badge = || {
+                (0..12)
+                    .filter(|d| is_badge_green(img.get(x0 + d, up(CARD_BG_UP))))
+                    .count()
+                    >= 4
+            };
+            if !bg(CARD_BG_UP) && !(badge() && bg(CARD_BG_LOW_UP)) {
                 continue;
             }
             let red = (up(CARD_NEEDS_UP.0)..up(CARD_NEEDS_UP.1))
@@ -11642,6 +13004,11 @@ pub mod vision {
     /// [`Library::story_tap`]).
     pub const CONTINUE_LOOSE: f32 = 0.6;
 
+    /// The cream of a dialog's text box.
+    pub(super) fn is_box_cream([r, g, b]: [u8; 3]) -> bool {
+        r > 220 && g > 210 && b > 185 && r.saturating_sub(b) >= 15
+    }
+
     /// A story dialog: the game letterboxes the screen (black bars along the top and bottom)
     /// and shows its cream text box along the bottom. Its "more" marker blinks, so the dialog
     /// is recognized by this layout instead. Returns a spot in the box (a tap there shows the
@@ -11658,7 +13025,6 @@ pub mod vision {
             (1..16).filter(|&i| keep(img.get(w * i / 16, y))).count()
         };
         let black = |[r, g, b]: [u8; 3]| r.max(g).max(b) < 12;
-        let cream = |[r, g, b]: [u8; 3]| r > 220 && g > 210 && b > 185 && r >= b + 15;
         // (A screen fading to black is black all over: the scene shows between the bars.)
         let letterboxed = across(1, &black) == 15
             && across(h - 2, &black) == 15
@@ -11668,7 +13034,7 @@ pub mod vision {
         }
         // Below the text lines, above the box's bottom edge.
         let y = h * 94 / 100;
-        if across(y, &cream) >= 13 {
+        if across(y, &is_box_cream) >= 13 {
             return Some((w / 2, y));
         }
         let green = |[r, g, b]: [u8; 3]| {
