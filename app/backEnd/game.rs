@@ -1257,23 +1257,10 @@ pub mod screen {
                 if unsafe { IsIconic(hwnd) }.as_bool() {
                     restore_quietly(hwnd);
                 }
-                let mut target = POINT {
-                    x: x as i32,
-                    y: y as i32,
-                };
-                // SAFETY: valid window handle and point.
-                let on_screen = unsafe {
-                    let _ = ClientToScreen(hwnd, &mut target);
-                    !MonitorFromPoint(target, MONITOR_DEFAULTTONULL).is_invalid()
-                };
-                if !on_screen {
-                    return Err(
-                        "That part of the Shop Titans window is off-screen; move the \
-                         window fully onto a monitor (it can stay behind other windows)."
-                            .into(),
-                    );
-                }
-                wait_until_mouse_still(target, guard, || self.capture())?;
+                let size = self.client_rect()?;
+                wait_until_mouse_still(aim(hwnd, x, y)?, guard, || self.capture())?;
+                // (Aimed again: the user may have moved the game's window meanwhile.)
+                let target = aim(hwnd, x, y)?;
                 let game = Game(hwnd);
                 // A game that really is the foreground window is told it's active all the same
                 // (measured live: its input can be asleep even then, and the message wakes it),
@@ -1345,8 +1332,14 @@ pub mod screen {
                     return Err(e);
                 }
                 let lp = (y as isize) << 16 | x as isize;
-                // Still still? (Dropping a loan the user moved during undoes it.)
-                let loan = match mouse_still(target).then(|| CursorLoan::start(target)) {
+                // Still still, and the game's window where it was aimed at and as big as it was?
+                // (The game takes the press where the cursor is, so a click aimed before the
+                // window moved would press something else. Dropping a loan the user moved during
+                // undoes it.)
+                let in_place = aim(hwnd, x, y).is_ok_and(|t| t == target)
+                    && self.client_rect().is_ok_and(|r| r == size);
+                let still = in_place && mouse_still(target);
+                let loan = match still.then(|| CursorLoan::start(target)) {
                     Some(Ok(loan)) if !loan.user_moved() => loan,
                     Some(Err(e)) => {
                         deactivate();
@@ -1490,6 +1483,24 @@ pub mod screen {
                 let now = unsafe { GetTickCount() };
                 Duration::from_millis(now.wrapping_sub(self.user_input_tick.get()) as u64)
             }
+        }
+
+        /// Where the client pixel (`x`, `y`) of `hwnd` is on screen now.
+        fn aim(hwnd: HWND, x: u32, y: u32) -> Result<POINT, String> {
+            let mut p = POINT {
+                x: x as i32,
+                y: y as i32,
+            };
+            // SAFETY: valid window handle and point.
+            let on_screen = unsafe {
+                let _ = ClientToScreen(hwnd, &mut p);
+                !MonitorFromPoint(p, MONITOR_DEFAULTTONULL).is_invalid()
+            };
+            on_screen.then_some(p).ok_or_else(|| {
+                "That part of the Shop Titans window is off-screen; move the window fully onto a \
+                 monitor (it can stay behind other windows)."
+                    .into()
+            })
         }
 
         /// Un-minimize without activating, then send to the back so it doesn't cover the user's
