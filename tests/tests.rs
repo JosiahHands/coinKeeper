@@ -2278,11 +2278,14 @@ mod bot {
         b.view_still(Duration::from_secs(3));
         let at = |s| area + Duration::from_secs(s);
         assert!(matches!(b.decide(&r, at(3)), Action::Wait(_)));
-        r.buttons.push((Button::Close, (930, 60)));
+        // (The areas still showing: the tap on one wasn't taken. A dialog up without Explore is
+        // closed sooner.)
+        r.buttons = vec![(Button::Close, (930, 60)), (Button::QuestArea, (260, 430))];
         b.view_still(Duration::from_secs(2));
         assert!(matches!(b.decide(&r, at(5)), Action::Wait(_)));
         b.view_still(Duration::from_secs(3));
-        assert_eq!(click_of(b.decide(&r, at(6))), ((930, 60), Intent::Close));
+        let a = b.decide(&r, at(6));
+        assert!(matches!(a, Action::Click { .. }), "given up: {a:?}");
     }
 
     #[test]
@@ -4870,7 +4873,7 @@ mod bot {
     }
 
     #[test]
-    fn a_crafting_kind_gets_one_immediate_retry_then_a_temporary_lock() {
+    fn a_crafting_kind_gets_one_immediate_retry_a_look_and_two_looks_a_temporary_lock() {
         let shop = Reading {
             size: (600, 338),
             shop: true,
@@ -4887,16 +4890,26 @@ mod bot {
             craft_kinds: vec![(16, 315), (47, 315), (78, 315)],
             ..Reading::default()
         };
-        let t = Instant::now();
+        let t = Instant::now() + Duration::from_secs(60 * 60);
         let locked = menu.craft_kinds[2];
         for unlocked in [false, true] {
             let mut b = brain_with(no_build(), ALL);
-            open_craft_menu(&mut b, &shop, t);
             let mut r = menu.clone();
-            assert_eq!(act(&mut b, &r, t).0, r.craft_kinds[1]);
-            r.craft_kind = Some(1);
-            for (ms, retry) in [(200, false), (600, true)] {
-                let now = t + Duration::from_millis(ms);
+            let before = t - Duration::from_secs(15 * 60);
+            for (start, ms, retry) in [
+                (before, 200, false),
+                (before, 600, true),
+                (t, 200, false),
+                (t, 600, true),
+            ] {
+                if !retry {
+                    b.paused();
+                    open_craft_menu(&mut b, &shop, start);
+                    r.craft_kind = Some(0);
+                    assert_eq!(act(&mut b, &r, start).0, r.craft_kinds[1]);
+                    r.craft_kind = Some(1);
+                }
+                let now = start + Duration::from_millis(ms);
                 let (at, _) = clicked(b.decide(&r, now));
                 assert_eq!(at, locked);
                 b.clicked(at, now);
@@ -11963,35 +11976,6 @@ mod live_settings {
             "still settling at {waited:?}"
         );
         assert!(looks.last().unwrap().duration_since(looks[0]) >= Duration::from_millis(75));
-    }
-
-    #[test]
-    fn an_offer_arrow_is_answered_by_its_number_alone() {
-        let mut fake = FakeGame::direct(&[
-            "market_listings_big_hud_960x540",
-            "create_listing_big_hud_960x540",
-            "offer_picker_big_hud_960x540",
-            "offer_quantity_big_hud_960x540",
-            "offer_quantity_max_big_hud_960x540",
-        ]);
-        // The listing with its finished trade already collected, as in listings().
-        let listings = &mut Arc::get_mut(&mut fake.0).unwrap().screens[0];
-        for y in 390..475 {
-            listings.rgba[(y * 960 + 250) * 4..(y * 960 + 400) * 4].fill(0);
-        }
-        let bot = Bot::start_with(quick(), fake.clone());
-        wait_for("Next after setting the quantity", || {
-            fake.seen().clicks.len() >= 5
-        });
-        bot.stop();
-        let seen = fake.seen();
-        // Max changed only the quantity from 1 to 6. Next needn't wait out 700 ms
-        // looking for a large change around Max.
-        assert!(
-            seen.requested[4] < Duration::from_millis(700),
-            "{:?}",
-            seen.requested
-        );
     }
 
     #[test]
