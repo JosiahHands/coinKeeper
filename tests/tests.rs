@@ -6259,6 +6259,80 @@ mod bot {
     }
 
     #[test]
+    fn a_part_of_a_read_sees_a_label_exactly_where_the_whole_read_does() {
+        // The check before a press looks only for what its target's label depends on. It has to
+        // miss and find the label exactly as a whole read does: on every screenshot, for every
+        // label any of them shows (a "Ready" in the city, a bubble behind a dialog...).
+        let labels: std::collections::BTreeSet<&str> = SCREENS
+            .iter()
+            .map(|s| s.0)
+            .chain(PIECES.iter().map(|p| p.0))
+            .flat_map(|n| vision::HUD_SIZES.map(|h| read_hud(n, h)))
+            .flat_map(|r| r.seen.iter().map(|(l, _)| l.as_str()))
+            .collect();
+        let lib = Library::get();
+        let checked = Mutex::new(HashMap::new());
+        each_screen(|name, hud| {
+            let c = Canvas::with_hud(fixture(name), hud);
+            let whole = read_hud(name, hud);
+            for &label in &labels {
+                let Some(part) = lib.seen_as(&c, label) else {
+                    continue;
+                };
+                let seen = whole.seen.iter().filter(|(l, _)| l == label);
+                let seen: Vec<Rect> = seen.map(|&(_, r)| r).collect();
+                assert_eq!(part, seen, "{label} on {name} at HUD {hud}");
+                *checked.lock().unwrap().entry(label).or_insert(0) += seen.len();
+            }
+        });
+        // What most presses land on is checked that way, and was there to be seen.
+        let checked = checked.into_inner().unwrap();
+        for label in [
+            "Customer",
+            "Talk",
+            "Sell",
+            "Surcharge",
+            "Discount",
+            "Refuse",
+            "CollectCraft",
+            "Craftable",
+            "Craft",
+            "Close",
+            "City",
+        ] {
+            assert!(checked.get(label).is_some_and(|&n| n > 0), "{label}");
+        }
+        // A Sell button counts, but not with the "Warning!" up (no screenshot has one that still
+        // matches behind it, so put one there).
+        let sale = Canvas::new(fixture("sell_1280x673.png"));
+        let sell = lib.seen_as(&sale, "Sell").unwrap()[0];
+        let button = sale.image().crop(sell);
+        let warning = Canvas::new(fixture("refuse_warning_1600x900.png"));
+        let mut blank = warning.image().clone();
+        blank.px.fill([0; 3]);
+        for (name, img, counts) in [
+            ("nothing else", &blank, 1),
+            ("the warning", warning.image(), 0),
+        ] {
+            let mut img = img.clone();
+            for y in 0..button.h {
+                let (to, from) = ((sell.y + y) * img.w + sell.x, y * button.w);
+                img.px[to as usize..][..button.w as usize]
+                    .copy_from_slice(&button.px[from as usize..][..button.w as usize]);
+            }
+            let c = Canvas::new(img);
+            assert_eq!(lib.seen_as(&c, "Sell").unwrap().len(), counts, "{name}");
+            let whole = lib.read(&c);
+            let whole = whole.seen.iter().filter(|(l, _)| l == "Sell").count();
+            assert_eq!(whole, counts, "{name}, the whole read");
+        }
+        // Anything not known to be told by a part of the read takes all of it.
+        let c = Canvas::new(fixture("shop_958x1000.png"));
+        assert_eq!(lib.seen_as(&c, "Back"), None);
+        assert_eq!(lib.seen_as(&c, "Tutorial arrow"), None);
+    }
+
+    #[test]
     fn a_bigger_hud_is_reported_not_restarted() {
         let t0 = Instant::now();
         // The shop with the game's HUD size turned up: nothing of ours matches...
@@ -12858,5 +12932,83 @@ mod trade {
         std::fs::write(dir.join("trades.json"), "{not json").unwrap();
         assert_eq!(Trader::load(&dir), Trader::default());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The template search, on every system (each has its own way to add up a template: the
+/// screenshot tests of `bot` run on Linux alone).
+mod search {
+    use coinkeeper::bot::vision::{Canvas, Image, Rect, Template};
+
+    /// A picture with flat parts, slopes, hard edges and noise.
+    fn scene(w: u32, h: u32) -> Image {
+        let mut seed = 12345u32;
+        let px = (0..w * h).map(|i| {
+            let (x, y) = (i % w, i / w);
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let noise = (seed >> 27) as u8;
+            match (x / 40 + y / 30) % 4 {
+                0 => [30, 60, 90],
+                1 => [(x % 256) as u8, (y % 256) as u8, noise * 4],
+                2 if (x / 5 + y / 3) % 2 == 0 => [250, 240, 200],
+                2 => [20 + noise, 10, 40],
+                _ => [100 + noise, 100 + noise * 2, 100],
+            }
+        });
+        let px = px.collect();
+        Image { w, h, px }
+    }
+
+    #[test]
+    fn a_wide_search_finds_what_scoring_every_position_does() {
+        let c = Canvas::new(scene(960, 540));
+        let img = c.image();
+        // (Under 12 pixels tall: searched at full size only, so the wide search has to agree
+        // with the exact score everywhere.)
+        let at = [
+            (41, 33, 23, 10),
+            (118, 61, 30, 9),
+            (203, 90, 17, 11),
+            (301, 122, 8, 8),
+        ];
+        for (i, (x, y, w, h)) in at.into_iter().enumerate() {
+            let whole = img.crop(Rect::new(x, y, w, h));
+            // The picture's own pixels, and ones off by some (a score short of 1).
+            let mut off = whole.clone();
+            for (j, p) in off.px.iter_mut().enumerate() {
+                p[j % 3] = p[j % 3].wrapping_add((j % 7 * 9) as u8);
+            }
+            // Pixels left out: a template with a hole, and rows of different lengths.
+            let mut mask = whole.clone();
+            for (j, p) in mask.px.iter_mut().enumerate() {
+                let (mx, my) = (j as u32 % w, j as u32 / w);
+                let on = mx > my / 3 && !(mx == w / 2 && my % 2 == 0);
+                *p = [if on { 255 } else { 0 }; 3];
+            }
+            for (look, mask, gray) in [
+                (&whole, None, false),
+                (&whole, None, true),
+                (&off, None, false),
+                (&off, None, true),
+                (&off, Some(&mask), false),
+                (&off, Some(&mask), true),
+            ] {
+                let t = Template::new("piece", look, mask, gray);
+                for area in [Rect::ALL, Rect::new(x - 40, y - 30, 97, 71)] {
+                    let area = area.clamp(960, 540);
+                    let starts = Rect::new(area.x, area.y, area.w - w + 1, area.h - h + 1);
+                    let best = c.best_in(&t, starts).expect("room for it");
+                    for threshold in [0.4, 0.65, 0.9] {
+                        let found = c.find_all(&t, area, threshold);
+                        assert_eq!(
+                            found.first().map(|m| m.score.to_bits()),
+                            (best.score >= threshold).then(|| best.score.to_bits()),
+                            "piece {i}, gray {gray}, masked {}, from {threshold}",
+                            mask.is_some()
+                        );
+                    }
+                }
+            }
+        }
     }
 }
