@@ -4539,14 +4539,13 @@ impl Brain {
         if self
             .decided
             .is_some_and(|d| d.at == at && matches!(d.intent, Intent::Sell | Intent::Gift))
+            && self.sale_failed(now)
         {
-            if self.sale_failed(now) {
-                self.give_up(format!(
-                    "Pressed Sell or Accept {} times and nothing happened (the \
+            self.give_up(format!(
+                "Pressed Sell or Accept {} times and nothing happened (the \
                      inventory may be full); turning the customer away",
-                    self.sale_tries
-                ));
-            }
+                self.sale_tries
+            ));
         }
         // Craft pressed, and the menu didn't open: no trip to wait on.
         if self
