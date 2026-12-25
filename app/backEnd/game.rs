@@ -1259,6 +1259,10 @@ pub mod screen {
                 }
                 let size = self.client_rect()?;
                 wait_until_mouse_still(aim(hwnd, x, y)?, guard, || self.capture())?;
+                // From here to the end, after the stand-in is down (declared first, dropped
+                // last): the stand-in, its target and the hooks are one set for all windows, and
+                // another click ending would take ours down with the cursor away.
+                let one = lock(&ONE_CLICK);
                 // (Aimed again: the user may have moved the game's window meanwhile.)
                 let target = aim(hwnd, x, y)?;
                 let game = Game(hwnd);
@@ -1339,7 +1343,7 @@ pub mod screen {
                 let in_place = aim(hwnd, x, y).is_ok_and(|t| t == target)
                     && self.client_rect().is_ok_and(|r| r == size);
                 let still = in_place && mouse_still(target);
-                let loan = match still.then(|| CursorLoan::start(target)) {
+                let loan = match still.then(|| CursorLoan::start(target, &one)) {
                     Some(Ok(loan)) if !loan.user_moved() => loan,
                     Some(Err(e)) => {
                         deactivate();
@@ -1695,8 +1699,9 @@ pub mod screen {
             ours_seen: 0,
         });
 
-        /// Only one click borrows the cursor at a time, even with several [`Window`]s.
-        static ONE_LOAN: Mutex<()> = Mutex::new(());
+        /// Only one click borrows the cursor (and puts up a [`Veil`]) at a time, even with
+        /// several [`Window`]s.
+        static ONE_CLICK: Mutex<()> = Mutex::new(());
 
         /// The user's cursor, lent to the game for one click. While it lasts, low-level mouse
         /// and keyboard hooks swallow all of the user's input (so nothing they do lands at the
@@ -1704,15 +1709,18 @@ pub mod screen {
         /// Ctrl-click or a click then Alt+Tab, keep their order) and remember it. Dropping the
         /// loan replays it all in order, each mouse event where the user's pointer was at the
         /// time, then puts the cursor where their pointer is now.
-        struct CursorLoan {
+        struct CursorLoan<'a> {
             target: POINT,
             _hook: HookThread,
-            _one: std::sync::MutexGuard<'static, ()>,
+            /// The click's hold on [`ONE_CLICK`].
+            _one: &'a std::sync::MutexGuard<'static, ()>,
         }
 
-        impl CursorLoan {
-            fn start(target: POINT) -> Result<Self, String> {
-                let one = lock(&ONE_LOAN);
+        impl<'a> CursorLoan<'a> {
+            fn start(
+                target: POINT,
+                one: &'a std::sync::MutexGuard<'static, ()>,
+            ) -> Result<Self, String> {
                 let mut home = POINT::default();
                 // SAFETY: valid out-pointer; plain metric queries.
                 let (screen, remote) = unsafe {
@@ -1771,7 +1779,7 @@ pub mod screen {
             }
         }
 
-        impl Drop for CursorLoan {
+        impl Drop for CursorLoan<'_> {
             fn drop(&mut self) {
                 // Replay while still holding, so whatever the user does meanwhile is held too
                 // and replayed next, in order. Once nothing is left, put the cursor where their
