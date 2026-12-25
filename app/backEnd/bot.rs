@@ -441,13 +441,16 @@ impl Ctl {
     /// Gives up when stopping, or when the user wants a play mode other than `mode` (the
     /// click decided on is then dropped, and the window re-attached first). Calls `meanwhile`
     /// between naps (to keep the live view moving).
+    ///
+    /// Returns up to [`PRESS_LOOK`] early, with when the click is due: [`press`] takes its last
+    /// look meanwhile, then waits for the rest.
     fn click_gap(
         &self,
         last_click: Option<Instant>,
         jitter: u64,
         mode: PlayMode,
         mut meanwhile: impl FnMut(),
-    ) -> Result<(), Press> {
+    ) -> Result<Instant, Press> {
         let start = Instant::now();
         loop {
             if self.stopped() {
@@ -463,15 +466,16 @@ impl Ctl {
             let due = last_click.map_or(start, |t| {
                 (t + Duration::from_millis(delay + extra)).max(start)
             });
-            let now = Instant::now();
-            if now >= due {
-                return Ok(());
+            let left = || due.saturating_duration_since(Instant::now());
+            if left() <= PRESS_LOOK {
+                return Ok(due);
             }
             meanwhile();
-            let now = Instant::now();
-            if now < due {
-                std::thread::sleep((due - now).min(Duration::from_millis(4)));
-            }
+            std::thread::sleep(
+                left()
+                    .saturating_sub(PRESS_LOOK)
+                    .min(Duration::from_millis(4)),
+            );
         }
     }
 
@@ -685,6 +689,10 @@ pub const MAX_POLL: Duration = Duration::from_millis(100);
 /// again at the next picture ([`WAIT_LOOK`]).
 pub const WAITING_FOR_CUSTOMERS: &str = "Waiting for customers";
 const WAIT_LOOK: Duration = Duration::from_millis(15);
+/// A click whose delay still runs takes its last look (see [`press`]) in the last of it, about
+/// as long as the look takes. (Measured live: the delay held back 38% of clicks, and the look
+/// came on top of it, 30 ms.) The press itself still waits for the whole delay.
+pub const PRESS_LOOK: Duration = Duration::from_millis(30);
 /// Give up waiting for the game to react to a click after this long. (Measured live: every
 /// click the game took reacted within 230 ms, loading screens included.)
 const REACT_TIMEOUT: Duration = Duration::from_millis(700);
@@ -1415,8 +1423,8 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                 // Click no faster than a person would, with a little randomness.
                 let mode = screen.mode();
                 let mut meanwhile = || live.refresh(ctl, &mut screen);
-                match ctl.click_gap(last_click, rng.below(1001), mode, &mut meanwhile) {
-                    Ok(()) => {}
+                let due = match ctl.click_gap(last_click, rng.below(1001), mode, &mut meanwhile) {
+                    Ok(due) => due,
                     Err(Press::Stopped) => break,
                     Err(_) => {
                         // The user picked another play mode while the click waited: drop it;
@@ -1425,7 +1433,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                         last = None;
                         continue;
                     }
-                }
+                };
                 let (x, y) = to_window(at, reading.size, &frame, &mut rng);
                 // A build is paid for only if the settings, as they are at the press (they may
                 // have changed during the wait), still want it, and a fresh frame reads the same.
@@ -1445,7 +1453,14 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                         _ => Ok(()),
                     }
                 };
-                match press(&mut screen, ctl, (x, y), &recheck, &still_wanted, &mut live) {
+                match press(
+                    &mut screen,
+                    ctl,
+                    ((x, y), due),
+                    &recheck,
+                    &still_wanted,
+                    &mut live,
+                ) {
                     Err(Press::Stopped) => break,
                     Err(Press::ModeChanged) => {
                         // Nothing was pressed; the next step re-attaches in the new mode and
@@ -1599,11 +1614,12 @@ enum Press {
 ///
 /// [`Screen::click_checked`] asks whether to call the click off until the press (also while it
 /// waits for the user's mouse to be still) and runs `still_wanted`, then `recheck` on a frame
-/// captured, right before pressing (that frame also goes to the `live` view).
+/// captured, right before pressing (that frame also goes to the `live` view). Then it waits until
+/// `due`, at most [`PRESS_LOOK`] after it's called (see [`Ctl::click_gap`]).
 fn press<W: GameWindow>(
     screen: &mut W,
     ctl: &Ctl,
-    xy: (u32, u32),
+    (xy, due): ((u32, u32), Instant),
     recheck: &Recheck,
     still_wanted: &dyn Fn() -> Result<(), String>,
     live: &mut Live,
@@ -1615,7 +1631,14 @@ fn press<W: GameWindow>(
     let mut check = |fresh: &Frame, meanwhile: &mut dyn FnMut()| match still_wanted()
         .and_then(|()| recheck.check_while(fresh, meanwhile))
     {
-        Ok(()) => true,
+        Ok(()) => {
+            while Instant::now() < due {
+                meanwhile();
+                let left = due.saturating_duration_since(Instant::now());
+                std::thread::sleep(left.min(Duration::from_millis(4)));
+            }
+            true
+        }
         Err(why) => {
             held = Some(why);
             false

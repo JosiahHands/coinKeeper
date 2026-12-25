@@ -11413,6 +11413,8 @@ mod live_settings {
         since_shown: Vec<Duration>,
         /// ...and how many looks at it the bot loop took (Idle mode only).
         looks: Vec<u32>,
+        /// For every press but the first, how long after the last one its look and it came.
+        since_press: Vec<(Duration, Duration)>,
         closes: u32,
     }
 
@@ -11439,6 +11441,8 @@ mod live_settings {
         frame_gap: Mutex<Duration>,
         /// How long the screen is black after a press.
         blank: Mutex<Duration>,
+        /// How long each press waits before its look (as for the user's mouse to be still).
+        still_wait: Mutex<Duration>,
     }
 
     #[derive(Clone)]
@@ -11463,6 +11467,7 @@ mod live_settings {
                 user_idle: Mutex::new(Duration::MAX),
                 frame_gap: Mutex::new(Duration::ZERO),
                 blank: Mutex::new(Duration::from_millis(300)),
+                still_wait: Mutex::new(Duration::from_millis(100)),
             }))
         }
 
@@ -11522,6 +11527,7 @@ mod live_settings {
                 shown_at: Instant::now(),
                 last_frame: None,
                 looks: Default::default(),
+                pressed_at: None,
             })
         }
 
@@ -11549,6 +11555,7 @@ mod live_settings {
         /// Looks since the last press: in Idle mode the bot loop asks once each whether the user
         /// is there (frames don't tell: the live view takes some of its own).
         looks: std::cell::Cell<u32>,
+        pressed_at: Option<Instant>,
     }
 
     impl GameWindow for FakeWindow {
@@ -11620,13 +11627,14 @@ mod live_settings {
             let requested = self.shown_at.elapsed();
             // Like Background mode waiting for the user's mouse to be still: a moment in which
             // the click can still be called off.
-            let until = Instant::now() + Duration::from_millis(100);
+            let until = Instant::now() + *self.fake.still_wait.lock().unwrap();
             while Instant::now() < until {
                 if cancel() {
                     return Err(screen::CLICK_CANCELLED_ERR.into());
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
+            let looked = Instant::now();
             let fresh = self.capture()?;
             if !still_valid(&fresh, &mut || {}) {
                 return Err(screen::CLICK_STALE_ERR.into());
@@ -11643,6 +11651,10 @@ mod live_settings {
             seen.requested.push(requested);
             seen.since_shown.push(shown);
             seen.looks.push(self.looks.take());
+            let now = Instant::now();
+            if let Some(last) = self.pressed_at.replace(now) {
+                seen.since_press.push((looked - last, now - last));
+            }
             drop(seen);
             fake.shown.fetch_add(1, Ordering::SeqCst);
             self.shown_at = Instant::now() + *fake.blank.lock().unwrap();
@@ -12169,6 +12181,39 @@ mod live_settings {
         assert_eq!((looks[1], looks[4]), (1, 1), "{looks:?}");
         assert!(bot.stats().discounted >= 2, "{:?}", bot.log());
         bot.stop();
+    }
+
+    #[test]
+    fn the_last_look_runs_within_the_click_delay() {
+        // The look right before a press doesn't come on top of the click delay; the press
+        // itself still waits for all of it.
+        let fake = FakeGame::showing("sell_1280x673");
+        *fake.0.still_wait.lock().unwrap() = Duration::ZERO;
+        // (Pictures at a game's pace, not as fast as the bot asks: less work for the machine.)
+        *fake.0.frame_gap.lock().unwrap() = Duration::from_millis(16);
+        let delay = Duration::from_millis(1000);
+        let bot = Bot::start_with(
+            Settings {
+                click_delay_ms: 1000,
+                ..quick()
+            },
+            fake.clone(),
+        );
+        // (Any one of them: a busy CI machine can be late for a look now and then.)
+        wait_for("a look within the delay", || {
+            fake.seen()
+                .since_press
+                .iter()
+                .any(|&(look, _)| look < delay)
+        });
+        bot.stop();
+        for (look, press) in fake.seen().since_press {
+            assert!(press >= delay, "pressed {press:?} after the last press");
+            assert!(
+                look + coinkeeper::bot::PRESS_LOOK >= delay,
+                "looked at {look:?}"
+            );
+        }
     }
 
     #[test]
@@ -12703,6 +12748,78 @@ mod screen {
             }
         }
         changed as f64 / total.max(1) as f64
+    }
+
+    /// Background clicks for a user whose mouse moves (without a break) until each pause, given
+    /// as (its start, its length) in ms, by the steps `screen::settle` gives: when the cursor is
+    /// asked for (after the 22 ms the stand-in cursor and lining up take) with the user still
+    /// away from the mouse, and how long they had been by the press step.
+    fn first_loan(pauses: &[(u64, u64)]) -> Option<(u64, u64)> {
+        use screen::Settle;
+        let ms = Duration::from_millis;
+        let still = |t: u64| {
+            let p = pauses
+                .iter()
+                .find(|&&(from, len)| (from..from + len).contains(&t));
+            p.map_or(0, |&(from, _)| t - from)
+        };
+        let (mut t, mut looked) = (0, None);
+        while t < 2000 {
+            match screen::settle(Some(ms(still(t))), looked.map(|l| ms(t - l))) {
+                Settle::Wait(nap) => {
+                    assert!(nap > Duration::ZERO, "waits without waiting");
+                    t += nap.as_millis() as u64;
+                }
+                Settle::Look => {
+                    looked = Some(t);
+                    t += 30;
+                }
+                Settle::Moved => looked = None,
+                Settle::Press if still(t + 22) > still(t) => return Some((t + 22, still(t))),
+                Settle::Press => (t, looked) = (t + 22, None),
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn a_short_pause_of_the_mouse_is_enough_for_a_click() {
+        // Long since still: looked, then pressed, with no wait at all.
+        let away = Some(Duration::from_secs(60));
+        assert_eq!(screen::settle(away, None), screen::Settle::Look);
+        let looked = Some(Duration::from_millis(30));
+        assert_eq!(screen::settle(away, looked), screen::Settle::Press);
+        // The cursor is lent 272 ms into a pause (it was 302 ms and more, with the look after
+        // the wait), and never before the mouse was still for the whole time asked for.
+        for from in 0..40 {
+            let (at, still) = first_loan(&[(100 + from, 295)]).expect("a 295 ms pause was missed");
+            assert!(still >= 250, "lent after only {still} ms");
+            assert!(at - 100 - from <= 295);
+        }
+        assert_eq!(first_loan(&[(100, 249), (400, 249), (700, 249)]), None);
+        // A pause too short, then a longer one: the look taken in the first doesn't count.
+        let (at, still) = first_loan(&[(100, 245), (350, 400)]).expect("the second pause");
+        assert!(
+            at >= 600 && still >= 250,
+            "lent at {at}, still for {still} ms"
+        );
+    }
+
+    #[test]
+    fn a_click_waits_while_the_user_is_busy() {
+        use screen::{Settle, settle};
+        let ms = |n| Some(Duration::from_millis(n));
+        // A button or modifier held, something fullscreen: no look, and no press after one.
+        assert!(matches!(settle(None, None), Settle::Wait(_)));
+        assert_eq!(settle(None, ms(30)), Settle::Moved);
+        // Moved during the look, even if still again by the end of a very slow one.
+        assert_eq!(settle(ms(10), ms(30)), Settle::Moved);
+        assert_eq!(settle(ms(300), ms(500)), Settle::Moved);
+        // Looked, but not yet still for long enough.
+        assert_eq!(
+            settle(ms(240), ms(20)),
+            Settle::Wait(Duration::from_millis(10))
+        );
     }
 
     /// Click target and the region that should change, for the click tests. Defaults suit a
