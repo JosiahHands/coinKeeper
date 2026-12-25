@@ -2953,9 +2953,12 @@ const DEAD_BUBBLE_MEMORY: Duration = Duration::from_secs(60 * 60);
 /// A click meant to get something done ([`Intent::finishes`]) whose screen after it doesn't
 /// settle into anything recognizable this long counts as not done.
 const OUTCOME_WAIT: Duration = Duration::from_secs(5);
-/// A Sell or Accept the game reacted to whose dialog is still there this long after is a press
-/// that didn't take: pressed again (measured live: after a sale, Sell was gone within 250 ms
-/// every time).
+/// A Sell or Accept the game reacted to whose dialog is still there this long after, the card
+/// over the counter holding still for as long, is a press that didn't take: pressed again
+/// (measured live: after a sale, Sell was gone within 250 ms every time). Such a press lands
+/// while its dialog still opens, whose own motion passes for the reaction: live, 7 of 989
+/// Sells, each some 500 ms after the dialog opened, then sat out [`OUTCOME_WAIT`] in front of
+/// it, the card having moved once. No sale that went through took over 1.1 s to show.
 const SALE_RETRY_AFTER: Duration = Duration::from_millis(1200);
 /// A Surcharge or Discount whose button is still lit this long after wasn't taken: pressed once
 /// more, then the customer is sold to at the asking price. (Measured live: of 805 such presses,
@@ -3661,9 +3664,9 @@ struct Try {
     since: Option<Instant>,
     /// (A Sell or Accept:) the customer's dialog has been seen gone since.
     gone: bool,
-    /// (A Sell or Accept:) the card over the counter has changed since (the screen still
-    /// moving): no early second press (see [`SALE_RETRY_AFTER`]).
-    moved: bool,
+    /// (A Sell or Accept:) when the card over the counter last changed since (the screen still
+    /// moving): no second press until it has held still (see [`SALE_RETRY_AFTER`]).
+    moved: Option<Instant>,
     /// (A Sell:) the customer's dialog has shown without Sell since (see [`UNSOLD_FOR`]).
     unsold: Option<Instant>,
     /// Gold showing when it was decided on: more since means a sale went through (the next
@@ -5226,7 +5229,7 @@ impl Brain {
                 (x, y) => x.is_some() != y.is_some(),
             }
         {
-            a.moved = true;
+            a.moved = Some(now);
         }
         let since = *a.since.get_or_insert(now);
         let late = now.duration_since(since) >= OUTCOME_WAIT;
@@ -5481,7 +5484,7 @@ impl Brain {
                 close: r.button(Button::Close),
                 since: None,
                 gone: false,
-                moved: false,
+                moved: None,
                 unsold: None,
                 gold: r.gold,
                 priced: r.button(Button::Sell).is_some()
@@ -7298,17 +7301,14 @@ impl Brain {
             };
         }
         // Sell (or Accept) was just pressed and the game reacted (coins fly): let the dialog
-        // close rather than press again. Only if it's still there after [`SALE_RETRY_AFTER`]
-        // just as it was (or after [`OUTCOME_WAIT`] in any case) is that a press that didn't
-        // work.
+        // close rather than press again. Only if it's still there, its card holding still, after
+        // [`SALE_RETRY_AFTER`] (or after [`OUTCOME_WAIT`] in any case) is that a press that
+        // didn't work.
         if self.attempt.is_some_and(|a| {
-            let wait = if a.moved {
-                OUTCOME_WAIT
-            } else {
-                SALE_RETRY_AFTER
-            };
+            let within = |t: Option<Instant>, d| t.is_none_or(|t| now.duration_since(t) < d);
             matches!(a.intent, Intent::Sell | Intent::Gift)
-                && a.since.is_none_or(|t| now.duration_since(t) < wait)
+                && within(a.since, OUTCOME_WAIT)
+                && within(a.moved.or(a.since), SALE_RETRY_AFTER)
         }) {
             self.no_sell_since = None;
             return Action::Wait("Waiting for the sale to go through".into());

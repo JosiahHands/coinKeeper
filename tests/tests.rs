@@ -3521,6 +3521,51 @@ mod bot {
     }
 
     #[test]
+    fn a_sell_the_opening_dialog_ignored_is_pressed_again_once_its_card_holds_still() {
+        // Live (runs of v0.5.1 dev, 7 of 989 Sells): pressed some 500 ms after the dialog opened,
+        // Sell did nothing, the dialog's own motion passing for a reaction. Its card moved once
+        // more, and the bot then sat 5 s in front of it.
+        let as_read =
+            |img: Image| Library::get().read(&Canvas::with_hud(img, vision::HUD_SIZES[1]));
+        let dialog = as_read(fixture("sell_gambeson_big_hud_960x540"));
+        let moving = as_read(gambeson_for_the_next_customer(true));
+        // (Energy unread: neither surcharged nor discounted.)
+        let [dialog, moving] = [dialog, moving].map(|r| Reading {
+            energy_pct: None,
+            ..r
+        });
+        let closed = read("craft_running_1280x673.png");
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut b = real_brain(Settings::default());
+        assert_eq!(act(&mut b, &dialog, t0).1, Intent::Sell);
+        // Not while the card moves, nor until it has held still for SALE_RETRY_AFTER (1.2 s).
+        for (ms, r) in [
+            (400, &dialog),
+            (600, &moving),
+            (800, &dialog),
+            (1650, &dialog),
+            (1950, &dialog),
+        ] {
+            let look = b.decide(r, at(ms));
+            assert!(
+                matches!(look, Action::Wait(ref w) if w.contains("sale")),
+                "{ms}: {look:?}"
+            );
+        }
+        assert_eq!(act(&mut b, &dialog, at(2050)).1, Intent::Sell);
+        assert_eq!(
+            b.take_done(),
+            None,
+            "the press that did nothing was counted"
+        );
+        // The second press sells: one sale counted.
+        b.decide(&closed, at(2300));
+        assert_eq!(b.take_done(), Some(Intent::Sell));
+        assert_eq!(b.take_done(), None);
+    }
+
+    #[test]
     fn a_collect_that_only_opens_a_popup_is_left_alone() {
         // E.g. a finished craft that can't be collected: tapping "Ready" brings up a popup with
         // an X, and closing it shows the same "Ready" again.
