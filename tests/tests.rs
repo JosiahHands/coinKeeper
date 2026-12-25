@@ -5226,6 +5226,35 @@ mod bot {
         at_big(name)
     }
 
+    /// Paints `r` of `img` in the colour at its top left corner.
+    pub(super) fn wipe(img: &mut Image, r: Rect) {
+        let c = img.get(r.x, r.y);
+        for y in r.y..r.y + r.h {
+            for x in r.x..r.x + r.w {
+                img.px[(y * img.w + x) as usize] = c;
+            }
+        }
+    }
+
+    /// The new offer's price step at 4,200 gold (4,095, 130% of its base value 3,150, is the
+    /// target): the one at 3,300, its first two digits the 4 of "48 Hours" and the 2 of "12
+    /// Hours" (the same font and size, on the same plain box).
+    pub(super) fn offer_at_4200() -> Image {
+        let mut img = fixture("offer_price_up_big_hud_960x540");
+        for (from, x0, to, w) in [
+            ("offer_duration_48h_big_hud_960x540", 457, 474, 10),
+            ("offer_duration_big_hud_960x540", 465, 488, 11),
+        ] {
+            let digits = fixture(from);
+            for y in 361..384 {
+                for i in 0..w {
+                    img.px[(y * 960 + to + i) as usize] = digits.get(x0 + i, y);
+                }
+            }
+        }
+        img
+    }
+
     /// The listings with their finished trade taken away (collected first, see
     /// `collects_finished_market_trades`), so only the free slot and the "+" are left.
     fn listings() -> Reading {
@@ -5401,12 +5430,19 @@ mod bot {
         }
     }
 
+    /// What `b` does about `r`, showing since a moment before `now` (the number on a new
+    /// offer's step counts only once it has held still).
+    fn on_step(b: &mut Brain, r: &Reading, now: Instant) -> Action {
+        b.offer_shows(r, now - Duration::from_millis(100));
+        b.decide(r, now)
+    }
+
     #[test]
     fn fills_free_trade_slots_with_the_most_valuable_stacks() {
         let t0 = Instant::now();
         let s = |ms: u64| t0 + Duration::from_millis(ms);
         let mut b = real_brain(Settings::default());
-        let mut step = |r: &Reading, ms: u64| match b.decide(r, s(ms)) {
+        let mut step = |r: &Reading, ms: u64| match on_step(&mut b, r, s(ms)) {
             Action::Click { at, why, intent } => (at, why, intent),
             other => panic!("expected a click, got {other:?}"),
         };
@@ -5443,8 +5479,8 @@ mod bot {
         let (at, _, _) = step(&up, 10_000);
         assert_eq!(Some(at), up.button(Button::OfferMore));
         // (Still 3,300 a moment later: the press hasn't shown yet.)
-        assert!(matches!(b.decide(&up, s(10_500)), Action::Wait(_)));
-        let mut step = |r: &Reading, ms: u64| match b.decide(r, s(ms)) {
+        assert!(matches!(on_step(&mut b, &up, s(10_500)), Action::Wait(_)));
+        let mut step = |r: &Reading, ms: u64| match on_step(&mut b, r, s(ms)) {
             Action::Click { at, why, intent } => (at, why, intent),
             other => panic!("expected a click, got {other:?}"),
         };
@@ -5483,7 +5519,7 @@ mod bot {
                 (big("offer_quantity_big_hud_960x540"), 6_000),
                 (big("offer_quantity_max_big_hud_960x540"), 7_000),
             ] {
-                clicked(b.decide(&r, s(ms)));
+                clicked(on_step(&mut b, &r, s(ms)));
             }
             b
         };
@@ -5492,7 +5528,7 @@ mod bot {
         // "▶" decided on at 9.0 s, sent only at 10.2 s (the gap between clicks, a mouse in
         // use in Background mode).
         let mut b = started();
-        let (at, why) = clicked(b.decide(&r, s(9_000)));
+        let (at, why) = clicked(on_step(&mut b, &r, s(9_000)));
         assert_eq!(at, more, "{why}");
         assert!(!b.judges_by_number(at), "not sent yet");
         b.clicked(at, s(10_200));
@@ -5502,22 +5538,117 @@ mod bot {
         // At 11.0 s, 2 s after deciding but 0.8 s after sending, the price not changed yet is
         // no end of its range: wait for it (it used to stop raising and price it at 3,150).
         assert!(
-            matches!(b.decide(&r, s(11_000)), Action::Wait(_)),
+            matches!(on_step(&mut b, &r, s(11_000)), Action::Wait(_)),
             "{:?}",
-            b.decide(&r, s(11_000))
+            on_step(&mut b, &r, s(11_000))
         );
         // It changes: the next press.
         let up = big("offer_price_up_big_hud_960x540");
-        let (at, why) = clicked(b.decide(&up, s(11_200)));
+        let (at, why) = clicked(on_step(&mut b, &up, s(11_200)));
         assert_eq!(Some(at), up.button(Button::OfferMore), "{why}");
         // A press that really does nothing (the number still the same 1.5 s after it was
         // sent) is the end of its range: the price stands.
         let mut b = started();
-        let (at, _) = clicked(b.decide(&r, s(9_000)));
+        let (at, _) = clicked(on_step(&mut b, &r, s(9_000)));
         b.clicked(at, s(10_200));
-        assert!(matches!(b.decide(&r, s(11_600)), Action::Wait(_)));
-        let (at, why) = clicked(b.decide(&r, s(11_800)));
+        assert!(matches!(on_step(&mut b, &r, s(11_600)), Action::Wait(_)));
+        let (at, why) = clicked(on_step(&mut b, &r, s(11_800)));
         assert_eq!(Some(at), r.button(Button::Next), "{why}");
+    }
+
+    #[test]
+    fn a_new_offer_waits_for_its_next_screen_and_a_number_at_rest() {
+        let t0 = Instant::now();
+        let s = |ms: u64| t0 + Duration::from_millis(ms);
+        // An offer whose quantity is set: Next sent at 7.0 s.
+        let quantity = big("offer_quantity_max_big_hud_960x540");
+        let next = quantity.button(Button::Next).expect("Next");
+        let started = || {
+            let mut b = real_brain(Settings::default());
+            for (r, ms) in [
+                (listings(), 0),
+                (big("create_listing_big_hud_960x540"), 2_000),
+                (big("offer_picker_big_hud_960x540"), 4_000),
+                (big("offer_quantity_big_hud_960x540"), 6_000),
+                (quantity.clone(), 7_000),
+            ] {
+                let (at, _) = clicked(on_step(&mut b, &r, s(ms)));
+                b.clicked(at, s(ms));
+            }
+            b
+        };
+        // The dialog between two steps: its X shows, Next and the arrows don't (live, some
+        // 130 ms). Neither closed nor, while the quantity still shows, Next pressed again.
+        let mut between = quantity.clone();
+        between.offer = None;
+        between
+            .buttons
+            .retain(|(k, _)| matches!(k, Button::Close | Button::Back));
+        let close = between.button(Button::Close).expect("its X");
+        let mut b = started();
+        b.reacted(next);
+        for (r, ms) in [(&quantity, 7_100), (&between, 7_130), (&between, 7_230)] {
+            let a = on_step(&mut b, r, s(ms));
+            assert!(matches!(a, Action::Wait(_)), "{ms}: {a:?}");
+        }
+        // Still only that a second later: closed after all.
+        let (at, why) = clicked(on_step(&mut b, &between, s(8_100)));
+        assert_eq!(at, close, "{why}");
+        // The price step shows, though no reaction to Next was seen: raised at once...
+        let mut b = started();
+        b.no_reaction(next, s(7_700));
+        let price = big("offer_price_big_hud_960x540");
+        let (more, _) = clicked(on_step(&mut b, &price, s(7_750)));
+        assert_eq!(Some(more), price.button(Button::OfferMore));
+        b.clicked(more, s(7_800));
+        // ...but a price just changed counts only once it held still (3,150 on its way to
+        // 3,300 can read as 300, which would press "▶" once too often)...
+        let up = big("offer_price_up_big_hud_960x540");
+        for (v, ms) in [(3150, 7_850), (300, 7_880), (300, 7_910), (4200, 7_950)] {
+            let r = with_value(up.clone(), v);
+            b.offer_shows(&r, s(ms));
+            let a = b.decide(&r, s(ms));
+            assert!(matches!(a, Action::Wait(_)), "{v}: {a:?}");
+        }
+        // ...and then Next, at the same spot as the quantity's, doesn't wait out a cooldown.
+        let (at, why) = clicked(b.decide(&with_value(up, 4200), s(8_020)));
+        assert_eq!(at, next, "{why}");
+        assert!(why.contains("4200 gold each"), "{why}");
+    }
+
+    #[test]
+    fn a_press_on_a_new_offer_is_held_back_once_its_numbers_changed() {
+        use coinkeeper::bot::Recheck;
+        let frame = |img: &Image| Frame {
+            width: img.w,
+            height: img.h,
+            rgba: img
+                .px
+                .iter()
+                .flat_map(|p| [p[0], p[1], p[2], 255])
+                .collect(),
+        };
+        let hud = vision::HUD_SIZES[1];
+        // "▶" and Next decided on at 3,300: the arrow looks the same whatever the price.
+        let shown = frame(&fixture("offer_price_up_big_hud_960x540"));
+        let r = big("offer_price_up_big_hud_960x540");
+        let later = frame(&offer_at_4200());
+        let price = |f: &Frame| {
+            let r = Library::get().read(&Canvas::from_frame_hud(f, hud));
+            r.offer.and_then(|f| f.value)
+        };
+        assert_eq!((price(&shown), price(&later)), (Some(3_300), Some(4_200)));
+        for b in [Button::OfferMore, Button::OfferLess, Button::Next] {
+            let recheck = Recheck::new(&shown, &r, hud, r.button(b).unwrap());
+            assert_eq!(recheck.check(&shown), Ok(()), "{b:?}");
+            assert!(
+                recheck.check(&later).unwrap_err().contains("numbers"),
+                "{b:?}"
+            );
+        }
+        // Its X closes it whatever it reads.
+        let recheck = Recheck::new(&shown, &r, hud, r.button(Button::Close).unwrap());
+        assert_eq!(recheck.check(&later), Ok(()));
     }
 
     #[test]
@@ -5534,12 +5665,12 @@ mod bot {
                 (big("offer_quantity_big_hud_960x540"), 6_000),
                 (big("offer_quantity_max_big_hud_960x540"), 7_000),
             ] {
-                clicked(b.decide(&r, s(ms)));
+                clicked(on_step(&mut b, &r, s(ms)));
             }
             b
         };
         let closes = |b: &mut Brain, r: &Reading, ms: u64| {
-            let (at, why) = clicked(b.decide(r, s(ms)));
+            let (at, why) = clicked(on_step(b, r, s(ms)));
             assert_eq!(Some(at), r.button(Button::Close), "{why}");
         };
         // A price not in gold.
@@ -5554,28 +5685,30 @@ mod bot {
         closes(&mut started(Settings::default()), &r, 9_000);
         // A price over 3x the base value comes down ("◀"), never goes up.
         let r = with_value(big("offer_price_big_hud_960x540"), 9_600);
-        let (at, _) = clicked(started(Settings::default()).decide(&r, s(9_000)));
+        let (at, _) = clicked(on_step(&mut started(Settings::default()), &r, s(9_000)));
         assert_eq!(Some(at), r.button(Button::OfferLess));
         // Even a markup set far too high stops at 3x.
         let mut b = started(Settings {
             market_markup_pct: 1000,
             ..Settings::default()
         });
-        let (at, why) = clicked(b.decide(&with_value(r.clone(), 9_450), s(9_000)));
+        let (at, why) = clicked(on_step(&mut b, &with_value(r.clone(), 9_450), s(9_000)));
         assert_eq!(Some(at), r.button(Button::Next), "{why}");
         assert!(why.contains("(300%"), "{why}");
         // 48 hours comes back to 12 ("◀").
         let r = big("offer_duration_48h_big_hud_960x540");
         let mut b = started(Settings::default());
-        clicked(b.decide(
+        clicked(on_step(
+            &mut b,
             &with_value(big("offer_price_up_big_hud_960x540"), 4800),
             s(9_000),
         ));
-        let (at, _) = clicked(b.decide(&r, s(11_000)));
+        let (at, _) = clicked(on_step(&mut b, &r, s(11_000)));
         assert_eq!(Some(at), r.button(Button::OfferLess));
         // What comes in after tax not matching the price (4,320 is 90% of 4,800, not 4,200).
         let mut b = started(Settings::default());
-        clicked(b.decide(
+        clicked(on_step(
+            &mut b,
             &with_value(big("offer_price_up_big_hud_960x540"), 4200),
             s(9_000),
         ));
@@ -5590,7 +5723,7 @@ mod bot {
                 ),
                 (big("offer_duration_big_hud_960x540"), 11_000),
             ] {
-                clicked(b.decide(&r, s(ms)));
+                clicked(on_step(&mut b, &r, s(ms)));
             }
             closes(&mut b, &wrong, 13_000);
         }
@@ -5599,11 +5732,15 @@ mod bot {
             market_keep: 30,
             ..Settings::default()
         });
-        clicked(b.decide(&listings(), s(0)));
-        clicked(b.decide(&big("create_listing_big_hud_960x540"), s(2_000)));
+        clicked(on_step(&mut b, &listings(), s(0)));
+        clicked(on_step(
+            &mut b,
+            &big("create_listing_big_hud_960x540"),
+            s(2_000),
+        ));
         closes(&mut b, &big("offer_picker_big_hud_960x540"), 4_000);
         // ...and not tried again this visit.
-        let (at, _) = clicked(b.decide(&listings(), s(6_000)));
+        let (at, _) = clicked(on_step(&mut b, &listings(), s(6_000)));
         assert_ne!(Some(at), listings().button(Button::MarketSlot));
         // An offer the bot didn't start is closed (never Next or Confirm).
         for (name, r) in [
@@ -5670,7 +5807,7 @@ mod bot {
                 ),
                 (duration, 11_000),
             ] {
-                clicked(b.decide(&r, s(ms)));
+                clicked(on_step(&mut b, &r, s(ms)));
             }
             b
         };
@@ -5679,7 +5816,7 @@ mod bot {
         let close = summary.button(Button::Close);
         // The real large-HUD summary, every row as set: Confirm.
         let mut b = set_up(Settings::default(), 21);
-        let (at, why, intent) = match b.decide(&summary, s(13_000)) {
+        let (at, why, intent) = match on_step(&mut b, &summary, s(13_000)) {
             Action::Click { at, why, intent } => (at, why, intent),
             other => panic!("{other:?}"),
         };
@@ -5694,9 +5831,9 @@ mod bot {
             let mut r = summary.clone();
             unread(r.offer.as_mut().unwrap());
             let mut b = set_up(Settings::default(), 21);
-            assert!(matches!(b.decide(&r, s(13_000)), Action::Wait(_)));
-            assert!(matches!(b.decide(&r, s(15_000)), Action::Wait(_)));
-            let (at, why) = clicked(b.decide(&r, s(20_000)));
+            assert!(matches!(on_step(&mut b, &r, s(13_000)), Action::Wait(_)));
+            assert!(matches!(on_step(&mut b, &r, s(15_000)), Action::Wait(_)));
+            let (at, why) = clicked(on_step(&mut b, &r, s(20_000)));
             assert_eq!(Some(at), close, "{why}");
         }
         // Read, but not as set: no gold coin, another price, quantity or duration.
@@ -5709,7 +5846,7 @@ mod bot {
             let mut r = summary.clone();
             wrong(r.offer.as_mut().unwrap());
             let mut b = set_up(Settings::default(), 21);
-            let (at, why) = clicked(b.decide(&r, s(13_000)));
+            let (at, why) = clicked(on_step(&mut b, &r, s(13_000)));
             assert_eq!(Some(at), close, "{why}");
             assert!(b.take_notes().iter().any(|n| n.contains("summary")));
         }
@@ -5719,7 +5856,7 @@ mod bot {
             market_keep: 16,
             ..Settings::default()
         });
-        let (at, why) = clicked(b.decide(&summary, s(13_000)));
+        let (at, why) = clicked(on_step(&mut b, &summary, s(13_000)));
         assert_eq!(Some(at), close, "{why}");
         // "In Inventory" misread high (30): the card's 21 counts, the smaller of the two.
         let mut b = set_up(Settings::default(), 30);
@@ -5727,7 +5864,7 @@ mod bot {
             market_keep: 16,
             ..Settings::default()
         });
-        let (at, why) = clicked(b.decide(&summary, s(13_000)));
+        let (at, why) = clicked(on_step(&mut b, &summary, s(13_000)));
         assert_eq!(Some(at), close, "{why}");
         // And the other way round: "In Inventory" 20, under the card's 21, counts.
         let mut b = set_up(Settings::default(), 20);
@@ -5735,7 +5872,7 @@ mod bot {
             market_keep: 15,
             ..Settings::default()
         });
-        let (at, why) = clicked(b.decide(&summary, s(13_000)));
+        let (at, why) = clicked(on_step(&mut b, &summary, s(13_000)));
         assert_eq!(Some(at), close, "{why}");
         // The minimum listing value raised meanwhile: 6 x 3,780 = 22,680 after tax is too little.
         let mut b = set_up(Settings::default(), 21);
@@ -5743,7 +5880,7 @@ mod bot {
             market_min_listing: 22_681,
             ..Settings::default()
         });
-        let (at, why) = clicked(b.decide(&summary, s(13_000)));
+        let (at, why) = clicked(on_step(&mut b, &summary, s(13_000)));
         assert_eq!(Some(at), close, "{why}");
         assert!(b.take_notes().iter().any(|n| n.contains("22681 minimum")));
     }
@@ -5760,13 +5897,17 @@ mod bot {
                 market_min_listing: min,
                 ..Settings::default()
             });
-            clicked(b.decide(&listings(), s(0)));
-            clicked(b.decide(&big("create_listing_big_hud_960x540"), s(2_000)));
+            clicked(on_step(&mut b, &listings(), s(0)));
+            clicked(on_step(
+                &mut b,
+                &big("create_listing_big_hud_960x540"),
+                s(2_000),
+            ));
             b
         };
         // Not even all 20 spare (73,700 gold) would bring the minimum: the picker is closed.
         let mut b = to_picker(100_000);
-        let (at, why) = clicked(b.decide(&picker, s(4_000)));
+        let (at, why) = clicked(on_step(&mut b, &picker, s(4_000)));
         assert_eq!(Some(at), picker.button(Button::Close), "{why}");
         assert!(b.take_notes().iter().any(|n| n.contains("100000 gold")));
         assert!(
@@ -5781,9 +5922,9 @@ mod bot {
             (&picker, 4_000),
             (&big("offer_quantity_big_hud_960x540"), 6_000),
         ] {
-            clicked(b.decide(r, s(ms)));
+            clicked(on_step(&mut b, r, s(ms)));
         }
-        let (at, why) = clicked(b.decide(&quantity, s(7_000)));
+        let (at, why) = clicked(on_step(&mut b, &quantity, s(7_000)));
         assert_eq!(Some(at), quantity.button(Button::Close), "{why}");
         assert!(
             b.take_notes()
@@ -5800,9 +5941,9 @@ mod bot {
             (&picker, 4_000),
             (&big("offer_quantity_big_hud_960x540"), 6_000),
         ] {
-            clicked(b.decide(r, s(ms)));
+            clicked(on_step(&mut b, r, s(ms)));
         }
-        let (at, why) = clicked(b.decide(&quantity, s(7_000)));
+        let (at, why) = clicked(on_step(&mut b, &quantity, s(7_000)));
         assert_eq!(Some(at), quantity.button(Button::Next), "{why}");
     }
 
@@ -9350,20 +9491,24 @@ missing_requirements_960x540 1.6 |
             market_min_listing: 30_000,
             ..Settings::default()
         });
-        clicked(b.decide(&listings(), s(0)));
-        clicked(b.decide(&create, s(2_000)));
-        let (at, why) = clicked(b.decide(&picker, s(4_000)));
+        clicked(on_step(&mut b, &listings(), s(0)));
+        clicked(on_step(&mut b, &create, s(2_000)));
+        let (at, why) = clicked(on_step(&mut b, &picker, s(4_000)));
         assert_eq!(at, armor.at, "{why}");
-        clicked(b.decide(&big("offer_quantity_big_hud_960x540"), s(6_000)));
+        clicked(on_step(
+            &mut b,
+            &big("offer_quantity_big_hud_960x540"),
+            s(6_000),
+        ));
         // The game takes 6 of it in one offer (22,110 gold after tax): closed.
-        let (at, why) = clicked(b.decide(&quantity, s(7_000)));
+        let (at, why) = clicked(on_step(&mut b, &quantity, s(7_000)));
         assert_eq!(Some(at), quantity.button(Button::Close), "{why}");
         // The next visit: the helms (29 at 2,340 after tax: 67,860), not the armor again.
         let later = 7_000 + 16 * 60 * 1_000;
-        let (at, why) = clicked(b.decide(&listings(), s(later)));
+        let (at, why) = clicked(on_step(&mut b, &listings(), s(later)));
         assert_eq!(Some(at), listings().button(Button::MarketSlot), "{why}");
-        clicked(b.decide(&create, s(later + 2_000)));
-        let (at, why) = clicked(b.decide(&picker, s(later + 4_000)));
+        clicked(on_step(&mut b, &create, s(later + 2_000)));
+        let (at, why) = clicked(on_step(&mut b, &picker, s(later + 4_000)));
         assert_eq!(at, helms.at, "{why}");
     }
 
@@ -10318,11 +10463,12 @@ mod live_settings {
     //! A running bot plays by settings changed mid-session, without Stop and Start. The bot
     //! loop runs for real, against a stand-in game showing real screenshots.
 
-    use super::bot::fixture;
-    use coinkeeper::bot::vision::{Button, Image, Reading};
+    use super::bot::{fixture, offer_at_4200, wipe};
+    use coinkeeper::bot::vision::{self, Button, Canvas, Image, Library, Reading, Rect};
     use coinkeeper::bot::{Action, Bot, Brain, Game, GameWindow};
     use coinkeeper::game::screen::{self, Frame};
     use coinkeeper::types::{BotStatus, PlayMode, Settings};
+    use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
@@ -10339,13 +10485,20 @@ mod live_settings {
         launches: u32,
         /// For every press, how long its screen had been showing.
         since_shown: Vec<Duration>,
+        /// Where each press landed (window pixels), and when.
+        at: Vec<((u32, u32), Instant)>,
         closes: u32,
     }
+
+    /// Pictures shown one after the other, and how long each.
+    type Passing = Vec<(Arc<Frame>, Duration)>;
 
     struct Fake {
         /// What the game shows: each press moves on to the next of these (after the last, the
         /// first again), black for a moment in between so presses register.
         screens: Vec<Frame>,
+        /// What shows on the way to a screen (its index) instead of black.
+        on_the_way: Mutex<HashMap<usize, Passing>>,
         shown: std::sync::atomic::AtomicUsize,
         /// Attaching for this play mode is refused while the window stays open.
         refuse: Mutex<Option<PlayMode>>,
@@ -10363,6 +10516,18 @@ mod live_settings {
         frame_gap: Mutex<Duration>,
     }
 
+    fn frame_of(img: &Image) -> Frame {
+        Frame {
+            width: img.w,
+            height: img.h,
+            rgba: img
+                .px
+                .iter()
+                .flat_map(|p| [p[0], p[1], p[2], 255])
+                .collect(),
+        }
+    }
+
     #[derive(Clone)]
     struct FakeGame(Arc<Fake>);
 
@@ -10374,6 +10539,7 @@ mod live_settings {
         fn script_of(screens: Vec<Frame>) -> Self {
             Self(Arc::new(Fake {
                 screens,
+                on_the_way: Mutex::default(),
                 shown: Default::default(),
                 refuse: Mutex::default(),
                 seen: Mutex::default(),
@@ -10392,19 +10558,7 @@ mod live_settings {
 
         /// Showing the screenshots `names`, the next one after each press.
         fn script(names: &[&str]) -> Self {
-            let frame = |name: &str| {
-                let img: Image = fixture(name);
-                Frame {
-                    width: img.w,
-                    height: img.h,
-                    rgba: img
-                        .px
-                        .iter()
-                        .flat_map(|p| [p[0], p[1], p[2], 255])
-                        .collect(),
-                }
-            };
-            Self::script_of(names.iter().map(|n| frame(n)).collect())
+            Self::script_of(names.iter().map(|n| frame_of(&fixture(n))).collect())
         }
 
         fn seen(&self) -> Seen {
@@ -10433,6 +10587,7 @@ mod live_settings {
                 fake: self.0.clone(),
                 mode,
                 blank_until: None,
+                on_the_way: Vec::new(),
                 shown_at: Instant::now(),
                 last_frame: None,
             })
@@ -10456,6 +10611,8 @@ mod live_settings {
         fake: Arc<Fake>,
         mode: PlayMode,
         blank_until: Option<Instant>,
+        /// What shows on the way to the screen showing now, each until when.
+        on_the_way: Vec<(Arc<Frame>, Instant)>,
         /// When the screen showing now appeared (after the blank following a press).
         shown_at: Instant,
         last_frame: Option<Instant>,
@@ -10480,7 +10637,12 @@ mod live_settings {
             }
             self.last_frame = Some(Instant::now());
             let screens = &self.fake.screens;
-            let s = &screens[self.fake.shown.load(Ordering::SeqCst) % screens.len()];
+            let now = Instant::now();
+            let passing = self.on_the_way.iter().find(|(_, until)| now < *until);
+            let s = passing.map_or_else(
+                || &screens[self.fake.shown.load(Ordering::SeqCst) % screens.len()],
+                |(f, _)| &**f,
+            );
             let mut rgba = if self.blank_until.is_some_and(|t| Instant::now() < t) {
                 vec![0; s.rgba.len()]
             } else {
@@ -10515,8 +10677,8 @@ mod live_settings {
 
         fn click_checked(
             &mut self,
-            _x: u32,
-            _y: u32,
+            x: u32,
+            y: u32,
             cancel: &dyn Fn() -> bool,
             still_valid: &mut dyn FnMut(&Frame, &mut dyn FnMut()) -> bool,
             _view: &mut dyn screen::View,
@@ -10543,10 +10705,22 @@ mod live_settings {
             let mut seen = fake.seen.lock().unwrap();
             seen.clicks.push(self.mode);
             seen.since_shown.push(shown);
+            seen.at.push(((x, y), Instant::now()));
             drop(seen);
-            fake.shown.fetch_add(1, Ordering::SeqCst);
-            self.blank_until = Some(Instant::now() + Duration::from_millis(300));
-            self.shown_at = Instant::now() + Duration::from_millis(300);
+            let to = (fake.shown.fetch_add(1, Ordering::SeqCst) + 1) % fake.screens.len();
+            let mut until = Instant::now();
+            self.on_the_way.clear();
+            if let Some(way) = fake.on_the_way.lock().unwrap().get(&to) {
+                for (f, lasts) in way {
+                    until += *lasts;
+                    self.on_the_way.push((f.clone(), until));
+                }
+                self.blank_until = None;
+            } else {
+                until += Duration::from_millis(300);
+                self.blank_until = Some(until);
+            }
+            self.shown_at = until;
             Ok(())
         }
     }
@@ -10705,6 +10879,107 @@ mod live_settings {
         assert_eq!(seen.attached, [PlayMode::Background], "re-attached");
         assert_eq!((seen.found.len(), seen.launches, seen.closes), (1, 0, 0));
         bot.stop();
+    }
+
+    #[test]
+    fn lists_an_offer_press_by_press_without_waiting_out_its_arrows() {
+        // After an arrow, the next press goes by its number: no waiting out 700 ms for a
+        // reaction the whole picture never shows. (With the 100 ms a press takes here, that
+        // would be 800 ms at the very least, every time; a machine busy with the other tests
+        // can hold up any one press, so a few offers are listed until one is quicker.)
+        let mut gaps = Vec::new();
+        for _ in 0..12 {
+            gaps.push(list_an_offer());
+            if gaps
+                .iter()
+                .flatten()
+                .any(|g| *g < Duration::from_millis(790))
+            {
+                return;
+            }
+        }
+        panic!("every press after an arrow waited: {gaps:?}");
+    }
+
+    /// The bot lists one offer in the stand-in game, every press checked: how long after each
+    /// of its three arrow presses the next one came.
+    fn list_an_offer() -> [Duration; 3] {
+        let big = |name: &str| fixture(&format!("{name}_big_hud_960x540"));
+        // The listings with a free slot, their finished trade painted over.
+        let mut listings = big("market_listings");
+        let r = Library::get().read(&Canvas::with_hud(listings.clone(), vision::HUD_SIZES[1]));
+        let (x, y) = r.button(Button::CollectMarket).expect("a finished trade");
+        let (x, y) = (x * 960 / r.size.0, y * 540 / r.size.1);
+        wipe(&mut listings, Rect::new(x - 40, y - 14, 80, 28));
+        // The dialog between two steps: Next and the arrows gone, its X still there.
+        let between = |name: &str| {
+            let mut img = big(name);
+            wipe(&mut img, Rect::new(260, 350, 440, 125));
+            Arc::new(frame_of(&img))
+        };
+        // 3,300 on its way to 4,200, caught reading as 300.
+        let mut half = big("offer_price_up");
+        wipe(&mut half, Rect::new(472, 360, 16, 24));
+        // (What comes in after tax is for another price there: taken away.)
+        let mut duration = big("offer_duration");
+        wipe(&mut duration, Rect::new(576, 318, 60, 20));
+        let fake = FakeGame::script_of(
+            [
+                &big("shop"),
+                &listings,
+                &big("create_listing"),
+                &big("offer_picker"),
+                &big("offer_quantity"),
+                &big("offer_quantity_max"),
+                &big("offer_price"),
+                &big("offer_price_up"),
+                &offer_at_4200(),
+                &duration,
+                &big("offer_summary"),
+                &listings,
+            ]
+            .map(frame_of)
+            .into(),
+        );
+        // An arrow's number changes a moment after its press; a step takes longer to show.
+        let ms = Duration::from_millis;
+        let still = |name: &str| Arc::new(frame_of(&big(name)));
+        *fake.0.on_the_way.lock().unwrap() = HashMap::from([
+            (5, vec![(still("offer_quantity"), ms(50))]),
+            (6, vec![(between("offer_quantity_max"), ms(250))]),
+            (7, vec![(still("offer_price"), ms(50))]),
+            (
+                8,
+                vec![
+                    (still("offer_price_up"), ms(50)),
+                    (Arc::new(frame_of(&half)), ms(40)),
+                ],
+            ),
+            (9, vec![(between("offer_price_up"), ms(250))]),
+        ]);
+        *fake.0.frame_gap.lock().unwrap() = ms(16);
+        let bot = Bot::start_with(quick(), fake.clone());
+        wait_for("the offer's presses", || fake.seen().at.len() >= 11);
+        let at = fake.seen().at;
+        // From the quantity on: "⏭", Next, "▶" twice, Next, Next (12 hours), Confirm.
+        let (max, more, next) = ((660, 372), (611, 372), (580, 442));
+        for (i, want) in [max, next, more, more, next, next].into_iter().enumerate() {
+            let got = at[4 + i].0;
+            assert!(
+                got.0.abs_diff(want.0) <= 40 && got.1.abs_diff(want.1) <= 15,
+                "press {i}: {got:?}, not {want:?}; {:?}",
+                bot.log()
+            );
+        }
+        wait_for("the offer listed", || bot.stats().offers_listed >= 1);
+        let log = bot.log();
+        assert!(
+            log.iter()
+                .any(|l| l.contains("for sale on the market: 6 at 4200 gold each")),
+            "{log:?}"
+        );
+        bot.stop();
+        [4, 6, 7].map(|i| at[i + 1].1 - at[i].1)
     }
 
     #[test]

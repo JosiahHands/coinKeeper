@@ -1204,6 +1204,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
         // moment ago, so a sale isn't priced as if energy were unknown.
         reading.energy_pct = recent_energy(reading.energy_pct, &mut energy_seen, seen_at);
         brain.observe(&reading);
+        brain.offer_shows(&reading, seen_at);
         live.offer(ctl, &frame);
         // (A dialog's lock holds however restless the screen.)
         let locked = reading.selling() && seen_at.duration_since(dialog_opened) < SALE_DIALOG_LOCK;
@@ -2130,6 +2131,19 @@ pub struct Recheck {
     spend: Option<Spend>,
     /// A market buy being paid for: likewise, on "Buy From Market" (see [`Recheck::buying`]).
     buy: Option<MarketPay>,
+    /// An arrow, Next or Confirm of a new market offer: the fresh frame must read the same
+    /// numbers (see [`offer_numbers`]).
+    offer: Option<vision::OfferForm>,
+}
+
+/// What a click on a new offer's dialog is decided by, and must still read when it is pressed:
+/// the step, its number, the coin, the hours, and the base value (or, on the summary, what each
+/// brings). (Not the row under it: how many are on the market may change any moment.)
+fn offer_numbers(f: vision::OfferForm) -> vision::OfferForm {
+    vision::OfferForm {
+        info: [f.info[0], None],
+        ..f
+    }
 }
 
 impl Recheck {
@@ -2158,6 +2172,15 @@ impl Recheck {
             .filter(|(_, r)| r.pad(2).contains(at.0, at.1))
             .min_by_key(|(_, r)| r.w * r.h)
             .cloned();
+        let on_offer = [
+            Button::OfferLess,
+            Button::OfferMore,
+            Button::OfferMax,
+            Button::Next,
+            Button::Confirm,
+        ]
+        .iter()
+        .any(|&b| reading.button(b) == Some(at));
         Self {
             at,
             size,
@@ -2166,6 +2189,7 @@ impl Recheck {
             patch: work_crop(frame, size, Self::area(at, RECHECK_HALF)),
             spend: None,
             buy: None,
+            offer: reading.offer.filter(|_| on_offer).map(offer_numbers),
         }
     }
 
@@ -2189,14 +2213,17 @@ impl Recheck {
         if costly && !self.buy.is_some_and(|b| b.gems) {
             return Err(COSTLY_HELD.into());
         }
-        let fresh =
-            (self.target.is_some() || self.spend.is_some() || self.buy.is_some()).then(|| {
-                let hud = self.hud;
-                busy_while(
-                    || vision::Library::get().read(&Canvas::from_frame_hud(frame, hud)),
-                    meanwhile,
-                )
-            });
+        let reads = self.target.is_some()
+            || self.spend.is_some()
+            || self.buy.is_some()
+            || self.offer.is_some();
+        let fresh = reads.then(|| {
+            let hud = self.hud;
+            busy_while(
+                || vision::Library::get().read(&Canvas::from_frame_hud(frame, hud)),
+                meanwhile,
+            )
+        });
         if fresh.as_ref().is_some_and(|r| r.size != self.size) {
             return Err("the window changed size".into());
         }
@@ -2239,6 +2266,13 @@ impl Recheck {
             if !r.gold.is_some_and(|g| gold_agrees(g, spend.gold)) {
                 return Err("the gold on hand no longer reads the same".into());
             }
+        }
+        // (An arrow's last press may show only now, or the number have been caught mid-change: a
+        // press decided on a number no longer there would be one too many.)
+        if self.offer.is_some()
+            && fresh.as_ref().and_then(|r| r.offer).map(offer_numbers) != self.offer
+        {
+            return Err("the offer's numbers no longer read the same".into());
         }
         if let (Some((label, rect)), Some(r)) = (&self.target, &fresh) {
             let (cx, cy) = rect.center();
@@ -3094,6 +3128,17 @@ struct CollectTry {
 /// After an arrow press, wait this long for the number to change before pressing again; one
 /// that hasn't changed by then did nothing (the end of its range).
 const ARROW_WAIT: Duration = Duration::from_millis(1500);
+/// The number on a new offer's step counts only once every look has read the same for this
+/// long: one caught mid-change (the arrows are judged look by look: see
+/// [`Brain::judges_by_number`]) would be taken for the price set, or for the press having had
+/// its effect and pressed past the limit. (Live, the new number showed within 75 ms of the
+/// press, and the next press then waited out the gap between clicks: this fits in it.)
+const NUMBER_STILL: Duration = Duration::from_millis(60);
+/// After a tap that leads to a new offer's next screen, that screen is waited for this long
+/// (measured live: there within 260 ms, 208 times). Between two steps the dialog shows without
+/// its Next and arrows for some 130 ms: taken for a dialog to close, 65 offers in a row were
+/// closed right after a Next, 3 s each, twelve a visit, and none listed.
+const OFFER_SCREEN_WAIT: Duration = Duration::from_secs(1);
 /// A summary whose rows haven't all read for this long (not just mid-slide) is closed.
 const SUMMARY_READ_MAX: Duration = Duration::from_secs(6);
 /// Arrow presses on one offer, at most.
@@ -3126,6 +3171,40 @@ struct Listing {
     /// The last arrow press, and presses so far.
     press: Option<ArrowPress>,
     presses: u32,
+    /// The last tap meant to lead to its next screen, until that shows.
+    leaving: Option<Leaving>,
+}
+
+/// Which screen of a new offer shows (the step, the picker's cards, its equipment tab, Create
+/// Offer); all unset on any other.
+type OfferScreen = (Option<OfferStep>, bool, bool, bool);
+
+fn offer_screen(r: &Reading) -> OfferScreen {
+    (
+        r.offer.map(|f| f.step),
+        !r.offer_cards.is_empty(),
+        r.button(Button::OfferEquipment).is_some(),
+        r.button(Button::CreateOffer).is_some(),
+    )
+}
+
+/// A tap meant to lead from one of a new offer's screens to the next.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Leaving {
+    from: OfferScreen,
+    at: (u32, u32),
+    /// When it was sent ([`Brain::clicked`]).
+    sent: Option<Instant>,
+}
+
+impl Leaving {
+    fn new(from: OfferScreen, at: (u32, u32)) -> Self {
+        Self {
+            from,
+            at,
+            sent: None,
+        }
+    }
 }
 
 /// An arrow pressed on the new offer's dialog.
@@ -3152,6 +3231,7 @@ impl Listing {
             unread: None,
             press: None,
             presses: 0,
+            leaving: None,
         }
     }
 
@@ -3496,6 +3576,9 @@ pub struct Brain {
     /// picked again (and again) over one that can. Forgotten after [`OFFER_CAP_FOR`].
     offer_caps: Vec<(u64, u64, Instant)>,
     listing_undo: Option<Option<Listing>>,
+    /// The number on the new offer's step, and since when every look has read it (see
+    /// [`NUMBER_STILL`]).
+    offer_number: Option<((OfferStep, u64), Instant)>,
     listings_left: u32,
     /// The item picker's last look found nothing worth listing (see [`NothingSpare`]), and
     /// items that may have come into stock so far (by [`STOCK_PER_COLLECT`]).
@@ -3705,6 +3788,7 @@ impl Brain {
             listing: None,
             offer_caps: Vec::new(),
             listing_undo: None,
+            offer_number: None,
             listings_left: LISTINGS_PER_VISIT,
             nothing_spare: None,
             stock_in: 0,
@@ -4034,6 +4118,13 @@ impl Brain {
         {
             p.sent = Some(now);
         }
+        // ...and a tap that leads to its next screen: the wait for that.
+        if let Some(t) = self.listing.as_mut().and_then(|l| l.leaving.as_mut())
+            && t.at == at
+            && t.sent.is_none()
+        {
+            t.sent = Some(now);
+        }
         // A card on the market's Offers tab: opened (only now).
         if let Some(look) = self.trade_look.as_mut()
             && look.asked == Some(at)
@@ -4279,6 +4370,16 @@ impl Brain {
                 a.unsold = None;
             }
         }
+    }
+
+    /// Every screen read, also the ones passed by while the screen still moves: since when the
+    /// number on the new offer's step has read the same (see [`NUMBER_STILL`]).
+    pub fn offer_shows(&mut self, r: &Reading, now: Instant) {
+        let shown = r.offer.and_then(|f| Some((f.step, f.value?)));
+        self.offer_number = shown.map(|n| match self.offer_number {
+            Some((was, since)) if was == n => (n, since),
+            _ => (n, now),
+        });
     }
 
     /// A customer showed: the camera is on the counter. Only customers showing steadily
@@ -5606,7 +5707,10 @@ impl Brain {
             }
             self.listings_left -= 1;
             self.listing_undo = Some(self.listing);
-            self.listing = Some(Listing::new(now));
+            self.listing = Some(Listing {
+                leaving: Some(Leaving::new(offer_screen(r), at)),
+                ..Listing::new(now)
+            });
             return click(at, "Putting an item up for sale".into(), Intent::Navigate);
         }
         // Every slot in use: another one?
@@ -5697,8 +5801,8 @@ impl Brain {
     /// right before the press ([`Recheck`]).
     fn list_offer(&mut self, r: &Reading, now: Instant) -> Option<Action> {
         let mut l = self.listing?;
-        let picker = !r.offer_cards.is_empty() || r.button(Button::OfferEquipment).is_some();
-        let screen = r.offer.is_some() || picker || r.button(Button::CreateOffer).is_some();
+        let on = offer_screen(r);
+        let screen = on != OfferScreen::default();
         if now.duration_since(l.since) >= LISTING_MAX {
             return if screen {
                 self.stop_listing(now, "it took too long")
@@ -5706,6 +5810,22 @@ impl Brain {
                 self.listing = None;
                 None
             };
+        }
+        // The next screen not there yet: wait for it (what shows in between is no dialog to
+        // close, and the same Next pressed again would skip a step).
+        if let Some(t) = l.leaving {
+            if screen && on != t.from {
+                // There: that tap did its job, reaction seen or not, and what sits at its spot
+                // now (every step's Next is at the same place) may be pressed.
+                self.recent.retain(|&(p, _)| p != t.at);
+                l.leaving = None;
+                self.listing = Some(l);
+            } else if t
+                .sent
+                .is_some_and(|s| now.saturating_duration_since(s) < OFFER_SCREEN_WAIT)
+            {
+                return Some(Action::Wait("Waiting for the offer's next screen".into()));
+            }
         }
         if !screen {
             return None;
@@ -5729,7 +5849,10 @@ impl Brain {
                 return Some(Action::Wait("Waiting for the market".into()));
             }
             me.listing_undo = undo;
-            me.listing = l;
+            me.listing = l.map(|l| Listing {
+                leaving: Some(Leaving::new(on, at)),
+                ..l
+            });
             Some(Action::Click { at, why, intent })
         };
         // An arrow: pressed again only once the number showed the last press (see
@@ -5860,6 +5983,15 @@ impl Brain {
         }
         let form = r.offer?;
         let next = r.button(Button::Next);
+        // (The summary's numbers are only ever checked against the ones set.)
+        self.offer_shows(r, now);
+        if form.step != OfferStep::Summary
+            && self
+                .offer_number
+                .is_some_and(|(_, since)| now.saturating_duration_since(since) < NUMBER_STILL)
+        {
+            return wait("Waiting for the number to hold still");
+        }
         match form.step {
             OfferStep::Quantity => {
                 let Some(q) = form.value else {
