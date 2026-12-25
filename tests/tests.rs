@@ -3014,7 +3014,7 @@ mod bot {
         let (at, intent) = click(b.decide(&warning, t0));
         assert!(near(at, (416, 338), 8), "{at:?}");
         assert_eq!(intent, Intent::Close);
-        // After its own Refuse: Yes, and that is when the refusal counts.
+        // After its own Refuse: Yes.
         let mut b = real_brain(Settings::default());
         b.decide(&oos, t0);
         let t1 = t0 + Duration::from_secs(3);
@@ -3082,8 +3082,9 @@ mod bot {
         assert!(near(at, (316, 346), 6));
         assert_eq!(act(&mut b, &warning, s(3)).1, Intent::ConfirmRefuse);
         assert_eq!(b.take_done(), None);
-        // The shop again: the next customer is sold to as usual.
+        // The shop again: they are gone, and the next customer is sold to as usual.
         b.decide(&shop, s(4));
+        assert_eq!(b.take_done(), Some(Intent::Refuse));
         assert_eq!(act(&mut b, &dialog, s(5)).1, Intent::Sell);
         assert_eq!(b.take_done(), None, "not sold yet");
         b.decide(&shop, s(6));
@@ -3267,8 +3268,8 @@ mod bot {
             let now = t0 + Duration::from_secs(6 * n);
             intents.push(act(&mut b, &dialog, now).1);
             // Right after a Sell the game reacted to, the bot lets the dialog close rather than
-            // press again (after the third, it turns the customer away instead).
-            if n < 2 {
+            // press again (or, after the third, turn the customer away).
+            if n < 3 {
                 let soon = now + Duration::from_secs(1);
                 assert!(
                     matches!(b.decide(&dialog, soon), Action::Wait(ref w) if w.contains("sale")),
@@ -3283,6 +3284,212 @@ mod bot {
         );
         assert_eq!(b.take_done(), None);
         assert!(!b.take_notes().is_empty());
+    }
+
+    /// Three customers wanting a Gambeson, their dialogs with Sell and Refuse only: told apart
+    /// by the card over the counter alone.
+    fn gambeson_queue() -> [Reading; 3] {
+        [
+            fixture("sell_gambeson_big_hud_960x540"),
+            gambeson_for_the_next_customer(false),
+            gambeson_for_the_next_customer(true),
+        ]
+        .map(|img| {
+            let mut r = Library::get().read(&Canvas::with_hud(img, vision::HUD_SIZES[1]));
+            r.buttons
+                .retain(|(k, _)| matches!(k, Button::Sell | Button::Refuse));
+            r
+        })
+    }
+
+    /// `r` out of stock: no Sell.
+    fn unsold(r: &Reading) -> Reading {
+        let mut r = r.clone();
+        r.buttons.retain(|&(k, _)| k != Button::Sell);
+        r
+    }
+
+    /// One look of the bot loop at `r`. `settled`: the screen holds still, so it also decides
+    /// on it, and what it presses the game reacts to.
+    fn look(b: &mut Brain, r: &Reading, now: Instant, settled: bool) -> Option<Intent> {
+        b.observe(r);
+        b.watch_unsold(r, now);
+        match settled.then(|| b.decide(r, now))? {
+            Action::Click { at, intent, .. } => {
+                b.clicked(at, now);
+                b.reacted(at);
+                Some(intent)
+            }
+            Action::Wait(_) => None,
+        }
+    }
+
+    fn all_done(b: &mut Brain) -> Vec<Intent> {
+        std::iter::from_fn(|| b.take_done()).collect()
+    }
+
+    #[test]
+    fn the_customer_after_the_last_sell_allowed_is_not_turned_away() {
+        // Live: "Pressed Sell 3 times and the customer is still there; turning them away", and
+        // that third Sell counted as a sale the same second. With the next customer's dialog
+        // straight in its place (about one sale in six), they were refused in their stead.
+        let [first, next, _] = gambeson_queue();
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        // Sell pressed until the last one allowed: when that was.
+        let last_sell = |b: &mut Brain| {
+            let sells: Vec<u64> = (0..=6_000)
+                .step_by(50)
+                .filter(|&ms| {
+                    let on = look(b, &first, at(ms), true);
+                    assert!(matches!(on, None | Some(Intent::Sell)), "{ms}: {on:?}");
+                    on.is_some() && ms >= 5_000
+                })
+                .collect();
+            assert_eq!(all_done(b), []);
+            sells[0]
+        };
+        // It sold: the next customer is sold to as well, never refused.
+        let mut b = real_brain(Settings::default());
+        let sold = last_sell(&mut b);
+        let on = (sold + 400..sold + 2_000)
+            .step_by(50)
+            .find_map(|ms| Some((ms - sold, look(&mut b, &next, at(ms), true)?)));
+        assert_eq!(on, Some((450, Intent::Sell)));
+        assert_eq!(all_done(&mut b), [Intent::Sell]);
+        // It did nothing: the same customer is turned away, and that is no sale.
+        let mut b = real_brain(Settings::default());
+        let sold = last_sell(&mut b);
+        let on = (sold + 50..sold + 6_000)
+            .step_by(50)
+            .find_map(|ms| Some((ms - sold, look(&mut b, &first, at(ms), true)?)));
+        assert!(
+            matches!(on, Some((1_200..=1_300, Intent::Refuse))),
+            "{on:?}"
+        );
+        look(&mut b, &read("craft_running_1280x673.png"), at(9_000), true);
+        assert_eq!(all_done(&mut b), [Intent::Refuse]);
+    }
+
+    #[test]
+    fn the_customer_after_one_turned_away_starts_afresh() {
+        let [first, next, moving] = gambeson_queue();
+        let popup = read("missing_requirements_960x540.png");
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        // The game won't sell to the first one: refused, and the game reacts.
+        let refused = || {
+            let mut b = real_brain(Settings::default());
+            assert_eq!(look(&mut b, &first, at(0), true), Some(Intent::Sell));
+            assert_eq!(look(&mut b, &popup, at(500), true), Some(Intent::Close));
+            assert_eq!(look(&mut b, &first, at(1_000), true), Some(Intent::Refuse));
+            b
+        };
+        // Live, 47 of 162: the next one's dialog straight in its place, no warning, no shop.
+        let mut b = refused();
+        for ms in [1_200, 1_250, 1_300] {
+            look(&mut b, &next, at(ms), false);
+        }
+        assert_eq!(look(&mut b, &next, at(1_600), true), Some(Intent::Sell));
+        assert_eq!(all_done(&mut b), [Intent::Refuse]);
+        // Its card still moving on the first look decided on: neither refused nor sold to yet.
+        let mut b = refused();
+        assert_eq!(look(&mut b, &moving, at(1_600), true), None);
+        assert_eq!(look(&mut b, &next, at(1_650), true), None);
+        assert_eq!(all_done(&mut b), []);
+        assert_eq!(look(&mut b, &next, at(1_700), true), Some(Intent::Sell));
+        // The reaction was false, the same dialog still there: refused again, not sold to.
+        let mut b = refused();
+        look(&mut b, &first, at(1_300), false);
+        assert_eq!(look(&mut b, &first, at(1_600), true), Some(Intent::Refuse));
+        assert_eq!(all_done(&mut b), []);
+    }
+
+    #[test]
+    fn each_customer_turned_away_counts_once() {
+        // Live, 4 of 162 refusals brought the warning up, and only those were counted.
+        let [first, next, _] = gambeson_queue();
+        let out = unsold(&first);
+        let warning = read("refuse_warning_1600x900.png");
+        let shop = read("craft_running_1280x673.png");
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let refused = || {
+            let mut b = real_brain(Settings::default());
+            look(&mut b, &out, at(0), true);
+            assert_eq!(look(&mut b, &out, at(400), true), Some(Intent::Refuse));
+            assert_eq!(all_done(&mut b), [], "not gone yet");
+            b
+        };
+        // The shop next.
+        let mut b = refused();
+        look(&mut b, &shop, at(700), true);
+        look(&mut b, &shop, at(750), true);
+        assert_eq!(all_done(&mut b), [Intent::Refuse]);
+        // The next customer, sold to on the first look that can be: nothing waited for.
+        let mut b = refused();
+        for ms in [600, 650, 700] {
+            look(&mut b, &next, at(ms), false);
+        }
+        assert_eq!(look(&mut b, &next, at(1_000), true), Some(Intent::Sell));
+        assert_eq!(all_done(&mut b), [Intent::Refuse]);
+        // The next one out of stock too: refused as soon as ever, and counted as well.
+        let mut b = refused();
+        for ms in [600, 650, 700] {
+            look(&mut b, &unsold(&next), at(ms), false);
+        }
+        let on = look(&mut b, &unsold(&next), at(1_000), true);
+        assert_eq!(on, Some(Intent::Refuse));
+        look(&mut b, &shop, at(1_300), true);
+        assert_eq!(all_done(&mut b), [Intent::Refuse, Intent::Refuse]);
+        // The warning, its Yes pressed twice (live: the first one's reaction came too soon),
+        // then the shop or a dialog.
+        for after in [&shop, &first] {
+            let mut b = refused();
+            for ms in [800, 850] {
+                let on = look(&mut b, &warning, at(ms), true);
+                assert_eq!(on, Some(Intent::ConfirmRefuse));
+            }
+            assert_eq!(all_done(&mut b), []);
+            look(&mut b, after, at(1_300), true);
+            look(&mut b, after, at(1_350), true);
+            assert_eq!(all_done(&mut b), [Intent::Refuse]);
+        }
+        // A Refuse the game dropped, whether or not something passed for its reaction, is none.
+        for reacts in [false, true] {
+            let dropped = || {
+                let mut b = real_brain(Settings::default());
+                b.decide(&out, at(0));
+                let (spot, intent) = click_of(b.decide(&out, at(400)));
+                assert_eq!(intent, Intent::Refuse);
+                b.clicked(spot, at(400));
+                if reacts {
+                    b.reacted(spot);
+                } else {
+                    b.no_reaction(spot, at(1_100));
+                }
+                look(&mut b, &out, at(1_150), false);
+                b
+            };
+            // Pressed again, and gone: once.
+            let mut b = dropped();
+            assert_eq!(look(&mut b, &out, at(1_500), true), Some(Intent::Refuse));
+            assert_eq!(all_done(&mut b), []);
+            look(&mut b, &shop, at(1_800), true);
+            assert_eq!(all_done(&mut b), [Intent::Refuse], "{reacts}");
+            // Sold to after all.
+            let mut b = dropped();
+            assert_eq!(look(&mut b, &first, at(1_500), true), Some(Intent::Sell));
+            look(&mut b, &shop, at(1_800), true);
+            assert_eq!(all_done(&mut b), [Intent::Sell], "{reacts}");
+        }
+        // One held back was never pressed.
+        let mut b = real_brain(Settings::default());
+        b.decide(&out, at(0));
+        let (spot, _) = click_of(b.decide(&out, at(400)));
+        b.held_briefly(spot, at(400));
+        look(&mut b, &shop, at(700), true);
+        assert_eq!(all_done(&mut b), []);
     }
 
     #[test]
