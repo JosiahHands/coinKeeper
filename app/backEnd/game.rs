@@ -767,6 +767,21 @@ pub mod screen {
         }
     }
 
+    /// Where on the desktop a click goes, and how big the game's window (its client area) is.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Aim {
+        pub at: (i32, i32),
+        pub size: (i32, i32),
+    }
+
+    /// Right before a Background press: is the game's window still where the click was `aimed`
+    /// and as big, going by a fresh aim `now` (none: that part of it is off the screen, or it
+    /// closed)? The game takes the press where the cursor is, and lays its screen out by the
+    /// window's size: after either changed, the press would land on something else.
+    pub fn in_place(aimed: Aim, now: Option<Aim>) -> bool {
+        now == Some(aimed)
+    }
+
     /// Background mode: how long [`Screen::click`] waits for the mouse to be still before it
     /// gives up with [`USER_BUSY_ERR`] (the bot just tries again later).
     pub const BACKGROUND_STILL_WAIT: Duration = Duration::from_secs(2);
@@ -1424,13 +1439,14 @@ pub mod screen {
                     return Err(e);
                 }
                 let lp = (y as isize) << 16 | x as isize;
-                // Still still, and the game's window where it was aimed at and as big as it was?
-                // (The game takes the press where the cursor is, so a click aimed before the
-                // window moved would press something else. Dropping a loan the user moved during
-                // undoes it.)
-                let in_place = aim(hwnd, x, y).is_ok_and(|t| t == target)
-                    && self.client_rect().is_ok_and(|r| r == size);
-                let still = in_place && mouse_still(target);
+                // Still still, and the game's window as it was? (Dropping a loan the user moved
+                // during undoes it.)
+                let aimed = |at: POINT, r: RECT| super::Aim {
+                    at: (at.x, at.y),
+                    size: (r.right - r.left, r.bottom - r.top),
+                };
+                let now = aim(hwnd, x, y).and_then(|at| Ok(aimed(at, self.client_rect()?)));
+                let still = super::in_place(aimed(target, size), now.ok()) && mouse_still(target);
                 let loan = match still.then(|| CursorLoan::start(target, &one)) {
                     Some(Ok(loan)) if !loan.user_moved() => loan,
                     Some(Err(e)) => {
