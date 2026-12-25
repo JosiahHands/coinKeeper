@@ -4458,14 +4458,35 @@ mod bot {
         let r = big("craft_begun_big_hud_960x540");
         assert!(r.craft_menu && !r.shop);
         assert_eq!(r.craft_tab, Some(2));
-        // (The card under way, Bracers, is lit up and bobbing: it doesn't read.)
-        let cards: Vec<_> = r
-            .craft_cards
-            .iter()
-            .map(|k| (k.at.0, k.craftable))
-            .collect();
-        assert_eq!(cards, [(52, false), (258, true)]);
-        assert!(near(r.button(Button::CraftAgain).unwrap(), (258, 194), 4));
+        // The card under way, Bracers, reads like the others, though the green badge on it (one
+        // is being crafted) covers the spot a card is told by: another can be started. (Live,
+        // Studded Armor so went missing, and a tier 2 was crafted instead of the tier 4.)
+        let cards = |r: &Reading| -> Vec<_> {
+            r.craft_cards
+                .iter()
+                .map(|k| (k.at.0, k.craftable, k.tier))
+                .collect()
+        };
+        let want = |bracers| {
+            [
+                (52, false, Some(3)),
+                (155, bracers, Some(2)),
+                (258, true, Some(1)),
+            ]
+        };
+        assert_eq!(cards(&r), want(true));
+        assert!(near(r.button(Button::CraftAgain).unwrap(), (155, 194), 4));
+        // The same with too little leather for another: its need turns red (as the Thief's
+        // Gloves' "0/2" beside it, copied over its "7"), and the badge doesn't hide that.
+        let mut short = fixture("craft_begun_big_hud_960x540");
+        for y in 409..425 {
+            for x in 86..112 {
+                let (from, to) = (y * 960 + x, y * 960 + x + 149);
+                short.px[to] = short.px[from];
+            }
+        }
+        let short = Library::get().read(&Canvas::with_hud(short, vision::HUD_SIZES[1]));
+        assert_eq!(cards(&short), want(false));
     }
 
     /// The crafting menu at the large HUD as the game shows it: the real captures for what they
@@ -4726,10 +4747,13 @@ mod bot {
             2,
             "tapped, and once more"
         );
-        // A look through it all again later (the last one too old to go by): not tapped.
-        let mut menu = CraftMenu::on(0);
-        let taps = trip(&mut b, &mut menu, t0 + Duration::from_secs(15 * 60));
-        assert!(taps.is_empty(), "{taps:?}");
+        // A look through it all again later (the last one too old to go by): the same, in case
+        // the game only ignored those taps. After that: not tapped.
+        for (n, taps) in [(1, 2), (2, 0), (3, 0)] {
+            let mut menu = CraftMenu::on(0);
+            let at = t0 + Duration::from_secs(n * 15 * 60);
+            assert_eq!(trip(&mut b, &mut menu, at).len(), taps, "look {n}");
+        }
     }
 
     #[test]
@@ -4876,16 +4900,61 @@ mod bot {
             panic!("never closed the menu: {taps:?}");
         };
         let t0 = Instant::now();
-        assert_eq!(trip(&mut b, t0, true), [0, 0, 2], "locked: tapped twice");
-        let taps = trip(&mut b, t0 + Duration::from_secs(15 * 60), false);
-        assert_eq!(taps, [1, 2]);
+        let look = |n: u64| t0 + Duration::from_secs(n * 15 * 60);
+        assert_eq!(trip(&mut b, look(0), true), [0, 2, 0], "tapped twice");
+        assert_eq!(trip(&mut b, look(1), true), [0, 2, 0], "and next time");
+        assert_eq!(trip(&mut b, look(2), false), [1, 2], "locked");
         // Where no kind read, the one tapped first is only guessed to be showing: the one really
-        // showing (tapped twice for nothing) isn't locked for that, but tapped again next time.
+        // showing (tapped for nothing) isn't locked for that, but tapped again each time.
         let mut b = real_brain(no_market());
-        for n in 0..2 {
-            let taps = trip(&mut b, t0 + Duration::from_secs(n * 15 * 60), false);
-            assert_eq!(taps, [0, 1, 1, 2], "{n}");
+        for n in 0..3 {
+            assert_eq!(trip(&mut b, look(n), false), [0, 1, 2, 1], "{n}");
         }
+    }
+
+    #[test]
+    fn a_kind_that_works_is_never_locked() {
+        // Live: the game ignored taps on the seventh kind (armor's and weapons', which work),
+        // twice in a row, and the bot took it for locked: none of its recipes for an hour.
+        let mut b = real_brain(no_market());
+        let shop = big("craft_slots_free_big_hud_960x540");
+        let gloves = 6;
+        // A look through it all, with every tap on that kind of armor ignored (or only those
+        // from the kind before it): which kind showed when it was tapped.
+        let trip = |b: &mut Brain, t0: Instant, ignored: &dyn Fn(usize) -> bool| {
+            open_craft_menu(b, &shop, t0);
+            let mut menu = CraftMenu::on(0);
+            let mut from = Vec::new();
+            for n in 1..200 {
+                let now = t0 + Duration::from_secs(n);
+                let r = menu.screen();
+                let (at, _) = clicked(b.decide(&r, now));
+                b.clicked(at, now);
+                if menu.tab == 2 && r.craft_kinds.get(gloves) == Some(&at) {
+                    from.push(menu.kind[2]);
+                    if ignored(menu.kind[2]) {
+                        b.no_reaction(at, now + Duration::from_millis(700));
+                        continue;
+                    }
+                }
+                b.reacted(at);
+                menu.press(&r, at);
+                if menu.closed {
+                    return from;
+                }
+            }
+            panic!("never closed the menu: {from:?}");
+        };
+        let t0 = Instant::now();
+        let look = |n: u64| t0 + Duration::from_secs(n * 15 * 60);
+        assert_eq!(trip(&mut b, look(0), &|_| false), [5]);
+        // It ignored one tap: tapped once more, after the others.
+        assert_eq!(trip(&mut b, look(1), &|from| from == 5), [5, 9]);
+        // It ignores them all: tapped again on every look, never locked.
+        for n in 2..5 {
+            assert_eq!(trip(&mut b, look(n), &|_| true), [5, 9], "look {n}");
+        }
+        assert_eq!(trip(&mut b, look(5), &|_| false), [5]);
     }
 
     #[test]
@@ -7708,7 +7777,7 @@ missing_requirements_960x540 1.6 |
             ("offer_relisted_big_hud_960x540 1.6", "Close@430,76"),
             (
                 "craft_begun_big_hud_960x540 1.6",
-                "Close@574,61 CraftAgain@258,194",
+                "Close@574,61 CraftAgain@155,194",
             ),
             // v0.5.1: an NPC's dialog, its first line and its next (no button: its marker is
             // read as `more`).

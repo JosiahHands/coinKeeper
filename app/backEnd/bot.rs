@@ -2861,8 +2861,12 @@ const CRAFT_MENU_GRACE: Duration = Duration::from_secs(3);
 /// gives up on getting there.
 const CRAFT_NAV_TRIES: u32 = 3;
 /// A kind of the crafting menu that didn't react to a tap is locked (greyed out: measured live,
-/// the enchantments past the ones unlocked): it isn't tapped again for this long.
+/// the enchantments past the ones unlocked): it isn't tapped again for this long...
 const CRAFT_LOCKED_FOR: Duration = Duration::from_secs(60 * 60);
+/// ...once this many looks in a row found it so, and never one that has shown this session.
+/// (Live, runs 21 to 25: the game ignored 10 taps on the seventh kind, in three categories where
+/// it works, and one look's two misses hid its recipes for the hour.)
+const CRAFT_LOCKED_LOOKS: u32 = 2;
 /// When a look that gave up on a tab or kind found nothing craftable, look again this soon
 /// (not [`NOTHING_TO_CRAFT_WAIT`]: the recipes may be there).
 const CRAFT_SKIPPED_WAIT: Duration = Duration::from_secs(2 * 60);
@@ -3482,9 +3486,12 @@ pub struct Brain {
     not_customers: Vec<((u32, u32), Instant)>,
     /// Spots a bubble was given up on (no reaction), how many times, and when last.
     dead_bubbles: Vec<((u32, u32), u32, Instant)>,
-    /// Kinds of the crafting menu (category, kind) a tap on did nothing, and when: locked (the
-    /// game greys them out). Not tapped again for [`CRAFT_LOCKED_FOR`].
-    craft_locked: Vec<((usize, usize), Instant)>,
+    /// Kinds of the crafting menu (category, kind) taps on did nothing, for how many looks and
+    /// when last: locked (the game greys them out) from [`CRAFT_LOCKED_LOOKS`] on. Not tapped
+    /// again for [`CRAFT_LOCKED_FOR`].
+    craft_locked: Vec<((usize, usize), u32, Instant)>,
+    /// Kinds that have read as selected this session: never locked.
+    craft_shown: Vec<(usize, usize)>,
     /// Bubbles tapped as customers lately, and how many taps in a row the game didn't react to.
     bubble_misses: Vec<((u32, u32), u32, Instant)>,
     /// Since when nothing on screen has been recognized.
@@ -3754,6 +3761,7 @@ impl Brain {
             not_customers: Vec::new(),
             dead_bubbles: Vec::new(),
             craft_locked: Vec::new(),
+            craft_shown: Vec::new(),
             bubble_misses: Vec::new(),
             errand_undo: None,
             view_still: Duration::ZERO,
@@ -4225,9 +4233,9 @@ impl Brain {
                 ));
             }
         }
-        // A kind of the crafting menu that didn't react: tapped again at once (no cooldown),
-        // and if that does nothing either it is locked: it counts as looked at (not as one the
-        // trip couldn't get to), and isn't tapped again for a while.
+        // A kind of the crafting menu that didn't react: tapped once more (no cooldown), and if
+        // that does nothing either it counts as looked at. It may be locked (see
+        // `CRAFT_LOCKED_LOOKS`): then it isn't tapped again for a while.
         if let Some(trip) = self.crafting.as_mut().filter(|t| t.in_menu)
             && let Some(((_, None), p)) = trip.nav_at
             && p == at
@@ -4263,10 +4271,14 @@ impl Brain {
                 if !trip.seen.contains(&(tab, kind)) {
                     trip.seen.push((tab, kind));
                 }
-                self.craft_locked.retain(|&(v, t)| {
-                    v != (tab, kind) && now.saturating_duration_since(t) < CRAFT_LOCKED_FOR
-                });
-                self.craft_locked.push(((tab, kind), now));
+                let locked = !self.craft_shown.contains(&(tab, kind)) && {
+                    let i = self.craft_locked.iter().position(|l| l.0 == (tab, kind));
+                    let looks = i.map_or(0, |i| self.craft_locked.swap_remove(i).1) + 1;
+                    self.craft_locked.push(((tab, kind), looks, now));
+                    looks >= CRAFT_LOCKED_LOOKS
+                };
+                // (Not locked: one the trip couldn't get to.)
+                trip.skipped |= !locked;
             } else if !again {
                 trip.nav_missed.push((tab, kind));
             }
@@ -7216,8 +7228,11 @@ impl Brain {
                 .map(|k| (t, k))
         });
         // A kind that reads as selected is no guess.
-        if view.is_some() && r.craft_kind.is_some() {
+        if let Some(v) = view.filter(|_| r.craft_kind.is_some()) {
             (trip.view, trip.guessed) = (view, false);
+            if !self.craft_shown.contains(&v) {
+                self.craft_shown.push(v);
+            }
         }
         // Got to that category and kind: clicks to get there start over.
         if let Some(t) = tab {
@@ -7226,7 +7241,7 @@ impl Brain {
         // What it shows craftable replaces what was known of it (the recipes still there keep
         // their place in the list, which settles ties).
         if let Some((t, k)) = view {
-            self.craft_locked.retain(|&(v, _)| v != (t, k));
+            self.craft_locked.retain(|l| l.0 != (t, k));
             trip.tries.retain(|(key, _)| *key != (t, Some(k)));
             if !trip.tabs_seen.contains(&t) {
                 trip.tabs_seen.push(t);
@@ -7269,16 +7284,21 @@ impl Brain {
             if trip.surveying {
                 // Next, a kind of the category showing not seen yet (also if which one is
                 // selected doesn't read), else a category not looked in yet. A view counts as
-                // seen once it shows (not for a click toward it that was held back).
+                // seen once it shows (not for a click toward it that was held back). One that
+                // ignored a tap comes after the others, from another view.
                 let here = tab.filter(|t| CRAFT_SURVEY_TABS.contains(t));
                 let kind = here.and_then(|t| {
                     let unseen = |k: &usize| {
                         !trip.seen.contains(&(t, *k))
-                            && !self.craft_locked.iter().any(|&(v, at)| {
-                                v == (t, *k) && now.saturating_duration_since(at) < CRAFT_LOCKED_FOR
+                            && !self.craft_locked.iter().any(|&(v, looks, at)| {
+                                v == (t, *k)
+                                    && looks >= CRAFT_LOCKED_LOOKS
+                                    && now.saturating_duration_since(at) < CRAFT_LOCKED_FOR
                             })
                     };
-                    let k = (0..r.craft_kinds.len()).find(unseen)?;
+                    let k = (0..r.craft_kinds.len())
+                        .filter(unseen)
+                        .min_by_key(|&k| (trip.nav_missed.contains(&(t, k)), k))?;
                     Some((r.craft_kinds[k], (t, k)))
                 });
                 if let Some((at, v)) = kind {
@@ -11447,6 +11467,9 @@ pub mod vision {
     /// How far round a portrait's centre its circle is sampled (see [`card_locked`]).
     const CARD_RING: f32 = 24.0;
     const CARD_BG_UP: u32 = 133;
+    /// ...and another, between its name and its needs: a green badge counting the crafts of the
+    /// item under way covers the first.
+    const CARD_BG_LOW_UP: u32 = 98;
     const CARD_NEEDS_UP: (u32, u32) = (87, 70);
     const CARD_TOP_UP: u32 = 171;
     const CARD_BOTTOM_UP: u32 = 51;
@@ -11577,6 +11600,13 @@ pub mod vision {
         let purple = (70..115).contains(&r) && (35..62).contains(&g) && (55..85).contains(&b);
         let yellow = r > 230 && (150..225).contains(&g) && b < 120;
         purple || yellow
+    }
+
+    /// The badge on a card counting the crafts of it under way: dark green, filling up with a
+    /// bright one.
+    fn is_badge_green([r, g, b]: [u8; 3]) -> bool {
+        let (r, g, b) = (r as i32, g as i32, b as i32);
+        g > 90 && g > r + 40 && g > b + 25
     }
 
     /// Requirement text the game prints in red: not enough of it.
@@ -11787,11 +11817,24 @@ pub mod vision {
         for i in 0..9 {
             let cx = (CARD_X0 + CARD_PITCH * i as f32) as u32;
             let x0 = cx - CARD_HALF_W + 3;
-            // A card here at all: its background shows left of the portrait.
-            let bg = (0..6)
-                .filter(|d| is_card_bg(img.get(x0 + d, up(CARD_BG_UP))))
-                .count();
-            if bg < 4 {
+            // A card here at all: its background shows left of the portrait. Or the badge of an
+            // item being crafted does, on a card like any other. (Live, runs 21 to 25: the
+            // recipe just started went missing, so no second craft of the best one was ever
+            // started once its badge showed, 58 taps were held back for it, and a tier 4 gave
+            // way to a tier 2.)
+            let bg = |u: u32| {
+                (0..6)
+                    .filter(|d| is_card_bg(img.get(x0 + d, up(u))))
+                    .count()
+                    >= 4
+            };
+            let badge = || {
+                (0..12)
+                    .filter(|d| is_badge_green(img.get(x0 + d, up(CARD_BG_UP))))
+                    .count()
+                    >= 4
+            };
+            if !bg(CARD_BG_UP) && !(badge() && bg(CARD_BG_LOW_UP)) {
                 continue;
             }
             let red = (up(CARD_NEEDS_UP.0)..up(CARD_NEEDS_UP.1))
