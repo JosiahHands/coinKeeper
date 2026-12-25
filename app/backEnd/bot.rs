@@ -1861,7 +1861,7 @@ fn counts(intent: Intent) -> bool {
         Intent::Sell
             | Intent::Surcharge
             | Intent::Discount
-            | Intent::ConfirmRefuse
+            | Intent::Refuse
             | Intent::Gift
             | Intent::CollectCraft
             | Intent::StartCraft
@@ -1887,7 +1887,7 @@ fn report(ctl: &Ctl, intent: Intent, why: &str) {
         Intent::Sell => s.customers_served += 1,
         Intent::Surcharge => s.surcharged += 1,
         Intent::Discount => s.discounted += 1,
-        Intent::ConfirmRefuse => s.refused += 1,
+        Intent::Refuse => s.refused += 1,
         Intent::CollectCraft => s.crafts_collected += 1,
         Intent::StartCraft => s.crafts_started += 1,
         Intent::Market => s.market_trips += 1,
@@ -1908,7 +1908,7 @@ fn report(ctl: &Ctl, intent: Intent, why: &str) {
         Intent::Sell => "Sold to a customer".to_string(),
         Intent::Surcharge => "Surcharged a customer".to_string(),
         Intent::Discount => "Gave a customer a discount".to_string(),
-        Intent::ConfirmRefuse => "Turned a customer away".to_string(),
+        Intent::Refuse => "Turned a customer away".to_string(),
         Intent::Gift => "Accepted a customer's gift".to_string(),
         Intent::CollectCraft => "Collected a finished craft".to_string(),
         Intent::StartCraft => "Started a craft".to_string(),
@@ -1924,7 +1924,7 @@ fn report(ctl: &Ctl, intent: Intent, why: &str) {
         Intent::BuySlot => "Bought a market trade slot".to_string(),
         Intent::FillRequest => "Filled a buyer's request on the market".to_string(),
         Intent::Relist => "Put an expired offer up again".to_string(),
-        Intent::Customer | Intent::Navigate | Intent::Read | Intent::Refuse => return,
+        Intent::Customer | Intent::Navigate | Intent::Read | Intent::ConfirmRefuse => return,
         _ => why.to_string(),
     };
     ctl.log(line);
@@ -2780,7 +2780,8 @@ pub enum Intent {
     Sell,
     Surcharge,
     Discount,
-    /// Ask to turn a customer away (the game then asks "Are you sure?").
+    /// Turn a customer away (now and then the game asks "Are you sure?" first). Counts once
+    /// they are gone (see [`Refusal`]).
     Refuse,
     /// Answer that question with Yes.
     ConfirmRefuse,
@@ -2843,6 +2844,7 @@ impl Intent {
                     | Intent::BuySlot
                     | Intent::FillRequest
                     | Intent::Relist
+                    | Intent::Refuse
             )
     }
 
@@ -3719,6 +3721,66 @@ impl Try {
     }
 }
 
+/// Whether the card over the counter changed from `a` to `b` (or came, or went).
+fn card_changed(a: Option<&vision::CardCrop>, b: Option<&vision::CardCrop>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => vision::other_card(a, b),
+        _ => a.is_some() != b.is_some(),
+    }
+}
+
+/// A customer being turned away, until they are seen gone: the shop shows, or the next
+/// customer's dialog in place of theirs. The game reacting to Refuse doesn't say so (it may be
+/// the screen moving), and its warning seldom comes: live, 4 of 162 refusals, while 47 went
+/// straight to the next dialog.
+struct Refusal {
+    /// Their card over the counter (a gift's doesn't read: see [`Reading::sale_card`]).
+    card: Option<vision::CardCrop>,
+    gift: bool,
+    /// The card on the last look, settled or not: another one counts once it holds still.
+    last: Option<vision::CardCrop>,
+    /// It did: the next customer's dialog shows.
+    replaced: bool,
+    /// Refuse was pressed (not held back), and Yes on its warning.
+    sent: bool,
+    confirmed: bool,
+}
+
+impl Refusal {
+    fn new(r: &Reading) -> Self {
+        Self {
+            card: r.sale_card.clone(),
+            gift: r.button(Button::Accept).is_some(),
+            last: r.sale_card.clone(),
+            replaced: false,
+            sent: false,
+            confirmed: false,
+        }
+    }
+
+    /// The dialog on `r` shows another card than theirs (it may still be moving).
+    fn other_card(&self, r: &Reading) -> bool {
+        card_changed(self.card.as_ref(), r.sale_card.as_ref())
+            && (self.card.is_some() == r.sale_card.is_some()
+                || self.gift != r.button(Button::Accept).is_some())
+    }
+
+    /// Every screen read. (Telling two cards apart takes a while: done here, while the next
+    /// dialog still opens and can't be pressed, it holds up no Sell.)
+    fn look(&mut self, r: &Reading) {
+        let last = std::mem::replace(&mut self.last, r.sale_card.clone());
+        self.replaced = self.replaced
+            || (r.selling()
+                && !card_changed(last.as_ref(), r.sale_card.as_ref())
+                && self.other_card(r));
+    }
+
+    /// They are gone.
+    fn over(&self, r: &Reading) -> bool {
+        r.shop || (r.selling() && (self.confirmed || self.replaced))
+    }
+}
+
 fn near(a: (u32, u32), b: (u32, u32)) -> bool {
     a.0.abs_diff(b.0) < 25 && a.1.abs_diff(b.1) < 25
 }
@@ -3744,6 +3806,8 @@ pub struct Brain {
     no_sell_since: Option<Instant>,
     /// When the bot last clicked Refuse (its warning may then be confirmed).
     refuse_asked: Option<Instant>,
+    /// The customer being turned away, until they are gone.
+    refusal: Option<Refusal>,
     /// Where the errand stood before its last click (to retry that step if the click
     /// couldn't be sent).
     errand_undo: Option<usize>,
@@ -3805,7 +3869,7 @@ pub struct Brain {
     /// Spots that only ever open such a popup, left alone for [`BLOCKED_FOR`].
     blocked: Vec<((u32, u32), Instant)>,
     /// The customer whose dialog is open can't be sold to (the game said no to the sale, or
-    /// it keeps not happening): turn them away. Cleared once the shop shows again.
+    /// it keeps not happening): turn them away. Cleared once they are gone.
     unsellable: bool,
     /// Sell or Accept presses the game reacted to since the shop last showed.
     sale_tries: u32,
@@ -4048,6 +4112,7 @@ impl Brain {
             text_since: None,
             no_sell_since: None,
             refuse_asked: None,
+            refusal: None,
             tapped_bubble: None,
             bubble_missed: false,
             not_customers: Vec::new(),
@@ -4396,6 +4461,18 @@ impl Brain {
         {
             *t = now;
         }
+        match self.decided.filter(|d| d.at == at).map(|d| d.intent) {
+            Some(Intent::Refuse) => {
+                if let Some(f) = &mut self.refusal {
+                    f.sent = true;
+                }
+                // (A Sell still waited on didn't take: their dialog closing now is no sale.)
+                self.attempt = None;
+            }
+            // Sold to after all: that Refuse did nothing.
+            Some(i) if i.sale() => self.refusal = None,
+            _ => {}
+        }
         // An errand's next step waits from when this one was sent, not decided on: a click
         // waits out its delay first (up to two seconds), which left the camera half a second
         // to settle on the counter after Go back.
@@ -4539,14 +4616,13 @@ impl Brain {
         if self
             .decided
             .is_some_and(|d| d.at == at && matches!(d.intent, Intent::Sell | Intent::Gift))
+            && self.sale_failed(now)
         {
-            if self.sale_failed(now) {
-                self.give_up(format!(
-                    "Pressed Sell or Accept {} times and nothing happened (the \
+            self.give_up(format!(
+                "Pressed Sell or Accept {} times and nothing happened (the \
                      inventory may be full); turning the customer away",
-                    self.sale_tries
-                ));
-            }
+                self.sale_tries
+            ));
         }
         // Craft pressed, and the menu didn't open: no trip to wait on.
         if self
@@ -4791,6 +4867,9 @@ impl Brain {
             // That customer is leaving; the next one (whose dialog may open straight away,
             // without the shop showing in between) starts afresh.
             self.next_customer();
+            if let Some(f) = &mut self.refusal {
+                f.confirmed = true;
+            }
         }
         // (The tap on it taken, the kind it was for shows: no guess.)
         if d.intent == Intent::Navigate
@@ -4806,7 +4885,8 @@ impl Brain {
         {
             self.recent.retain(|&(p, _)| p != card);
         }
-        if d.intent.finishes() {
+        // (A Refuse is judged by the next customer's dialog: see `Refusal`.)
+        if d.intent.finishes() && d.intent != Intent::Refuse {
             self.attempt = Some(d);
         }
     }
@@ -4828,6 +4908,9 @@ impl Brain {
             && (!r.selling() || a.paid(r))
         {
             a.gone = true;
+        }
+        if let Some(f) = &mut self.refusal {
+            f.look(r);
         }
         // Sell (or Accept) showing on any look, settled or not: the dialog without it is waited
         // on afresh (see `REFUSE_AFTER`, `UNSOLD_FOR`).
@@ -4996,6 +5079,7 @@ impl Brain {
         self.text_since = None;
         self.no_sell_since = None;
         self.refuse_asked = None;
+        self.refusal = None;
         self.tapped_bubble = None;
         self.not_customers.clear();
         self.dead_bubbles.clear();
@@ -5262,6 +5346,15 @@ impl Brain {
     /// gone) means the game said no: the sale or collect didn't happen. Otherwise it counts
     /// once the screen shows something known (for a Sell or Accept: once the dialog is gone).
     fn judge(&mut self, r: &Reading, now: Instant) {
+        if let Some(f) = self.refusal.take_if(|f| f.over(r)) {
+            // (The time the next one's dialog has shown without Sell so far still counts.)
+            let no_sell_since = self.no_sell_since;
+            self.next_customer();
+            self.no_sell_since = no_sell_since;
+            if f.sent {
+                self.finished(Intent::Refuse);
+            }
+        }
         if r.shop {
             // Back in the shop: whoever couldn't be sold to has left.
             self.next_customer();
@@ -5270,12 +5363,7 @@ impl Brain {
         let Some(mut a) = self.attempt.take() else {
             return;
         };
-        if a.since.is_some()
-            && match (&card_last, &r.sale_card) {
-                (Some(x), Some(y)) => vision::other_card(x, y),
-                (x, y) => x.is_some() != y.is_some(),
-            }
-        {
+        if a.since.is_some() && card_changed(card_last.as_ref(), r.sale_card.as_ref()) {
             a.moved = Some(now);
         }
         let since = *a.since.get_or_insert(now);
@@ -5379,16 +5467,20 @@ impl Brain {
             // That request is gone: the card after it moved up into its place, unopened.
             look.opened.retain(|&o| !near(o, card));
         }
-        // Something got done: the bot loop counts clicks towards a restart afresh, and so does
-        // the round under way (else its clicks before would be forgiven from those after).
-        if counts(a.intent)
+        self.market_earned = a.market_gold;
+        self.finished(a.intent);
+    }
+
+    /// Something got done: the bot loop counts clicks towards a restart afresh, and so does
+    /// the round under way (else its clicks before would be forgiven from those after).
+    fn finished(&mut self, intent: Intent) {
+        if counts(intent)
             && let Some(round) = self.round.as_mut()
         {
             round.clicks = 0;
             round.trip = 0;
         }
-        self.market_earned = a.market_gold;
-        self.done.push_back(a.intent);
+        self.done.push_back(intent);
     }
 
     /// Clicking `at` for `intent` would repeat a click that just opened a popup instead of
@@ -5549,6 +5641,10 @@ impl Brain {
         };
         if self.decided.is_some_and(|d| d.intent == Intent::Sell) {
             self.sell_card = r.sale_card.clone();
+        }
+        if self.decided.is_some_and(|d| d.intent == Intent::Refuse) {
+            // (Pressed again: still the same customer, or `judge` would have seen them go.)
+            self.refusal.get_or_insert_with(|| Refusal::new(r));
         }
         action
     }
@@ -7353,10 +7449,32 @@ impl Brain {
 
     /// Choose how to sell to the customer in the open sell dialog.
     fn serve(&mut self, r: &Reading, now: Instant) -> Action {
+        // Sell (or Accept) was just pressed and the game reacted (coins fly): let the dialog
+        // close rather than press again. Only if it's still there, its card holding still, after
+        // [`SALE_RETRY_AFTER`] (or after [`OUTCOME_WAIT`] in any case) is that a press that
+        // didn't work. (Also after the last Sell allowed: live, that one sold too, and the next
+        // customer's dialog may already be in its place.)
+        if self.attempt.is_some_and(|a| {
+            let within = |t: Option<Instant>, d| t.is_none_or(|t| now.duration_since(t) < d);
+            matches!(a.intent, Intent::Sell | Intent::Gift)
+                && within(a.since, OUTCOME_WAIT)
+                && within(a.moved.or(a.since), SALE_RETRY_AFTER)
+        }) {
+            self.no_sell_since = None;
+            return Action::Wait("Waiting for the sale to go through".into());
+        }
         // The game won't make this sale (it said no with a popup, whose Market, Craft or
         // Unlock buttons are never pressed), or Sell keeps not working: turn them away
         // rather than press Sell forever.
         if self.unsellable {
+            // Refused, and another card shows, still moving: most likely the next customer's.
+            if self.refusal.as_ref().is_some_and(|f| f.other_card(r))
+                && self
+                    .refuse_asked
+                    .is_some_and(|t| now.duration_since(t) < OUTCOME_WAIT)
+            {
+                return Action::Wait("Waiting for the next customer's dialog".into());
+            }
             self.no_sell_since = None;
             return match r.button(Button::Refuse) {
                 Some(at) if !self.cooling(at, now) => {
@@ -7369,19 +7487,6 @@ impl Brain {
                 }
                 _ => Action::Wait("Waiting to turn away a customer I can't sell to".into()),
             };
-        }
-        // Sell (or Accept) was just pressed and the game reacted (coins fly): let the dialog
-        // close rather than press again. Only if it's still there, its card holding still, after
-        // [`SALE_RETRY_AFTER`] (or after [`OUTCOME_WAIT`] in any case) is that a press that
-        // didn't work.
-        if self.attempt.is_some_and(|a| {
-            let within = |t: Option<Instant>, d| t.is_none_or(|t| now.duration_since(t) < d);
-            matches!(a.intent, Intent::Sell | Intent::Gift)
-                && within(a.since, OUTCOME_WAIT)
-                && within(a.moved.or(a.since), SALE_RETRY_AFTER)
-        }) {
-            self.no_sell_since = None;
-            return Action::Wait("Waiting for the sale to go through".into());
         }
         // A customer bringing a free gift: take it.
         if let Some(at) = r.button(Button::Accept) {
@@ -13374,7 +13479,8 @@ pub mod vision {
         let s = 2 * a.shift.max(b.shift) as u32;
         a.w.abs_diff(b.w) > s
             || a.h.abs_diff(b.h) > s
-            || card_misses(a, b).max(card_misses(b, a)) >= card_miss_limit(a)
+            || card_misses(a, b) >= card_miss_limit(a)
+            || card_misses(b, a) >= card_miss_limit(a)
     }
 
     /// [`other_card`]'s threshold, by the card's size (pixels of one card found nowhere near in
