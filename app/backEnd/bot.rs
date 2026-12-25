@@ -820,6 +820,39 @@ impl BarSlide {
     }
 }
 
+/// Since when the picture as a whole has held still, customers walking about aside (see
+/// [`VIEW_STILL_FOR`]): it hasn't while the camera glides.
+pub struct ViewStill {
+    before: Option<Thumb>,
+    since: Instant,
+}
+
+impl ViewStill {
+    pub fn new(now: Instant) -> Self {
+        Self {
+            before: None,
+            since: now,
+        }
+    }
+
+    /// A look at `now`, which showed `thumb`.
+    pub fn see(&mut self, thumb: &Thumb, now: Instant) {
+        if self
+            .before
+            .as_ref()
+            .is_none_or(|b| thumb.change(b, (0.5, 0.5)).0 > VIEW_MOVING)
+        {
+            self.since = now;
+        }
+        self.before = Some(thumb.clone());
+    }
+
+    /// How long it has held still by `now`.
+    pub fn held(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.since)
+    }
+}
+
 /// The pause before the next look at a screen that hasn't settled (see `UI_SETTLE`).
 const UNSETTLED_LOOK: Duration = Duration::from_millis(3);
 /// Act on a screen whose buttons keep moving after this long anyway.
@@ -921,9 +954,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
     let mut dialog_opened = Instant::now();
     let mut repriced = Repriced::default();
     let mut bar = BarSlide::new(Instant::now());
-    // The picture before, and since when it has held still as a whole (see `VIEW_STILL_FOR`).
-    let mut seen_before: Option<Thumb> = None;
-    let mut view_still_since = Instant::now();
+    let mut view = ViewStill::new(Instant::now());
     let mut moving_since: Option<Instant> = None;
     let mut pending: Option<Pending> = None;
     // How long the last prompt clicks took to be answered (see `react_timeout`).
@@ -1061,13 +1092,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
         // (Straight to the live view, if a picture is due.)
         live.offer(ctl, &frame);
         let thumb = Thumb::new(&frame);
-        if seen_before
-            .as_ref()
-            .is_none_or(|b| thumb.change(b, (0.5, 0.5)).0 > VIEW_MOVING)
-        {
-            view_still_since = seen_at;
-        }
-        seen_before = Some(thumb.clone());
+        view.see(&thumb, seen_at);
         // A Steam purchase window (real money) over the game: never tap anything on it. Close
         // the game at once, whatever the restart limits (Steam's window goes with it). If it
         // keeps coming back, stop closing the game and wait for the player, still touching
@@ -1329,7 +1354,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
         moving_since = None;
 
         // decide
-        brain.view_still(seen_at.saturating_duration_since(view_still_since));
+        brain.view_still(view.held(seen_at));
         let action = brain.decide(&reading, seen_at);
         let notes = brain.take_notes();
         if brain.take_picture() && last_record.is_none_or(|t| t.elapsed() >= RECORD_SCREEN_EVERY) {
@@ -8431,10 +8456,12 @@ pub mod vision {
         /// The integral images of the sum and the squared sum, built when an unmasked template
         /// first needs them.
         integrals: std::sync::OnceLock<(Vec<f64>, Vec<f64>)>,
+        /// What it is searched with.
+        simd: Simd,
     }
 
     impl Plane {
-        fn from_image(img: &Image, gray: bool) -> Self {
+        fn from_image(img: &Image, gray: bool, simd: Simd) -> Self {
             let ch: Vec<Vec<f32>> = if gray {
                 vec![img.px.iter().map(|&p| luma(p) as f32 - 128.0).collect()]
             } else {
@@ -8442,13 +8469,13 @@ pub mod vision {
                     .map(|c| img.px.iter().map(|p| p[c] as f32 - 128.0).collect())
                     .collect()
             };
-            Self::from_channels(img.w as usize, img.h as usize, ch)
+            Self::from_channels(img.w as usize, img.h as usize, ch, simd)
         }
 
         /// `img` at half its size (what [`Self::half`] of its own plane would be, without
         /// making that one: most of the time the planes took went into it, and it is only ever
         /// looked at in small pieces, see [`Canvas::scores`]).
-        fn from_image_half(img: &Image, gray: bool) -> Self {
+        fn from_image_half(img: &Image, gray: bool, simd: Simd) -> Self {
             let (sw, w, h) = (img.w as usize, img.w as usize / 2, img.h as usize / 2);
             let mut ch = vec![vec![0f32; w * h]; if gray { 1 } else { 3 }];
             // Four pixels' values, less 128 each, over four.
@@ -8463,14 +8490,15 @@ pub mod vision {
                     }
                 }
             }
-            Self::from_channels(w, h, ch)
+            Self::from_channels(w, h, ch, simd)
         }
 
-        fn from_channels(w: usize, h: usize, ch: Vec<Vec<f32>>) -> Self {
+        fn from_channels(w: usize, h: usize, ch: Vec<Vec<f32>>, simd: Simd) -> Self {
             Self {
                 w,
                 h,
                 ch,
+                simd,
                 sq: std::sync::OnceLock::new(),
                 whole: std::sync::OnceLock::new(),
                 integrals: std::sync::OnceLock::new(),
@@ -8538,7 +8566,7 @@ pub mod vision {
                     out
                 })
                 .collect();
-            Self::from_channels(w, h, ch)
+            Self::from_channels(w, h, ch, self.simd)
         }
 
         /// ZNCC of `t` with its top-left at every position in `at` (which must keep the
@@ -8558,6 +8586,7 @@ pub mod vision {
                         .all(|p| p.0 < self.ch.len() && (!t.masked || p.0 < sq.len()))
             );
             let k = Kernel {
+                simd: self.simd,
                 ch: &self.ch,
                 sq,
                 pts: &t.pts,
@@ -8583,8 +8612,8 @@ pub mod vision {
             let Sums {
                 num: mut out, s, q, ..
             } = sums;
-            match simd() {
-                // SAFETY: this CPU has AVX2.
+            match self.simd {
+                // SAFETY: this CPU has AVX2 (see [`Simd`]).
                 #[cfg(target_arch = "x86_64")]
                 Simd::Avx2 => unsafe { self.finish_avx2(t, at, &mut out, &s, &q) },
                 _ => self.finish(t, at, &mut out, &s, &q),
@@ -8694,15 +8723,29 @@ pub mod vision {
         }
     }
 
-    /// The vector instructions the template sums are run with.
-    #[derive(Clone, Copy, PartialEq, Eq)]
+    /// The vector instructions the template sums are run with. Only ever one this CPU has: they
+    /// come from [`simd`] and [`simd_ways`] alone.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Simd {
         #[cfg(target_arch = "x86_64")]
         Avx2,
         #[cfg(target_arch = "x86_64")]
         Sse2,
-        #[cfg(not(target_arch = "x86_64"))]
+        /// None in particular: the only one off x86, and there only compared with the others.
         Plain,
+    }
+
+    /// Every one of [`Simd`] this CPU has, the one searches use first.
+    fn simd_ways() -> Vec<Simd> {
+        let mut ways = vec![simd()];
+        #[cfg(target_arch = "x86_64")]
+        if simd() != Simd::Sse2 {
+            ways.push(Simd::Sse2);
+        }
+        if simd() != Simd::Plain {
+            ways.push(Simd::Plain);
+        }
+        ways
     }
 
     /// The widest of [`Simd`] this CPU has (found once). Every one computes the same sums.
@@ -8726,6 +8769,7 @@ pub mod vision {
 
     /// A template's points over a plane's channels: the sums ZNCC needs at each position.
     struct Kernel<'a> {
+        simd: Simd,
         ch: &'a [Vec<f32>],
         /// The channels' squares (masked templates only).
         sq: &'a [Vec<f32>],
@@ -8852,7 +8896,7 @@ pub mod vision {
             macro_rules! blocks {
                 ($f:ident, $n:expr) => {
                     self.sum_with(at, masked, out, $n, |r, v, m, at, i, take, out| {
-                        // SAFETY: `simd` found the instructions on this CPU.
+                        // SAFETY: this CPU has the instructions (see [`Simd`]).
                         unsafe {
                             match (r, v, m) {
                                 (2, 4, false) => $f::<2, 4, false>(self, at, i, take, out),
@@ -8868,12 +8912,11 @@ pub mod vision {
                     })
                 };
             }
-            match simd() {
+            match self.simd {
                 #[cfg(target_arch = "x86_64")]
                 Simd::Avx2 => blocks!(sum_avx2, 8),
                 #[cfg(target_arch = "x86_64")]
                 Simd::Sse2 => blocks!(sum_sse2, 4),
-                #[cfg(not(target_arch = "x86_64"))]
                 Simd::Plain => self.sum_plain(at, masked, out),
             }
         }
@@ -8924,7 +8967,6 @@ pub mod vision {
         }
 
         /// [`Self::sum_all`] a position at a time, in the same blocks as the vector paths.
-        #[cfg(not(target_arch = "x86_64"))]
         fn sum_plain(&self, at: Rect, masked: bool, out: &mut Sums) {
             self.sum_with(at, masked, out, 1, |r, _, m, at, i, take, out| {
                 for row in 0..r {
@@ -9107,8 +9149,9 @@ pub mod vision {
             assert!(rows <= ROUGH_ROWS && out.len() >= rows * cols);
             for x in (0..cols).step_by(ROUGH_COLS) {
                 let mut block = [[0i32; ROUGH_COLS]; ROUGH_ROWS];
-                match simd() {
-                    // SAFETY: this CPU has AVX2, and the block is inside every channel (above).
+                match self.p.simd {
+                    // SAFETY: this CPU has AVX2 (see [`Simd`]), and the block is inside every
+                    // channel (above).
                     #[cfg(target_arch = "x86_64")]
                     Simd::Avx2 => unsafe {
                         if rows == ROUGH_ROWS {
@@ -9187,8 +9230,8 @@ pub mod vision {
         /// Which positions of a row, the first at `from` (in a channel), may score the floor,
         /// from their rough sums.
         fn may_reach(&self, from: usize, sums: &[i32], may: &mut [bool]) {
-            match simd() {
-                // SAFETY: this CPU has AVX2.
+            match self.p.simd {
+                // SAFETY: this CPU has AVX2 (see [`Simd`]).
                 #[cfg(target_arch = "x86_64")]
                 Simd::Avx2 => unsafe { self.may_reach_avx2(from, sums, may) },
                 _ => self.may_reach_plain(from, sums, may),
@@ -9401,6 +9444,8 @@ pub mod vision {
         /// The pyramid's levels above the full size (see [`Canvas::scores`] for that one).
         color: [std::sync::OnceLock<Plane>; LEVELS - 1],
         gray: [std::sync::OnceLock<Plane>; LEVELS - 1],
+        /// What it is searched with.
+        simd: Simd,
     }
 
     impl Canvas {
@@ -9412,6 +9457,16 @@ pub mod vision {
         /// Prepare a frame from a game whose HUD is drawn `hud` times the usual size.
         pub fn with_hud(orig: Image, hud: f32) -> Self {
             Self::with_hud_of(std::sync::Arc::new(orig), hud)
+        }
+
+        /// [`Canvas::with_hud`] once for each way this CPU can search it (the vector
+        /// instructions used, by name), the bot's own first: all must find the same.
+        pub fn each_way(orig: &Image, hud: f32) -> Vec<(String, Self)> {
+            let way = |simd| {
+                let c = Self::with_hud(orig.clone(), hud);
+                (format!("{simd:?}"), Self { simd, ..c })
+            };
+            simd_ways().into_iter().map(way).collect()
         }
 
         /// [`Canvas::with_hud`] of a frame shared with another canvas.
@@ -9432,6 +9487,7 @@ pub mod vision {
                 hud,
                 color: Default::default(),
                 gray: Default::default(),
+                simd: simd(),
             }
         }
 
@@ -9466,6 +9522,7 @@ pub mod vision {
                 hud: 1.0,
                 color: Default::default(),
                 gray: Default::default(),
+                simd: simd(),
             }
         }
 
@@ -9496,7 +9553,7 @@ pub mod vision {
         fn plane(&self, gray: bool, level: usize) -> &Plane {
             let set = if gray { &self.gray } else { &self.color };
             set[level - 1].get_or_init(|| match level {
-                1 => Plane::from_image_half(&self.work, gray),
+                1 => Plane::from_image_half(&self.work, gray, self.simd),
                 l => self.plane(gray, l - 1).half(),
             })
         }
@@ -9541,8 +9598,8 @@ pub mod vision {
             piece.h += 1 << level;
             piece.px.resize((piece.w * piece.h) as usize, [0; 3]);
             let mut plane = match level {
-                0 => Plane::from_image(&piece, t.gray),
-                _ => Plane::from_image_half(&piece, t.gray),
+                0 => Plane::from_image(&piece, t.gray, self.simd),
+                _ => Plane::from_image_half(&piece, t.gray, self.simd),
             };
             for _ in 1..level {
                 plane = plane.half();
@@ -9593,18 +9650,22 @@ pub mod vision {
 
         /// Best match of `t` with its top-left inside `area` (full resolution, exhaustive).
         pub fn best_in(&self, t: &Template, area: Rect) -> Option<Match> {
+            let (a, scores) = self.scores_in(t, area, EVERY_SCORE)?;
+            best_of(&scores, a).map(|(x, y, score)| Match {
+                rect: Rect::new(x, y, t.w, t.h),
+                score,
+            })
+        }
+
+        /// The score of `t` with its top-left at every position inside `area` (full resolution)
+        /// it fits at, row by row; one under `floor` may read -1 instead.
+        pub fn scores_in(&self, t: &Template, area: Rect, floor: f32) -> Option<(Rect, Vec<f32>)> {
             let (w, h) = self.size();
             if t.w > w || t.h > h {
                 return None;
             }
             let a = area.clamp(w - t.w + 1, h - t.h + 1);
-            if a.w == 0 || a.h == 0 {
-                return None;
-            }
-            best_of(&self.scores(t, 0, a, EVERY_SCORE), a).map(|(x, y, score)| Match {
-                rect: Rect::new(x, y, t.w, t.h),
-                score,
-            })
+            (a.w > 0 && a.h > 0).then(|| (a, self.scores(t, 0, a, floor)))
         }
 
         /// Is `t` at its usual place (top-left `at`, allowing `slack` pixels of drift)?
@@ -11336,7 +11397,10 @@ pub mod vision {
             }
             if c.hud != 1.0 && (wanted(Search::Floor) || wanted(Search::Marks)) {
                 jobs.push(Box::new(|| {
-                    let world = Canvas::with_hud_of(c.orig.clone(), 1.0);
+                    let world = Canvas {
+                        simd: c.simd,
+                        ..Canvas::with_hud_of(c.orig.clone(), 1.0)
+                    };
                     world.plane(true, LEVELS - 1);
                     let _ = world_canvas.set(world);
                 }));

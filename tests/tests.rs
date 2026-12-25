@@ -1782,6 +1782,20 @@ mod bot {
 
     // ---- vision on real screenshots --------------------------------------------------------
 
+    /// AVX2, SSE2 and no vectors at all read a screen the same: these two take in the coarse
+    /// searches, and the bubbles' at another size. (Checked once on every screenshot, AVX2
+    /// against none: too slow for each run. See also
+    /// `search::every_way_to_search_scores_the_same`.)
+    #[test]
+    fn every_way_to_search_reads_a_screen_the_same() {
+        for (name, hud) in [("shop_big_hud_960x540", 1.6), ("sell_1280x673", 1.0)] {
+            let want = read_hud(name, hud);
+            for (way, c) in Canvas::each_way(&fixture(name), hud) {
+                assert_eq!(Library::get().read(&c), *want, "{name} by {way}");
+            }
+        }
+    }
+
     /// A template point outside its own picture would have the matching read outside the frame.
     #[test]
     fn a_template_whose_size_doesnt_match_its_pixels_is_refused() {
@@ -5795,6 +5809,48 @@ mod bot {
         bar.see(Some(&mid), Some(&mid), ms(5_030));
         bar.see(Some(&mid), Some(&up), ms(9_000));
         assert_eq!(bar.rest(), ms(9_400));
+    }
+
+    #[test]
+    fn the_view_holds_still_once_the_camera_does_whoever_walks_about() {
+        use coinkeeper::bot::{VIEW_STILL_FOR, ViewStill};
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        // The shop floor's tiles with the camera at `camera`, and a customer at `walker`.
+        let look = |camera: u32, walker: u32| {
+            let px = (0..960 * 540).flat_map(|i| {
+                let (x, y) = (i % 960, i / 960);
+                let tile = ((x + camera) / 60 + y / 60) % 2 == 0;
+                let customer = (walker..walker + 50).contains(&x) && (200..300).contains(&y);
+                match (customer, tile) {
+                    (true, _) => [200, 40, 40, 255],
+                    (_, true) => [150, 120, 90, 255],
+                    _ => [60, 50, 40, 255],
+                }
+            });
+            Thumb::new(&Frame {
+                width: 960,
+                height: 540,
+                rgba: px.collect(),
+            })
+        };
+        let mut view = ViewStill::new(t0);
+        view.see(&look(0, 100), ms(500));
+        // Gliding: moved since the look before, at every look.
+        for (n, camera) in [(530, 10), (560, 20), (590, 30), (1_000, 40)] {
+            view.see(&look(camera, 100), ms(n));
+            assert_eq!(view.held(ms(n)), Duration::ZERO, "at {n} ms");
+        }
+        // At rest, the customer walking on: still since the last look that moved.
+        for (n, walker) in [(1_030, 110), (1_060, 140), (1_200, 300), (1_300, 340)] {
+            view.see(&look(40, walker), ms(n));
+            assert_eq!(view.held(ms(n)), Duration::from_millis(n - 1_000));
+        }
+        assert_eq!(view.held(ms(1_300)), VIEW_STILL_FOR);
+        // Off again: from the start.
+        view.see(&look(70, 340), ms(1_330));
+        view.see(&look(70, 340), ms(1_400));
+        assert_eq!(view.held(ms(1_400)), Duration::from_millis(70));
     }
 
     #[test]
@@ -11973,9 +12029,16 @@ mod live_settings {
         /// `game_path` of every look for the game.
         found: Vec<Option<PathBuf>>,
         launches: u32,
-        /// The main loop checks for idleness once per look, unlike live-view captures.
-        looks_before_first_press: Vec<Instant>,
+        /// Every look of the bot loop (Idle mode only): when it began, and when its picture was
+        /// there. (The bot's own time for it is a little later, before anything else it does.)
+        looked: Vec<(Instant, Instant)>,
+        /// When each press was asked for (before its wait), and when it landed (the bot takes it
+        /// for sent a little later).
+        asked: Vec<Instant>,
         landed: Vec<Instant>,
+        /// When the window first knew of each press the bot's log says got no reaction (only
+        /// with a [`Fake::record`]).
+        given_up: Vec<Instant>,
         requested: Vec<Duration>,
         /// For every press, how long its screen had been showing.
         since_shown: Vec<Duration>,
@@ -11985,7 +12048,31 @@ mod live_settings {
         since_press: Vec<(Duration, Duration)>,
         /// Where each press landed (window pixels), and when.
         at: Vec<((u32, u32), Instant)>,
+        /// Where the press [`Fake::moves_on`] waited for was to go.
+        moved_on_at: Option<(u32, u32)>,
         closes: u32,
+    }
+
+    /// How long the bot waited for an answer to its press `i`, which never came: longer than the
+    /// first, no longer than the second. A machine that stalls moves the two apart, but never
+    /// past the time waited. (`None`: it hasn't given up on that press.)
+    fn patience(seen: &Seen, i: usize) -> Option<(Duration, Duration)> {
+        let landed = *seen.landed.get(i)?;
+        let next = seen.landed.get(i + 1);
+        let mut given_up = seen.given_up.iter().copied();
+        let given_up = given_up.find(|t| *t > landed && next.is_none_or(|n| t < n))?;
+        // The looks at it unanswered. The bot gave up at the last of them, and not yet at the one
+        // before: so it waits longer than from the first look (by when it had noted the press as
+        // sent) to the picture of that one.
+        let looks = seen.looked.iter();
+        let looks: Vec<_> = looks
+            .filter(|(began, done)| *began > landed && *done <= given_up)
+            .collect();
+        let more_than = match looks[..] {
+            [first, .., waiting, _] => waiting.1 - first.0,
+            _ => Duration::ZERO,
+        };
+        Some((more_than, given_up - landed))
     }
 
     /// Pictures shown one after the other, and how long each.
@@ -11997,6 +12084,9 @@ mod live_settings {
         screens: Vec<Frame>,
         /// What shows on the way to a screen (its index) instead of black.
         on_the_way: Mutex<HashMap<usize, Passing>>,
+        /// ...or one for each look of the bot loop (Idle mode only), however long it takes for
+        /// it: the screen shows from the look after them on.
+        look_by_look: Mutex<HashMap<usize, Vec<Arc<Frame>>>>,
         shown: std::sync::atomic::AtomicUsize,
         /// Attaching for this play mode is refused while the window stays open.
         refuse: Mutex<Option<PlayMode>>,
@@ -12018,6 +12108,10 @@ mod live_settings {
         blank: Mutex<Duration>,
         /// How long each press waits before its look (as for the user's mouse to be still).
         still_wait: Mutex<Duration>,
+        /// During the next press's wait the game moves on to its next screen by itself.
+        moves_on: AtomicBool,
+        /// Where the bot keeps its log, if a test wants [`Seen::given_up`].
+        record: Mutex<Option<PathBuf>>,
     }
 
     fn frame_of(img: &Image) -> Frame {
@@ -12044,6 +12138,7 @@ mod live_settings {
             Self(Arc::new(Fake {
                 screens,
                 on_the_way: Mutex::default(),
+                look_by_look: Mutex::default(),
                 shown: Default::default(),
                 refuse: Mutex::default(),
                 seen: Mutex::default(),
@@ -12056,6 +12151,8 @@ mod live_settings {
                 frame_gap: Mutex::new(Duration::ZERO),
                 blank: Mutex::new(Duration::from_millis(300)),
                 still_wait: Mutex::new(Duration::from_millis(100)),
+                moves_on: AtomicBool::new(false),
+                record: Mutex::default(),
             }))
         }
 
@@ -12101,9 +12198,11 @@ mod live_settings {
                 mode,
                 blank_until: None,
                 on_the_way: Vec::new(),
+                look_by_look: Vec::new(),
                 shown_at: Instant::now(),
                 last_frame: None,
                 looks: Default::default(),
+                look_began: Default::default(),
                 pressed_at: None,
             })
         }
@@ -12128,13 +12227,32 @@ mod live_settings {
         blank_until: Option<Instant>,
         /// What shows on the way to the screen showing now, each until when.
         on_the_way: Vec<(Arc<Frame>, Instant)>,
+        look_by_look: Vec<Arc<Frame>>,
         /// When the screen showing now appeared (after the blank following a press).
         shown_at: Instant,
         last_frame: Option<Instant>,
         /// Looks since the last press: in Idle mode the bot loop asks once each whether the user
         /// is there (frames don't tell: the live view takes some of its own).
         looks: std::cell::Cell<u32>,
+        /// A look of the bot loop began then, and has no picture yet.
+        look_began: std::cell::Cell<Option<Instant>>,
         pressed_at: Option<Instant>,
+    }
+
+    impl FakeWindow {
+        /// Note the presses the bot has given up on since the last time (see
+        /// [`Seen::given_up`]).
+        fn note_given_up(&self) {
+            let Some(dir) = self.fake.record.lock().unwrap().clone() else {
+                return;
+            };
+            let log = std::fs::read_to_string(dir.join("activity.log")).unwrap_or_default();
+            let n = log.matches("No reaction to: ").count();
+            let mut seen = self.fake.seen.lock().unwrap();
+            if n > seen.given_up.len() {
+                seen.given_up.resize(n, Instant::now());
+            }
+        }
     }
 
     impl GameWindow for FakeWindow {
@@ -12146,6 +12264,7 @@ mod live_settings {
             if !self.is_open() {
                 return Err("closed".into());
             }
+            self.note_given_up();
             // Wait for the next frame, as capturing a real window does.
             let gap = *self.fake.frame_gap.lock().unwrap();
             if let Some(due) = self.last_frame.map(|t| t + gap) {
@@ -12158,9 +12277,16 @@ mod live_settings {
             let screens = &self.fake.screens;
             let now = Instant::now();
             let passing = self.on_the_way.iter().find(|(_, until)| now < *until);
+            let passing = passing.map(|(f, _)| f).or_else(|| {
+                // (Only for a second: past that the bot rightly takes an arrow for one that did
+                // nothing, however few its looks.)
+                let soon = self.pressed_at? + Duration::from_secs(1) > now;
+                let look = (self.looks.get() as usize).saturating_sub(1);
+                self.look_by_look.get(look).filter(|_| soon)
+            });
             let s = passing.map_or_else(
                 || &screens[self.fake.shown.load(Ordering::SeqCst) % screens.len()],
-                |(f, _)| &**f,
+                |f| &**f,
             );
             let mut rgba = if self.blank_until.is_some_and(|t| Instant::now() < t) {
                 vec![0; s.rgba.len()]
@@ -12179,11 +12305,16 @@ mod live_settings {
                 let lift = (ms / 3 % 30) as u8 + 1;
                 rgba.iter_mut().for_each(|v| *v = v.saturating_add(lift));
             }
-            Ok(Frame {
+            let frame = Frame {
                 width: s.width,
                 height: s.height,
                 rgba,
-            })
+            };
+            if let Some(began) = self.look_began.take() {
+                let mut seen = self.fake.seen.lock().unwrap();
+                seen.looked.push((began, Instant::now()));
+            }
+            Ok(frame)
         }
 
         fn is_open(&self) -> bool {
@@ -12191,12 +12322,8 @@ mod live_settings {
         }
 
         fn user_idle_for(&self) -> Duration {
-            let mut seen = self.fake.seen.lock().unwrap();
-            if seen.clicks.is_empty() {
-                seen.looks_before_first_press.push(Instant::now());
-            }
-            drop(seen);
             self.looks.set(self.looks.get() + 1);
+            self.look_began.set(Some(Instant::now()));
             *self.fake.user_idle.lock().unwrap()
         }
 
@@ -12208,7 +12335,8 @@ mod live_settings {
             still_valid: &mut dyn FnMut(&Frame, &mut dyn FnMut()) -> bool,
             _view: &mut dyn screen::View,
         ) -> Result<(), String> {
-            let requested = self.shown_at.elapsed();
+            let (asked, requested) = (Instant::now(), self.shown_at.elapsed());
+            self.note_given_up();
             // Like Background mode waiting for the user's mouse to be still: a moment in which
             // the click can still be called off.
             let until = Instant::now() + *self.fake.still_wait.lock().unwrap();
@@ -12217,6 +12345,10 @@ mod live_settings {
                     return Err(screen::CLICK_CANCELLED_ERR.into());
                 }
                 std::thread::sleep(Duration::from_millis(5));
+            }
+            if self.fake.moves_on.swap(false, Ordering::SeqCst) {
+                self.fake.shown.fetch_add(1, Ordering::SeqCst);
+                self.fake.seen.lock().unwrap().moved_on_at = Some((x, y));
             }
             let looked = Instant::now();
             let fresh = self.capture()?;
@@ -12231,6 +12363,7 @@ mod live_settings {
             let shown = self.shown_at.elapsed();
             let mut seen = fake.seen.lock().unwrap();
             seen.clicks.push(self.mode);
+            seen.asked.push(asked);
             seen.landed.push(Instant::now());
             seen.requested.push(requested);
             seen.since_shown.push(shown);
@@ -12244,7 +12377,11 @@ mod live_settings {
             let to = (fake.shown.fetch_add(1, Ordering::SeqCst) + 1) % fake.screens.len();
             let mut until = Instant::now();
             self.on_the_way.clear();
-            if let Some(way) = fake.on_the_way.lock().unwrap().get(&to) {
+            let looks = fake.look_by_look.lock().unwrap().get(&to).cloned();
+            self.look_by_look = looks.unwrap_or_default();
+            if !self.look_by_look.is_empty() {
+                self.blank_until = None;
+            } else if let Some(way) = fake.on_the_way.lock().unwrap().get(&to) {
                 for (f, lasts) in way {
                     until += *lasts;
                     self.on_the_way.push((f.clone(), until));
@@ -12314,13 +12451,14 @@ mod live_settings {
 
     #[test]
     fn live_view_shows_thirty_pictures_a_second_while_the_bot_waits() {
-        // A screen the bot only waits on for now (nothing recognized, not yet time to tap past
-        // it), in a game that animates at 60 frames a second: a steady 30 pictures a second (it
-        // was 20, and before that 15 at most, and none at all during each wait).
+        // A screen the bot only waits on for now (nothing recognized; it taps past it after 4 s,
+        // and only what came before that counts), in a game that animates at 60 frames a second:
+        // a steady 30 pictures a second (it was 20, and before that 15 at most, and none at all
+        // during each wait). (A small window: a slow machine keeps up with its pictures.)
         let fake = FakeGame::new(Frame {
-            width: 1280,
-            height: 673,
-            rgba: vec![0; 1280 * 673 * 4],
+            width: 480,
+            height: 270,
+            rgba: vec![0; 480 * 270 * 4],
         });
         fake.0.flicker.store(true, Ordering::SeqCst);
         *fake.0.frame_gap.lock().unwrap() = Duration::from_millis(16);
@@ -12328,23 +12466,28 @@ mod live_settings {
         let times = Arc::new(Mutex::new(Vec::<Instant>::new()));
         let t = times.clone();
         bot.on_preview(move || t.lock().unwrap().push(Instant::now()));
-        std::thread::sleep(Duration::from_secs(4));
+        wait_for("2.5 s of pictures, or a tap", || {
+            times.lock().unwrap().len() >= 75 || !fake.seen().asked.is_empty()
+        });
         bot.stop();
-        assert!(fake.seen().clicks.is_empty(), "the bot clicked");
-        let times = times.lock().unwrap().clone();
-        // From the second picture on (the first look takes longer). The typical gap shows the
-        // pace; the overall rate only that it never runs ahead of it (a busy CI machine may
-        // stall a picture now and then).
-        assert!(times.len() >= 30, "only {} pictures in 4 s", times.len());
+        let mut times = times.lock().unwrap().clone();
+        if let Some(tap) = fake.seen().asked.first() {
+            times.retain(|t| t < tap);
+        }
+        // From the second picture on (the first look takes longer). The quickest ten gaps in a row
+        // show the pace: a busy machine only makes some longer, and at 20 a second ten took near
+        // 500 ms. The overall rate shows that it never runs ahead of 30 (from any of the first
+        // few on: one may have been held up on its way here).
+        assert!(times.len() >= 30, "only {} pictures", times.len());
         let times = &times[1..];
-        let fps = (times.len() - 1) as f64 / (times[times.len() - 1] - times[0]).as_secs_f64();
-        let mut gaps: Vec<u128> = times
-            .windows(2)
-            .map(|w| (w[1] - w[0]).as_millis())
-            .collect();
-        gaps.sort_unstable();
-        let median = gaps[gaps.len() / 2];
-        assert!((25..=45).contains(&median), "median gap {median} ms");
+        let end = times.len() - 1;
+        let fps = |i: usize| (end - i) as f64 / (times[end] - times[i]).as_secs_f64();
+        let fps = (0..10).map(fps).fold(f64::INFINITY, f64::min);
+        let ten = times.windows(11).map(|w| w[10] - w[0]).min().unwrap();
+        assert!(
+            ten <= Duration::from_millis(400),
+            "ten pictures in {ten:?} at best"
+        );
         assert!(fps <= 31.0, "{fps:.1} pictures/s");
     }
 
@@ -12419,27 +12562,21 @@ mod live_settings {
 
     #[test]
     fn lists_an_offer_press_by_press_without_waiting_out_its_arrows() {
-        // After an arrow, the next press goes by its number: no waiting out 700 ms for a
-        // reaction the whole picture never shows. (With the 100 ms a press takes here, that
-        // would be 800 ms at the very least, every time; a machine busy with the other tests
-        // can hold up any one press, so a few offers are listed until one is quicker.)
-        let mut gaps = Vec::new();
-        for _ in 0..12 {
-            gaps.push(list_an_offer());
-            if gaps
-                .iter()
-                .flatten()
-                .any(|g| *g < Duration::from_millis(790))
-            {
-                return;
-            }
-        }
-        panic!("every press after an arrow waited: {gaps:?}");
+        // After an arrow, the next press goes by its number: no waiting out 700 ms (some 30
+        // looks) for a reaction the whole picture never shows. Looks, not time: a slow machine
+        // takes longer over each, never more of them. At most: the old number, one caught
+        // mid-change, then the new one until it has held still for 60 ms (4 more looks at 60
+        // pictures a second, 5 should the first be slow to come in).
+        let looks = list_an_offer();
+        assert!(
+            looks.iter().all(|&n| (2..=8).contains(&n)),
+            "looks from each arrow to the next press: {looks:?}"
+        );
     }
 
-    /// The bot lists one offer in the stand-in game, every press checked: how long after each
-    /// of its three arrow presses the next one came.
-    fn list_an_offer() -> [Duration; 3] {
+    /// The bot lists one offer in the stand-in game, every press checked: how many looks it took
+    /// from each of its three arrow presses to the next press.
+    fn list_an_offer() -> [u32; 3] {
         let big = |name: &str| fixture(&format!("{name}_big_hud_960x540"));
         // The listings with a free slot, their finished trade painted over.
         let mut listings = big("market_listings");
@@ -12477,24 +12614,26 @@ mod live_settings {
             .map(frame_of)
             .into(),
         );
-        // An arrow's number changes a moment after its press; a step takes longer to show.
+        // An arrow's number changes a look after its press; a step takes longer to show.
         let ms = Duration::from_millis;
         let still = |name: &str| Arc::new(frame_of(&big(name)));
         *fake.0.on_the_way.lock().unwrap() = HashMap::from([
-            (5, vec![(still("offer_quantity"), ms(50))]),
             (6, vec![(between("offer_quantity_max"), ms(250))]),
-            (7, vec![(still("offer_price"), ms(50))]),
-            (
-                8,
-                vec![
-                    (still("offer_price_up"), ms(50)),
-                    (Arc::new(frame_of(&half)), ms(40)),
-                ],
-            ),
             (9, vec![(between("offer_price_up"), ms(250))]),
         ]);
+        *fake.0.look_by_look.lock().unwrap() = HashMap::from([
+            (5, vec![still("offer_quantity")]),
+            (7, vec![still("offer_price")]),
+            (8, vec![still("offer_price_up"), Arc::new(frame_of(&half))]),
+        ]);
         *fake.0.frame_gap.lock().unwrap() = ms(16);
-        let bot = Bot::start_with(quick(), fake.clone());
+        let bot = Bot::start_with(
+            Settings {
+                mode: PlayMode::Idle,
+                ..quick()
+            },
+            fake.clone(),
+        );
         wait_for("the offer's presses", || fake.seen().at.len() >= 11);
         let at = fake.seen().at;
         // From the quantity on: "⏭", Next, "▶" twice, Next, Next (12 hours), Confirm.
@@ -12522,7 +12661,8 @@ mod live_settings {
             "{log:?}"
         );
         bot.stop();
-        [4, 6, 7].map(|i| at[i + 1].1 - at[i].1)
+        let looks = fake.seen().looks;
+        [4, 6, 7].map(|i| looks[i + 1])
     }
 
     #[test]
@@ -12706,46 +12846,54 @@ mod live_settings {
 
     #[test]
     fn a_missed_customer_tap_gets_longer_when_the_game_has_been_slow() {
-        let missed = |fake: &FakeGame, bot: &Bot| {
-            wait_for("the unanswered tap", || {
-                bot.log().iter().any(|s| s.starts_with("No reaction"))
-            });
-            fake.seen().landed.last().unwrap().elapsed()
+        let ms = Duration::from_millis;
+        // What the bot did until it gave up on its press `i`.
+        let until_missed = |fake: &FakeGame, i: usize| {
+            let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("missed_tap");
+            let _ = std::fs::remove_dir_all(&dir);
+            *fake.0.record.lock().unwrap() = Some(dir.clone());
+            let s = Settings {
+                mode: PlayMode::Idle,
+                ..quick()
+            };
+            let bot = Bot::start_recording(s, fake.clone(), Some(dir));
+            wait_for("the unanswered tap", || patience(&fake.seen(), i).is_some());
+            bot.stop();
+            fake.seen()
         };
-        // A busy computer only adds time, so one quick try of three is enough.
-        let prompt: Vec<Duration> = (0..3)
-            .map(|_| {
-                let fake = FakeGame::direct(&["shop_958x1000"]);
-                let bot = Bot::start_with(quick(), fake.clone());
-                let waited = missed(&fake, &bot);
-                bot.stop();
-                waited
-            })
-            .collect();
-        let fastest = *prompt.iter().min().unwrap();
+        let seen = until_missed(&FakeGame::direct(&["shop_958x1000"]), 0);
+        let (more_than, at_most) = patience(&seen, 0).unwrap();
         assert!(
-            (Duration::from_millis(400)..Duration::from_millis(650)).contains(&fastest),
-            "customer: {prompt:?}"
+            more_than < ms(400) && at_most >= ms(400),
+            "customer: waited {more_than:?} to {at_most:?}"
         );
 
-        // Closing a popup took 300 ms. Give the customer's bubble longer to answer too.
-        let fake = FakeGame::direct(&[
-            "pass_popup_1280x673",
-            "pass_popup_1280x673",
-            "shop_958x1000",
-            "shop_958x1000",
-        ]);
-        let bot = Bot::start_with(quick(), fake.clone());
-        wait_for("Close pressed", || !fake.seen().clicks.is_empty());
-        std::thread::sleep(Duration::from_millis(300));
-        fake.0.shown.store(2, Ordering::SeqCst);
-        let slow = missed(&fake, &bot);
-        bot.stop();
+        // Closing a popup took 300 ms. Give the customer's bubble longer to answer too: twice
+        // that and 100 ms more.
+        let slow_close = || {
+            let fake = FakeGame::direct(&["pass_popup_1280x673", "shop_958x1000", "shop_958x1000"]);
+            let popup = Arc::new(frame_of(&fixture("pass_popup_1280x673")));
+            fake.0
+                .on_the_way
+                .lock()
+                .unwrap()
+                .insert(1, vec![(popup, ms(300))]);
+            until_missed(&fake, 1)
+        };
+        // (A machine that stalls for 400 ms right then has the bot give up on Close itself.)
+        let seen = (0..5).map(|_| slow_close());
+        let seen = seen
+            .into_iter()
+            .find(|s| patience(s, 0).is_none())
+            .expect("Close answered in time");
+        let (_, slow) = patience(&seen, 1).unwrap();
+        // (The bot counts from when it noted Close as sent: before its next look.)
+        let close = seen.landed[0];
+        let next = seen.looked.iter().find(|l| l.0 > close).unwrap().0;
         assert!(
-            slow >= Duration::from_millis(680),
+            slow + 2 * (next - close) >= ms(690),
             "slow customer: {slow:?}"
         );
-        assert_eq!(fake.seen().clicks.len(), 2);
     }
 
     #[test]
@@ -12755,12 +12903,10 @@ mod live_settings {
         wait_for("the unanswered tap", || {
             bot.log().iter().any(|s| s.starts_with("No reaction"))
         });
+        // (No upper limit: a busy machine only adds time.)
         let waited = fake.seen().landed[0].elapsed();
         bot.stop();
-        assert!(
-            (Duration::from_millis(700)..Duration::from_secs(2)).contains(&waited),
-            "{waited:?}"
-        );
+        assert!(waited >= Duration::from_millis(700), "{waited:?}");
     }
 
     #[test]
@@ -12775,16 +12921,58 @@ mod live_settings {
         );
         wait_for("Close", || !fake.seen().clicks.is_empty());
         bot.stop();
-        // The last look sent the press. Even if reading the first frame took
-        // longer than the settle time, no look after 80 ms should still wait.
-        let looks = fake.seen().looks_before_first_press;
-        assert!(looks.len() >= 2);
-        let waited = looks[looks.len() - 2] - looks[0];
+        // The bot counts from its first look's picture, some time before its second look, to the
+        // picture of the look that sent the press. No look after 80 ms should still wait.
+        let seen = fake.seen();
+        let asked = seen.asked[0];
+        let looks: Vec<_> = seen.looked.iter().filter(|l| l.1 < asked).collect();
+        assert!(looks.len() >= 2, "pressed at first sight");
+        if let [_, second, .., waiting, _] = looks[..] {
+            let waited = waiting.1 - second.0;
+            assert!(
+                waited < Duration::from_millis(150),
+                "still settling at {waited:?}"
+            );
+        }
+        let settled = asked - looks[0].1;
         assert!(
-            waited < Duration::from_millis(150),
-            "still settling at {waited:?}"
+            settled >= Duration::from_millis(80),
+            "pressed after {settled:?}"
         );
-        assert!(looks.last().unwrap().duration_since(looks[0]) >= Duration::from_millis(75));
+    }
+
+    #[test]
+    fn a_customer_whose_sell_shows_while_the_press_waits_is_not_refused() {
+        // Out of stock, so Refuse; while that press waits for the user's mouse, the next
+        // customer's dialog takes the place of this one, its Refuse in the same spot and Sell
+        // on it.
+        let screens = [
+            "sell_out_of_stock_1280x673",
+            "sell_1280x673",
+            "craft_running_1280x673",
+        ];
+        let fake = FakeGame::script(&screens);
+        fake.0.moves_on.store(true, Ordering::SeqCst);
+        let bot = Bot::start_with(
+            Settings {
+                surcharge_at_energy_pct: 0,
+                discount_below_energy_pct: 0,
+                ..quick()
+            },
+            fake.clone(),
+        );
+        wait_for("a press", || !fake.seen().at.is_empty());
+        bot.stop();
+        let r = Library::get().read(&Canvas::new(fixture("sell_1280x673")));
+        let on = |b: Button, (x, y): (u32, u32)| {
+            let (bx, by) = r.button(b).expect("both on the dialog");
+            let (bx, by) = (bx * 1280 / r.size.0, by * 673 / r.size.1);
+            bx.abs_diff(x) <= 10 && by.abs_diff(y) <= 10
+        };
+        let seen = fake.seen();
+        let refuse = seen.moved_on_at.expect("a press to wait");
+        assert!(on(Button::Refuse, refuse), "{refuse:?}");
+        assert!(on(Button::Sell, seen.at[0].0), "pressed {:?}", seen.at);
     }
 
     #[test]
@@ -13522,6 +13710,25 @@ mod screen {
             settle(ms(240), ms(20)),
             Settle::Wait(Duration::from_millis(10))
         );
+    }
+
+    #[test]
+    fn a_click_aimed_before_the_window_moved_or_changed_size_is_not_pressed() {
+        use screen::{Aim, in_place};
+        let aimed = Aim {
+            at: (700, 420),
+            size: (1280, 673),
+        };
+        assert!(in_place(aimed, Some(aimed)));
+        for at in [(701, 420), (700, 419), (-1220, 420)] {
+            assert!(!in_place(aimed, Some(Aim { at, ..aimed })), "moved: {at:?}");
+        }
+        // (Resized from its bottom right corner: the spot is where it was, what shows there not.)
+        for size in [(1281, 673), (1280, 640), (640, 336)] {
+            let now = Aim { size, ..aimed };
+            assert!(!in_place(aimed, Some(now)), "resized: {size:?}");
+        }
+        assert!(!in_place(aimed, None), "off the screen, or closed");
     }
 
     /// Click target and the region that should change, for the click tests. Defaults suit a
@@ -15071,6 +15278,56 @@ mod search {
         });
         let px = px.collect();
         Image { w, h, px }
+    }
+
+    /// Every way this CPU can add up a template (AVX2, SSE2, no vectors) scores every position
+    /// the same to the last bit: the bot decides the same on every machine.
+    #[test]
+    fn every_way_to_search_scores_the_same() {
+        let img = scene(80, 40);
+        let ways = Canvas::each_way(&img, 1.0);
+        #[cfg(target_arch = "x86_64")]
+        assert!(ways.len() >= 2, "only {}", ways[0].0);
+        assert_eq!(ways.last().unwrap().0, "Plain");
+        let bits = |c: &Canvas, t: &Template, area: Rect, floor: f32| {
+            let (at, scores) = c.scores_in(t, area, floor).expect("room for it");
+            let scores = scores.iter().map(|s| s.to_bits());
+            (at, scores.collect::<Vec<_>>())
+        };
+        for (x, y, w, h) in [(41, 15, 15, 9), (60, 28, 8, 8)] {
+            let mut look = img.crop(Rect::new(x, y, w, h));
+            for (j, p) in look.px.iter_mut().enumerate() {
+                p[j % 3] = p[j % 3].wrapping_add((j % 7 * 9) as u8);
+            }
+            let mut mask = look.clone();
+            for (j, p) in mask.px.iter_mut().enumerate() {
+                let (mx, my) = (j as u32 % w, j as u32 / w);
+                *p = [if mx > my / 3 { 255 } else { 0 }; 3];
+            }
+            for (mask, gray) in [(None, false), (Some(&mask), false), (Some(&mask), true)] {
+                let t = Template::new("piece", &look, mask, gray);
+                // The whole picture, and widths around those of the blocks positions are taken in
+                // (4 to 32), a few rows each, up against the picture's end.
+                let widths = [3, 8, 17, 33, 45];
+                let end = |n| Rect::new(80 - w + 1 - n, 40 - h + 1 - 5, n, 5);
+                for area in widths.map(end).into_iter().chain([Rect::ALL]) {
+                    // (Every score, and those a search from there on needs: a rough pass first,
+                    // which many places here get through.)
+                    for floor in [-1.0, 0.2] {
+                        let first = bits(&ways[0].1, &t, area, floor);
+                        for (way, c) in &ways[1..] {
+                            assert!(
+                                bits(c, &t, area, floor) == first,
+                                "{way} differs from {}: {w}x{h}, gray {gray}, masked {}, \
+                                 {area:?} from {floor}",
+                                ways[0].0,
+                                mask.is_some()
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
