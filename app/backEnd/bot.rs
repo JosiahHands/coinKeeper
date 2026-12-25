@@ -1656,7 +1656,9 @@ fn press<W: GameWindow>(
                 let left = due.saturating_duration_since(Instant::now());
                 std::thread::sleep(left.min(Duration::from_millis(4)));
             }
-            true
+            // (Asked again: the settings may have changed meanwhile.)
+            held = still_wanted().err();
+            held.is_none()
         }
         Err(why) => {
             held = Some(why);
@@ -2264,6 +2266,9 @@ const COSTLY_HELD: &str = "something priced in gems is at the click spot";
 pub struct Recheck {
     at: (u32, u32),
     size: (u32, u32),
+    /// The window's own size, which the click was aimed by. (Resized to the same shape, it reads
+    /// in the same work space, everything where it was, but the click would land elsewhere.)
+    window: (u32, u32),
     hud: f32,
     /// What vision saw at the spot, and where.
     target: Option<(String, vision::Rect)>,
@@ -2335,6 +2340,7 @@ impl Recheck {
         Self {
             at,
             size,
+            window: (frame.width, frame.height),
             hud,
             target,
             patch: work_crop(frame, size, Self::area(at, RECHECK_HALF)),
@@ -2359,6 +2365,9 @@ impl Recheck {
     /// [`Recheck::check`], calling `meanwhile` every few ms while the fresh frame is read
     /// (tens of ms, on the reading threads): the live view keeps moving.
     pub fn check_while(&self, frame: &Frame, meanwhile: &mut dyn FnMut()) -> Result<(), String> {
+        if (frame.width, frame.height) != self.window {
+            return Err("the window changed size".into());
+        }
         let around = Self::area(self.at, vision::COSTLY_REACH);
         let piece = work_crop(frame, self.size, around);
         let costly = vision::costly_at(&piece, (self.at.0 - around.x, self.at.1 - around.y));
@@ -5674,6 +5683,8 @@ impl Brain {
             if let Some((at, _)) = self.tapped_bubble.take() {
                 self.dead_bubbles.retain(|&(p, _, _)| !same_bubble(p, at));
                 self.bubble_misses.retain(|&(p, _, _)| !same_bubble(p, at));
+                // (Given up on just before its dialog came.)
+                self.not_customers.retain(|&(p, _)| !same_bubble(p, at));
             }
             self.counter_in_view(now);
             return self.serve(r, now);

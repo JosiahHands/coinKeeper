@@ -7563,6 +7563,12 @@ mod bot {
             }
         }
         assert!(check.check(&frame(&gems)).is_err());
+        // The window resized to the same shape reads just the same, but the click was aimed by
+        // its old size.
+        let bigger = img.resize(1280, 720);
+        assert_eq!(work_size(1280, 720), work_size(960, 540));
+        let why = check.check(&frame(&bigger)).unwrap_err();
+        assert!(why.contains("changed size"), "{why}");
 
         // A customer's bubble bobbing a few pixels between deciding and clicking is still that
         // customer; the bubble gone (they walked off, a dialog opened) is not.
@@ -11418,6 +11424,17 @@ missing_requirements_960x540 1.6 |
         let soon = b.decide(&many, third + Duration::from_millis(500));
         assert!(matches!(soon, Action::Wait(_)), "{soon:?}");
         clicked(b.decide(&many, third + Duration::from_millis(700)));
+        // Its dialog coming after all: that was a customer, and the next one there is served.
+        let mut b = real_brain(Settings::default());
+        for n in 0..3 {
+            third = t0 + Duration::from_secs(10 * n);
+            let (tap, _) = clicked(b.decide(&r, third));
+            b.clicked(tap, third);
+            b.no_reaction(tap, third + Duration::from_millis(400));
+        }
+        b.decide(&sell_dialog(Some(50)), third + Duration::from_millis(500));
+        let (tap, why) = clicked(b.decide(&r, third + Duration::from_secs(10)));
+        assert_eq!(tap, at, "{why}");
         // Misses minutes apart (lag now and then) don't add up to a dead bubble either.
         let mut b = real_brain(Settings::default());
         for n in 0..6 {
