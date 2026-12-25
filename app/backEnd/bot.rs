@@ -3662,6 +3662,8 @@ pub struct Brain {
     /// How long the whole picture has held still (the camera not moving: see
     /// [`Brain::view_still`]).
     view_still: Duration,
+    /// ...and it hasn't yet for [`VIEW_STILL_FOR`].
+    view_moving: bool,
     /// The bubble last tapped as a customer, and when; and whether that tap counted as a miss
     /// already (see [`BUBBLE_ANSWER`]).
     tapped_bubble: Option<((u32, u32), Instant)>,
@@ -3949,6 +3951,7 @@ impl Brain {
             bubble_misses: Vec::new(),
             errand_undo: None,
             view_still: Duration::ZERO,
+            view_moving: false,
             unknown_since: None,
             retry_next: None,
             craft_next: None,
@@ -4310,6 +4313,9 @@ impl Brain {
             });
         }
         if self.complete_at.take() == Some(at) {
+            // (Tapping it can take the camera to it, away from the counter. Only once sent:
+            // live, 6 taps held back in 6 minutes each led to a re-centring, 3 s.)
+            self.recenter_soon = true;
             self.complete_taps.push((at, now));
             self.complete_any.push(now);
         }
@@ -4635,6 +4641,7 @@ impl Brain {
     /// [`Step::settle`]).
     pub fn view_still(&mut self, still: Duration) {
         self.view_still = still;
+        self.view_moving = still < VIEW_STILL_FOR;
     }
 
     pub fn observe(&mut self, r: &Reading) {
@@ -5567,11 +5574,12 @@ impl Brain {
         ] {
             if let Some(at) = r.button(b)
                 && !self.cooling(at, now)
-                && (b != Button::FurnitureComplete || !self.complete_wont_fit(at, now))
+                // (Not a tag passing by as the camera glides: live, 11 taps of 11 on one missed
+                // it or were held back.)
+                && (b != Button::FurnitureComplete
+                    || (!self.view_moving && !self.complete_wont_fit(at, now)))
             {
                 if b == Button::FurnitureComplete {
-                    // (Tapping it can take the camera to it, away from the counter.)
-                    self.recenter_soon = true;
                     self.complete_at = Some(at);
                 }
                 return click(at, why, intent);
