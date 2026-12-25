@@ -2085,11 +2085,15 @@ pub mod screen {
         /// [`await_hooks`].
         fn post_hooks(msg: u32) -> Result<u64, String> {
             let id = hook_thread()?;
+            // Numbered and posted in one step (one asker at a time): the thread handles requests
+            // in the order posted, and `await_hooks` takes any later number for an answer too.
+            let one = lock(&HOOKS_DONE.0);
             let want = HOOKS_ASKED.fetch_add(1, Ordering::SeqCst) + 1;
             // SAFETY: posting to our own thread, which has a message queue.
             if let Err(e) = unsafe { PostThreadMessageW(id, msg, WPARAM(want as usize), LPARAM(0)) }
             {
                 // The thread is gone: start a new one next time.
+                drop(one);
                 let mut known = lock(&HOOK_THREAD);
                 if *known == Some(id) {
                     *known = None;
