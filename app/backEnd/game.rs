@@ -1090,6 +1090,9 @@ pub mod screen {
             bot_input_tick: Option<(u32, (i32, i32))>,
             /// Last tick we saw that was the user's, not ours.
             user_input_tick: Cell<u32>,
+            /// How long the game's frame took at the last click (measured between its press and
+            /// its release), so the next click needn't measure it again.
+            click_frame: Option<Duration>,
         }
 
         // SAFETY: `HWND` is stored as an integer; the D3D11 device is free-threaded, the
@@ -1108,6 +1111,7 @@ pub mod screen {
                     last_frame: None,
                     bot_input_tick: None,
                     user_input_tick: Cell::new(last_input_tick()),
+                    click_frame: None,
                 })
             }
 
@@ -1270,11 +1274,6 @@ pub mod screen {
                     );
                 }
                 wait_until_mouse_still(target, guard, || self.capture())?;
-                // The wait can be long: last look before pressing.
-                guard.confirm(|| self.capture())?;
-                // Out of the user's sight: a stand-in shows their cursor where it rests while
-                // the real one is lent (dropped after the loan, so the cursor is back first).
-                let _veil = Veil::put(target);
                 let game = Game(hwnd);
                 // A game that really is the foreground window is told it's active all the same
                 // (measured live: its input can be asleep even then, and the message wakes it),
@@ -1292,30 +1291,63 @@ pub mod screen {
                 // dropped); press and release must be handled in different frames; and the
                 // game reads the cursor in the frame update that follows each message pump.
                 //
-                // Tell the game it's active, then line up with its message pump (once per frame)
-                // and measure the frame: right after the second sync the game has just started
-                // a frame, so the next pump is a full frame away. The cursor is lent shortly
-                // before it, which keeps the loan short.
+                // Tell the game it's active, and line up with its message pump (once per frame)
+                // while the last look before pressing is read (the wait can be long; the look
+                // takes tens of ms, about the frame the activation needs anyway): right after
+                // the sync (the pump that handled the activation) the game has just started a
+                // frame, so the next pump is a full frame away. The cursor is lent shortly
+                // before it, which keeps the loan short. The frame's length comes from the last
+                // click; the first click measures it with a second sync.
+                //
+                // Meanwhile, out of the user's sight: a stand-in shows their cursor where it
+                // rests while the real one is lent (dropped after the loan, so the cursor is back
+                // first). Putting it up waits for the screen (tens of ms), so it goes up during
+                // the look too.
                 game.notify(WM_ACTIVATE, WA_ACTIVE as usize, 0)?;
-                // (Lining up takes two of the game's frames: a picture for the live view first.)
-                guard.show(|| self.capture());
-                let synced = game.next_frame(SLOW_FRAME).and_then(|()| {
-                    let start = Instant::now();
-                    game.next_frame(SLOW_FRAME).map(|()| start.elapsed())
+                let handle = self.hwnd;
+                let (synced, looked, _veil) = std::thread::scope(|s| {
+                    let sync = s.spawn(move || {
+                        Game(HWND(handle as *mut _))
+                            .next_frame(SLOW_FRAME)
+                            .map(|()| Instant::now())
+                    });
+                    let veil = s.spawn(move || Veil::put(target));
+                    let looked = guard.confirm(|| self.capture());
+                    let synced = sync
+                        .join()
+                        .unwrap_or_else(|_| Err("Couldn't line up with Shop Titans.".into()));
+                    (synced, looked, veil.join().ok().flatten())
                 });
-                let frame = match synced {
-                    Ok(f) => f.clamp(Duration::from_millis(8), Duration::from_millis(50)),
+                let lined_up = looked
+                    .and(synced)
+                    .and_then(|pumped| match self.click_frame {
+                        Some(f) => Ok((f, pumped)),
+                        None => {
+                            let start = Instant::now();
+                            game.next_frame(SLOW_FRAME)
+                                .map(|()| (start.elapsed(), Instant::now()))
+                        }
+                    });
+                let (frame, mut pumped) = match lined_up {
+                    Ok((f, at)) => (f.clamp(CLICK_FRAME_MIN, CLICK_FRAME_MAX), at),
                     Err(e) => {
                         deactivate();
                         return Err(e);
                     }
                 };
+                let wait = frame.saturating_sub(Duration::from_millis(5));
+                // A look that took past the next pump: line up again.
+                if pumped.elapsed() >= wait {
+                    if let Err(e) = game.next_frame(SLOW_FRAME) {
+                        deactivate();
+                        return Err(e);
+                    }
+                    pumped = Instant::now();
+                }
                 // A picture for the live view now (taken out of the wait before the loan: the
                 // loan and what comes after it are too short for one).
-                let synced_at = Instant::now();
                 guard.show(|| self.capture());
-                let wait = frame.saturating_sub(Duration::from_millis(5));
-                guard.pause(wait.saturating_sub(synced_at.elapsed()), || self.capture());
+                guard.pause(wait.saturating_sub(pumped.elapsed()), || self.capture());
                 if let Err(e) = guard.cancelled() {
                     deactivate();
                     return Err(e);
@@ -1352,6 +1384,7 @@ pub mod screen {
                     .and_then(|()| game.notify(WM_LBUTTONDOWN, MK_LBUTTON, lp))
                     .and_then(|()| game.next_frame(in_loan))
                     .inspect(|()| guard.pause(frame / 2, || self.capture()));
+                let press_pumped = Instant::now();
                 // Always release, even if something failed after the press was queued.
                 let released = game
                     .notify(WM_LBUTTONUP, 0, lp)
@@ -1366,6 +1399,13 @@ pub mod screen {
                         })
                     })
                     .inspect(|()| guard.pause(frame / 2, || self.capture()));
+                // Press pump to release pump is one frame (both paused the same half frame
+                // after): kept for the next click. A stall forgets it, to be measured afresh.
+                self.click_frame = match (&pressed, &released) {
+                    (Ok(()), Ok(())) => Some(press_pumped.elapsed())
+                        .filter(|f| (CLICK_FRAME_MIN..=CLICK_FRAME_MAX).contains(f)),
+                    _ => None,
+                };
                 drop(loan); // cursor back where the user had it, their input replayed
                 deactivate();
                 pressed.and(released)
@@ -1517,6 +1557,10 @@ pub mod screen {
 
         /// How long to wait for one game frame outside a cursor loan.
         const SLOW_FRAME: Duration = Duration::from_millis(500);
+
+        /// The range a click takes the game's frame to be in.
+        const CLICK_FRAME_MIN: Duration = Duration::from_millis(8);
+        const CLICK_FRAME_MAX: Duration = Duration::from_millis(50);
 
         /// How much longer a loan waits for a game that stalled with the release still queued.
         const STALL_GRACE: Duration = Duration::from_millis(250);
@@ -2078,6 +2122,9 @@ pub mod screen {
             }
         }
 
+        /// How long putting the stand-in up waits for the real cursor to go blank over it.
+        const VEIL_WAIT: Duration = Duration::from_millis(30);
+
         /// Ask the hook thread to put up the stand-in cursor (`WM_VEIL_ON`) or take it down.
         const WM_VEIL_ON: u32 = WM_APP + 3;
         const WM_VEIL_OFF: u32 = WM_APP + 4;
@@ -2481,7 +2528,10 @@ pub mod screen {
                 // Have the system look again at what's under the cursor: our stand-in, which
                 // blanks it (see `veil_proc`).
                 let _ = SetCursorPos(home.x, home.y);
-                let until = Instant::now() + Duration::from_millis(60);
+                // (The answer comes within a few ms; none comes at all while a window of the
+                // system's own, above every app's, is under the cursor: live, v0.5.1, a picker
+                // dimming the screen. Then the click goes ahead without the stand-in.)
+                let until = Instant::now() + VEIL_WAIT;
                 let mut msg = MSG::default();
                 while !lock(&VEIL).blank_seen && Instant::now() < until {
                     for hwnd in [stand_in, spot] {

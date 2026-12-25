@@ -1664,6 +1664,10 @@ mod bot {
         ("buy_full_big_hud_960x540", 63399, 0, 0, 110, 62),
         ("buy_full_big_hud_960x540", 63461, 520, 0, 440, 62),
         ("buy_full_big_hud_960x540", 63523, 243, 54, 477, 450),
+        // The crafting menu (armor, gloves) right after a craft began: "You have begun crafting
+        // Bracers." across its title (live, v0.5.1).
+        ("craft_begun_big_hud_960x540", 63973, 300, 60, 660, 80),
+        ("craft_begun_big_hud_960x540", 64053, 0, 260, 960, 280),
     ];
 
     pub(super) fn fixture(name: &str) -> Image {
@@ -3031,9 +3035,9 @@ mod bot {
             let now = t0 + Duration::from_secs(2 * n);
             let dialog = &queue[n as usize % 3];
             if n > 0 {
-                // (A look at the next customer's dialog before: a card that changed counts once
-                // it shows the same twice running.)
-                let look = b.decide(dialog, now - Duration::from_millis(500));
+                // (A look at the next customer's dialog before, half a second after the last Sell:
+                // a card that changed counts once it shows the same twice running.)
+                let look = b.decide(dialog, now - Duration::from_millis(1500));
                 assert!(matches!(look, Action::Wait(_)), "{n}: {look:?}");
             }
             let (_, intent) = act(&mut b, dialog, now);
@@ -3058,6 +3062,26 @@ mod bot {
         assert_eq!(
             intents,
             [Intent::Sell, Intent::Sell, Intent::Sell, Intent::Refuse]
+        );
+        // A Sell the game reacted to whose dialog then stays just as it was didn't take: it is
+        // pressed again after SALE_RETRY_AFTER (1.2 s), not after the whole OUTCOME_WAIT.
+        let mut b = real_brain(Settings::default());
+        act(&mut b, first, t0);
+        let soon = b.decide(first, t0 + Duration::from_millis(300));
+        assert!(
+            matches!(soon, Action::Wait(ref w) if w.contains("sale")),
+            "{soon:?}"
+        );
+        let again = b.decide(first, t0 + Duration::from_millis(1600));
+        assert!(
+            matches!(
+                again,
+                Action::Click {
+                    intent: Intent::Sell,
+                    ..
+                }
+            ),
+            "{again:?}"
         );
         // A card that changes at every look (still moving) isn't taken for the next customer.
         let mut b = real_brain(Settings::default());
@@ -3971,6 +3995,25 @@ mod bot {
         let mut fewer = a.clone();
         fewer.buttons.pop();
         assert!(!a.same_ui(&fewer));
+        // A finished craft's marker bobbing (or coming and going as it bobs) doesn't count.
+        let mut bobbing = a.clone();
+        bobbing.buttons.push((Button::CollectCraft, (300, 200)));
+        assert!(a.same_ui(&bobbing) && bobbing.same_ui(&a));
+        // The bottom bar sliding in doesn't count either: a click on it waits for it alone.
+        let shop = read("shop_958x1000.png");
+        assert!(
+            shop.buttons.iter().any(|(b, _)| b.on_bar()),
+            "{:?}",
+            shop.buttons
+        );
+        let mut sliding = shop.clone();
+        sliding
+            .buttons
+            .iter_mut()
+            .filter(|(b, _)| b.on_bar())
+            .for_each(|(_, p)| p.1 += 12);
+        assert!(shop.same_ui(&sliding));
+        assert!(!shop.same_bar(&sliding) && shop.same_bar(&shop.clone()));
         // Customers walking about (bubbles moving) don't count.
         let mut walking = read("shop_958x1000.png");
         let still = walking.clone();
@@ -4166,6 +4209,23 @@ mod bot {
             let r = read(name);
             assert!(!r.craft_menu && r.craft_tab.is_none(), "{name}");
         }
+    }
+
+    #[test]
+    fn crafting_menu_reads_under_the_begun_crafting_message() {
+        // For two seconds after each craft begins, its message covers the menu's title: the
+        // menu (and its cards) read all the same, rather than wait for the message to go.
+        let r = big("craft_begun_big_hud_960x540");
+        assert!(r.craft_menu && !r.shop);
+        assert_eq!(r.craft_tab, Some(2));
+        // (The card under way, Bracers, is lit up and bobbing: it doesn't read.)
+        let cards: Vec<_> = r
+            .craft_cards
+            .iter()
+            .map(|k| (k.at.0, k.craftable))
+            .collect();
+        assert_eq!(cards, [(52, false), (258, true)]);
+        assert!(near(r.button(Button::CraftAgain).unwrap(), (258, 194), 4));
     }
 
     /// The crafting menu at the large HUD as the game shows it: the real captures for what they
@@ -6963,6 +7023,10 @@ missing_requirements_960x540 1.6 |
                 "Close@430,76 Relist@363,268",
             ),
             ("offer_relisted_big_hud_960x540 1.6", "Close@430,76"),
+            (
+                "craft_begun_big_hud_960x540 1.6",
+                "Close@574,61 CraftAgain@258,194",
+            ),
         ];
         let mut want: std::collections::BTreeMap<String, String> = V030_BUTTONS
             .lines()

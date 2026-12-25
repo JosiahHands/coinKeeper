@@ -498,7 +498,7 @@ function buildAdvanced() {
         null,
         row('Look at the screen every', 'How often the bot checks the game while waiting for something to happen. Lower reacts faster but uses more CPU.', number('tick_ms', 10, 100, { step: 10, suffix: 'ms' })),
         row('Wait after each click', 'Gives the game time to react before the next look.', number('click_delay_ms', 0, 5000, { step: 5, suffix: 'ms' })),
-        row('Random extra wait, up to', "Added to each click so the timing isn't robotic.", number('click_jitter_ms', 0, 2000, { step: 5, suffix: 'ms' })),
+        row('Random extra wait, up to', "Added to the pause after each click so the timing isn't robotic.", number('click_jitter_ms', 0, 2000, { step: 5, suffix: 'ms' })),
         row('Give the game this long to open', 'After launching Shop Titans, wait this long for its window before giving up.', number('launch_timeout_secs', 15, 900, { suffix: 's' })),
         row(
           'Restart the game if stuck for',
