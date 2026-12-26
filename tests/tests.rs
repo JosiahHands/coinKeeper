@@ -1868,8 +1868,8 @@ mod bot {
         assert!(!r.tutorial_text && r.arrow.is_none() && r.more.is_none());
 
         // Zoomed-out camera: bubbles are about a third of their full size.
+        assert_eq!(bubble_at(&r, (640, 485)).kind, BubbleKind::Medal);
         for (at, yellow) in [
-            ((640, 485), false), // medal
             ((619, 566), false), // knife
             ((770, 565), false), // sword x2
             ((575, 510), true),  // cloth
@@ -1882,6 +1882,88 @@ mod bot {
         }
         assert!(r.bubbles.len() <= 7, "too many bubbles: {:#?}", r.bubbles);
         assert!(r.bubbles.iter().all(|b| b.kind != BubbleKind::Talk));
+    }
+
+    /// The screenshots showing the shopkeeper's medal, and where (work space, usual HUD).
+    const MEDALS: [(&str, (u32, u32)); 6] = [
+        ("shop_958x1000", (640, 485)),
+        ("crafts_ready_960x540", (436, 156)),
+        ("furniture_960x540", (401, 138)),
+        ("craft_ready_1280x673", (670, 269)),
+        ("craft_ready_pulse_1280x673", (670, 269)),
+        ("craft_running_1280x673", (670, 269)),
+    ];
+
+    #[test]
+    fn only_the_shopkeepers_medal_reads_as_one() {
+        // Read at every size the game may be shown in, the medal is told from every customer's
+        // bubble in the screenshots, whatever it shows (a gold gift, a sword with a blue grip).
+        for (name, _, w, h) in SCREENS {
+            for &hud in &vision::HUD_SIZES {
+                let r = read_hud(name, hud);
+                let medals: Vec<_> = (r.bubbles.iter())
+                    .filter(|b| b.kind == BubbleKind::Medal)
+                    .map(|b| {
+                        let of = |v: u32| (v as f32 * hud).round() as u32;
+                        (of(b.center.0), of(b.center.1))
+                    })
+                    .collect();
+                let want = MEDALS.iter().find(|m| m.0 == *name).map(|m| m.1);
+                // (Where bubbles are read at all: not on every screen at the other HUD size.)
+                assert!(
+                    medals.len() <= 1
+                        && medals.iter().all(|&m| want.is_some_and(|w| near(m, w, 6))),
+                    "{name} ({w}x{h}) at {hud}: {medals:?}, not {want:?}"
+                );
+                assert!(
+                    hud != 1.0 || medals.len() == want.iter().len(),
+                    "{name}: none"
+                );
+            }
+        }
+        for (name, at) in MEDALS {
+            let img = fixture(name);
+            for percent in [85, 125, 150, 200] {
+                let c = Canvas::new(img.resize(img.w * percent / 100, img.h * percent / 100));
+                let r = Library::get().read(&c);
+                let kind = bubble_at(&r, at).kind;
+                assert_eq!(kind, BubbleKind::Medal, "{name} at {percent}%");
+            }
+        }
+    }
+
+    #[test]
+    fn the_shopkeepers_medal_is_never_tapped_and_customers_are() {
+        // Live, runs 22 to 26: it was tapped three times in a row, again and again, and each
+        // time did nothing.
+        let mut r = read("shop_958x1000.png");
+        let medal = bubble_at(&r, (640, 485)).center;
+        let customers = r.bubbles.len() - 1;
+        let clicks = unanswered_clicks(&mut real_brain(Settings::default()), &r, 5 * 60);
+        let at = px_of(&r, medal);
+        assert!(clicks.iter().all(|&(p, _)| !near(p, at, 20)), "{clicks:?}");
+        let served: std::collections::HashSet<_> = clicks
+            .iter()
+            .filter(|(_, why)| why.contains("customer"))
+            .map(|(p, _)| *p)
+            .collect();
+        assert_eq!(served.len(), customers, "{served:?}");
+        // Alone, it is no customer to wait for either.
+        r.bubbles.retain(|b| b.center == medal);
+        let clicks = unanswered_clicks(&mut real_brain(Settings::default()), &r, 5 * 60);
+        assert!(
+            clicks.iter().all(|(_, why)| !why.contains("customer")),
+            "{clicks:?}"
+        );
+        // A customer whose bubble hangs over it is tapped as ever.
+        let beside = Bubble {
+            center: (medal.0 + 4, medal.1 + 4),
+            kind: BubbleKind::Item,
+            ..r.bubbles[0]
+        };
+        r.bubbles.push(beside);
+        let (at, why) = clicked(real_brain(Settings::default()).decide(&r, Instant::now()));
+        assert_eq!(at, beside.center, "{why}");
     }
 
     #[test]
