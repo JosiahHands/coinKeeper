@@ -6018,7 +6018,7 @@ impl Brain {
             let waiting: Vec<&Bubble> = r
                 .bubbles
                 .iter()
-                .filter(|b| b.kind != BubbleKind::Talk)
+                .filter(|b| !matches!(b.kind, BubbleKind::Talk | BubbleKind::Medal))
                 .collect();
             self.not_customers.retain(|&(_, until)| now < until);
             // Only a customer shows the counter is in view, not a bubble known to be
@@ -10153,6 +10153,8 @@ pub mod vision {
         Talk,
         /// A gold coin.
         Coin,
+        /// The shopkeeper's own medal, over the counter (see [`medal`]): no customer.
+        Medal,
     }
 
     /// A speech bubble, i.e. someone the shopkeeper can click on.
@@ -12274,7 +12276,9 @@ pub mod vision {
                     ));
                 }
                 r.bubbles.retain(|b| !kings_token(c.image(), b));
-                for b in &r.bubbles {
+                // (The medal isn't listed: never a click's target, it mustn't pass for a customer's
+                // bubble it overlaps either, see `Recheck::new`.)
+                for b in r.bubbles.iter().filter(|b| b.kind != BubbleKind::Medal) {
                     let half = (44.0 * b.scale) as u32;
                     let label = match b.kind {
                         BubbleKind::Talk => "Talk",
@@ -12429,6 +12433,8 @@ pub mod vision {
                 };
                 let kind = if has(talk) {
                     BubbleKind::Talk
+                } else if medal(c.image(), center, s) {
+                    BubbleKind::Medal
                 } else if s >= 0.5 && has(coin) {
                     // (Too small to tell a coin from other round gold icons below that.)
                     BubbleKind::Coin
@@ -13408,6 +13414,56 @@ pub mod vision {
         let covered = b.score == 0.0;
         teal * 100 >= cells * 9 && (gold * 100 >= cells * 4 || covered && teal * 100 >= cells * 12)
     }
+
+    /// The bubble with its middle at `center` (on `img`, the world) shows the shopkeeper's
+    /// medal: a gold disc on two blue ribbons, with nothing beside it. It hangs over the counter
+    /// and is no customer: a tap opens Achievements at most (Goals claims those). Measured live,
+    /// runs 22 to 26: 96 taps on customers' bubbles did nothing, each some 410 ms to tell, and
+    /// all 17 pictures kept of them show the medal. In those and the test screenshots, every
+    /// medal has clear paper on both sides of it, and no other gold patch with blue under it
+    /// (of some 7,300 gold ones) more than a tenth.
+    fn medal(img: &Image, center: (u32, u32), scale: f32) -> bool {
+        let (cx, cy) = (center.0 as f32, center.1 as f32);
+        let gold = |[r, g, b]: [u8; 3]| r > 170 && g > b.saturating_add(50) && b < 120;
+        let blue =
+            |[r, g, b]: [u8; 3]| b > 120 && b > r.saturating_add(60) && b > g.saturating_add(30);
+        // How much of `w` x `h` pixels from (x, y) on passes `keep`.
+        let share = |x: f32, y: f32, w: f32, h: f32, keep: &dyn Fn([u8; 3]) -> bool| {
+            let area = Rect::new(x.max(0.0) as u32, y.max(0.0) as u32, w as u32, h as u32)
+                .clamp(img.w, img.h);
+            let on = (area.y..area.y + area.h)
+                .flat_map(|y| (area.x..area.x + area.w).map(move |x| (x, y)))
+                .filter(|&(x, y)| keep(img.get(x, y)))
+                .count();
+            on as f32 / (area.w * area.h).max(1) as f32
+        };
+        let half = 45.0 * scale;
+        let body = Rect::new(
+            (cx - half).max(0.0) as u32,
+            (cy - half).max(0.0) as u32,
+            (2.0 * half) as u32,
+            (2.0 * half) as u32,
+        );
+        blobs(img, body, 25, gold).into_iter().any(|disc| {
+            let (x, y) = (disc.x as f32, disc.y as f32);
+            let (w, h) = (disc.w as f32, disc.h as f32);
+            // A disc of the medal's size, in the medal's place (not another bubble's, near this
+            // one)...
+            (25.0 * scale..50.0 * scale).contains(&w)
+                && (0.75..1.34).contains(&(w / h))
+                && (x + w / 2.0 - cx).abs() <= 10.0 * scale
+                && (y + h / 2.0 - cy + 10.0 * scale).abs() <= 20.0 * scale
+                && share(x, y, w, h, &gold) >= 0.6
+                // ...the ribbons under it, nothing blue on it...
+                && share(x, y + h, w, h * 0.5, &blue) >= 0.35
+                && share(x, y, w, h, &blue) <= 0.03
+                // ...and only paper to the left and right of both.
+                && [x - 2.0 - w * 0.3, x + w + 2.0]
+                    .into_iter()
+                    .all(|x| share(x, y, w * 0.3, h * 1.5, &is_paper) >= 0.9)
+        })
+    }
+
     /// A green button reads "Continue" from this score of the Continue pictures on it (see
     /// [`Library::story_tap`]).
     pub const CONTINUE_LOOSE: f32 = 0.6;
