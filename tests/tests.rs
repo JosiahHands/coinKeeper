@@ -12869,6 +12869,36 @@ missing_requirements_960x540 1.6 |
     }
 
     #[test]
+    fn a_buy_sent_before_the_user_had_the_pc_is_settled_after() {
+        let t0 = Instant::now();
+        let t = |s: u64| t0 + Duration::from_secs(s);
+        let cheap = at_big("buy_cheap_big_hud_960x540");
+        let offers = at_big("market_offers_big_hud_960x540");
+        // Another in stock by then: bought. None: it wasn't sold, and trading pauses.
+        for stock in [0, 1] {
+            let mut b = real_brain(Settings {
+                market_slot_max_price: 0,
+                ..cheap_rules()
+            });
+            press(&mut b, &quiet_listings(), t(0));
+            press(&mut b, &offers, t(2));
+            b.observe(&cheap);
+            b.observe(&cheap);
+            assert_eq!(press(&mut b, &cheap, t(4)).1, Intent::MarketBuy);
+            b.paused();
+            let mut after = cheap.clone();
+            after.buy.as_mut().unwrap().stock = Some(stock);
+            assert_eq!(press(&mut b, &after, t(17)).1, Intent::Close);
+            assert_eq!(b.take_bought().len() as u64, stock);
+            // The next visit, 16 minutes later.
+            let a = b.decide(&quiet_listings(), t(16 * 60));
+            let looks = matches!(a, Action::Click { at, .. }
+                if Some(at) == quiet_listings().button(Button::OffersTab));
+            assert_eq!(looks, stock == 1, "{a:?}");
+        }
+    }
+
+    #[test]
     fn trades_only_by_its_settings() {
         let t0 = Instant::now();
         let t = |s: u64| t0 + Duration::from_secs(s);
@@ -14508,25 +14538,30 @@ mod live_settings {
 
     #[test]
     fn a_request_isnt_filled_once_the_settings_change_right_before_the_press() {
-        // (The game can take a while to answer between the last look and the press.)
-        let fake = FakeGame::script(&[
-            "market_requests_big_hud_960x540",
-            "fulfill_request_big_hud_960x540",
-        ]);
-        let mut s = quick();
-        let bot = Bot::start_with(s.clone(), fake.clone());
-        wait_for("the request's card", || !fake.seen().clicks.is_empty());
-        {
-            let _press = fake.0.press.lock().unwrap();
-            // Filling it has passed its last look by now, and only waits to be pressed.
-            std::thread::sleep(Duration::from_secs(2));
-            assert_eq!(fake.seen().clicks.len(), 1);
-            (s.market_keep, s.request_sell_last) = (99, false);
-            bot.update_settings(&s);
-        }
-        wait_for("the next press", || fake.seen().clicks.len() >= 2);
-        bot.stop();
-        assert_eq!(fake.pressed()[1], On::Button(Button::Close));
+        // (The game can take a while to answer between the last look and the press.) Decided on
+        // afresh by the new ones: closed if they rule it out, still filled if they don't.
+        let next = |keep: u32| {
+            let fake = FakeGame::script(&[
+                "market_requests_big_hud_960x540",
+                "fulfill_request_big_hud_960x540",
+            ]);
+            let mut s = quick();
+            let bot = Bot::start_with(s.clone(), fake.clone());
+            wait_for("the request's card", || !fake.seen().clicks.is_empty());
+            {
+                let _press = fake.0.press.lock().unwrap();
+                // Filling it has passed its last look by now, and only waits to be pressed.
+                std::thread::sleep(Duration::from_secs(2));
+                assert_eq!(fake.seen().clicks.len(), 1);
+                (s.market_keep, s.request_sell_last) = (keep, false);
+                bot.update_settings(&s);
+            }
+            wait_for("the next press", || fake.seen().clicks.len() >= 2);
+            bot.stop();
+            fake.pressed()[1]
+        };
+        assert_eq!(next(99), On::Button(Button::Close));
+        assert_eq!(next(1), On::Button(Button::FillRequest));
     }
 
     #[test]

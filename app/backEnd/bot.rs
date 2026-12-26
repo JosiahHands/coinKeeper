@@ -1516,6 +1516,11 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                         brain.click_failed();
                         last = None;
                     }
+                    // The settings changed meanwhile: decided on afresh, by the new ones.
+                    Err(Press::Held(_)) if ctl.settings_rev() != rev => {
+                        brain.click_failed();
+                        last = None;
+                    }
                     Err(Press::Held(e)) => {
                         // Something else is at the spot now: read the screen again, leave the
                         // spot alone for a moment and drop any errand that led here. (Routine
@@ -7065,6 +7070,19 @@ impl Brain {
         None
     }
 
+    /// The market buy `b` went through.
+    fn bought_one(&mut self, b: PendingBuy) {
+        let at = unix_secs();
+        self.trader.ledger.record(b.key, b.price, b.gems, at);
+        self.trader_changed = true;
+        self.bought.push(trade::Bought {
+            key: b.key,
+            at,
+            price: b.price,
+            gems: b.gems,
+        });
+    }
+
     /// Trading (see [`trade`]), once per [`MARKET_EVERY`] with trading on: the Offers tab
     /// (once nothing else is left to do on the market), then each of its item cards, opened
     /// in turn. On "Buy From Market" the bot reads the item's base value, how many the shop
@@ -7090,7 +7108,16 @@ impl Brain {
             let close = r.button(Button::Close)?;
             let wait = |why: &str| Some(Action::Wait(why.into()));
             if self.trade_look.is_none() || !trading {
-                self.trade_buy = None;
+                // (A buy sent just before the user had the PC, or turned trading off.)
+                if let Some(b) = self.trade_buy.take()
+                    && b.sent.is_some()
+                {
+                    if deal.value == Some(b.key.value) && deal.stock.is_some_and(|n| n > b.stock) {
+                        self.bought_one(b);
+                    } else {
+                        self.trade_paused = Some(now + TRADE_PAUSE);
+                    }
+                }
                 if self.cooling(close, now) {
                     return wait("Waiting for the market");
                 }
@@ -7104,15 +7131,7 @@ impl Brain {
                     && stock > b.stock
                 {
                     self.trade_buy = None;
-                    let at = unix_secs();
-                    self.trader.ledger.record(b.key, b.price, b.gems, at);
-                    self.trader_changed = true;
-                    self.bought.push(trade::Bought {
-                        key: b.key,
-                        at,
-                        price: b.price,
-                        gems: b.gems,
-                    });
+                    self.bought_one(b);
                     if let Some(look) = self.trade_look.as_mut()
                         && let Some((key, n, spent)) = look.item.as_mut()
                         && *key == b.key
