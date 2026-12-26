@@ -1415,7 +1415,7 @@ mod bot {
         self, Bubble, BubbleKind, Button, Canvas, Dir, Image, Library, OfferForm, OfferStep,
         Reading, Rect, parse_amount, parse_energy, work_size,
     };
-    use coinkeeper::bot::{Action, Brain, Intent, Rng, Thumb, to_window};
+    use coinkeeper::bot::{Action, Brain, Intent, Repriced, Rng, Thumb, to_window};
     use coinkeeper::game::screen::Frame;
     use coinkeeper::types::{Furniture, Settings};
     use std::collections::HashMap;
@@ -1664,6 +1664,14 @@ mod bot {
         ("buy_full_big_hud_960x540", 63399, 0, 0, 110, 62),
         ("buy_full_big_hud_960x540", 63461, 520, 0, 440, 62),
         ("buy_full_big_hud_960x540", 63523, 243, 54, 477, 450),
+        // The crafting menu (armor, gloves) right after a craft began: "You have begun crafting
+        // Bracers." across its title (live, v0.5.1).
+        ("craft_begun_big_hud_960x540", 63973, 300, 60, 660, 80),
+        ("craft_begun_big_hud_960x540", 64053, 0, 260, 960, 280),
+        // An NPC's dialog at the start of a session (live, v0.5.1 dev): its first line with the
+        // "more" marker, then its next line.
+        ("dialog_line_one_big_hud_960x540", 64333, 0, 330, 960, 210),
+        ("dialog_line_two_big_hud_960x540", 64543, 0, 330, 960, 210),
     ];
 
     pub(super) fn fixture(name: &str) -> Image {
@@ -1774,6 +1782,45 @@ mod bot {
 
     // ---- vision on real screenshots --------------------------------------------------------
 
+    /// AVX2, SSE2 and no vectors at all read a screen the same: these two take in the coarse
+    /// searches, and the bubbles' at another size. (Checked once on every screenshot, AVX2
+    /// against none: too slow for each run. See also
+    /// `search::every_way_to_search_scores_the_same`.)
+    #[test]
+    fn every_way_to_search_reads_a_screen_the_same() {
+        for (name, hud) in [("shop_big_hud_960x540", 1.6), ("sell_1280x673", 1.0)] {
+            let want = read_hud(name, hud);
+            for (way, c) in Canvas::each_way(&fixture(name), hud) {
+                assert_eq!(Library::get().read(&c), *want, "{name} by {way}");
+            }
+        }
+    }
+
+    /// A template point outside its own picture would have the matching read outside the frame.
+    #[test]
+    fn a_template_whose_size_doesnt_match_its_pixels_is_refused() {
+        let img = |h: u32, rows: u32| Image {
+            w: 8,
+            h,
+            px: vec![[200; 3]; 8 * rows as usize],
+        };
+        let refused = |img: Image, mask: Option<Image>| {
+            std::panic::catch_unwind(|| {
+                vision::Template::new("test", &img, mask.as_ref(), false);
+            })
+            .is_err()
+        };
+        assert!(!refused(img(8, 8), None));
+        assert!(!refused(img(8, 8), Some(img(8, 8))));
+        assert!(refused(img(8, 9), None), "more pixels than its size");
+        assert!(refused(img(8, 7), None), "fewer pixels than its size");
+        assert!(
+            refused(img(8, 8), Some(img(9, 9))),
+            "a mask of another size"
+        );
+        assert!(refused(img(8, 8), Some(img(8, 9))), "a mask of more pixels");
+    }
+
     #[test]
     fn work_space_keeps_the_games_ui_scale() {
         assert_eq!(work_size(1920, 1080), (960, 540));
@@ -1821,8 +1868,8 @@ mod bot {
         assert!(!r.tutorial_text && r.arrow.is_none() && r.more.is_none());
 
         // Zoomed-out camera: bubbles are about a third of their full size.
+        assert_eq!(bubble_at(&r, (640, 485)).kind, BubbleKind::Medal);
         for (at, yellow) in [
-            ((640, 485), false), // medal
             ((619, 566), false), // knife
             ((770, 565), false), // sword x2
             ((575, 510), true),  // cloth
@@ -1835,6 +1882,110 @@ mod bot {
         }
         assert!(r.bubbles.len() <= 7, "too many bubbles: {:#?}", r.bubbles);
         assert!(r.bubbles.iter().all(|b| b.kind != BubbleKind::Talk));
+    }
+
+    /// The screenshots showing the shopkeeper's medal, and where (work space, usual HUD).
+    const MEDALS: [(&str, (u32, u32)); 6] = [
+        ("shop_958x1000", (640, 485)),
+        ("crafts_ready_960x540", (436, 156)),
+        ("furniture_960x540", (401, 138)),
+        ("craft_ready_1280x673", (670, 269)),
+        ("craft_ready_pulse_1280x673", (670, 269)),
+        ("craft_running_1280x673", (670, 269)),
+    ];
+
+    #[test]
+    fn only_the_shopkeepers_medal_reads_as_one() {
+        // Read at every size the game may be shown in, the medal is told from every customer's
+        // bubble in the screenshots, whatever it shows (a gold gift, a sword with a blue grip).
+        for (name, _, w, h) in SCREENS {
+            for &hud in &vision::HUD_SIZES {
+                let r = read_hud(name, hud);
+                let medals: Vec<_> = (r.bubbles.iter())
+                    .filter(|b| b.kind == BubbleKind::Medal)
+                    .map(|b| {
+                        let of = |v: u32| (v as f32 * hud).round() as u32;
+                        (of(b.center.0), of(b.center.1))
+                    })
+                    .collect();
+                let want = MEDALS.iter().find(|m| m.0 == *name).map(|m| m.1);
+                // (Where bubbles are read at all: not on every screen at the other HUD size.)
+                assert!(
+                    medals.len() <= 1
+                        && medals.iter().all(|&m| want.is_some_and(|w| near(m, w, 6))),
+                    "{name} ({w}x{h}) at {hud}: {medals:?}, not {want:?}"
+                );
+                assert!(
+                    hud != 1.0 || medals.len() == want.iter().len(),
+                    "{name}: none"
+                );
+            }
+        }
+        for (name, at) in MEDALS {
+            let img = fixture(name);
+            for percent in [85, 125, 150, 200] {
+                let c = Canvas::new(img.resize(img.w * percent / 100, img.h * percent / 100));
+                let r = Library::get().read(&c);
+                let kind = bubble_at(&r, at).kind;
+                assert_eq!(kind, BubbleKind::Medal, "{name} at {percent}%");
+            }
+        }
+    }
+
+    #[test]
+    fn the_shopkeepers_medal_reads_as_one_with_its_tail_under_the_bar() {
+        // The camera low: the medal that much further down, its tail behind the bottom bar.
+        // (Further still, the bar hides its ribbons too, and nothing tells it from an item.)
+        let img = fixture("crafts_ready_960x540");
+        for down in [298, 306, 314] {
+            let mut low = img.clone();
+            for y in (down..480).rev() {
+                for x in 386..486 {
+                    let at = |y: u32| (y * img.w + x) as usize;
+                    low.px[at(y)] = img.px[at(y - down)];
+                }
+            }
+            let r = Library::get().read(&Canvas::new(low));
+            let b = (r.bubbles.iter())
+                .find(|b| b.center.0.abs_diff(436) < 6 && b.center.1 > 440)
+                .unwrap_or_else(|| panic!("{down}: {:?}", r.bubbles));
+            // (No score: found by its paper, not its tail.)
+            assert_eq!((b.score, b.kind), (0.0, BubbleKind::Medal), "{down}: {b:?}");
+        }
+    }
+
+    #[test]
+    fn the_shopkeepers_medal_is_never_tapped_and_customers_are() {
+        // Live, runs 22 to 26: it was tapped three times in a row, again and again, and each
+        // time did nothing.
+        let mut r = read("shop_958x1000.png");
+        let medal = bubble_at(&r, (640, 485)).center;
+        let customers = r.bubbles.len() - 1;
+        let clicks = unanswered_clicks(&mut real_brain(Settings::default()), &r, 5 * 60);
+        let at = px_of(&r, medal);
+        assert!(clicks.iter().all(|&(p, _)| !near(p, at, 20)), "{clicks:?}");
+        let served: std::collections::HashSet<_> = clicks
+            .iter()
+            .filter(|(_, why)| why.contains("customer"))
+            .map(|(p, _)| *p)
+            .collect();
+        assert_eq!(served.len(), customers, "{served:?}");
+        // Alone, it is no customer to wait for either.
+        r.bubbles.retain(|b| b.center == medal);
+        let clicks = unanswered_clicks(&mut real_brain(Settings::default()), &r, 5 * 60);
+        assert!(
+            clicks.iter().all(|(_, why)| !why.contains("customer")),
+            "{clicks:?}"
+        );
+        // A customer whose bubble hangs over it is tapped as ever.
+        let beside = Bubble {
+            center: (medal.0 + 4, medal.1 + 4),
+            kind: BubbleKind::Item,
+            ..r.bubbles[0]
+        };
+        r.bubbles.push(beside);
+        let (at, why) = clicked(real_brain(Settings::default()).decide(&r, Instant::now()));
+        assert_eq!(at, beside.center, "{why}");
     }
 
     #[test]
@@ -1874,6 +2025,31 @@ mod bot {
         let gems = vision::Rect::new(w - 93, 6, 25, 20);
         assert_eq!(lib.text(&c, energy), "93/290");
         assert_eq!(lib.text(&c, gems), "347");
+    }
+
+    /// Live (run 26): with snow or a pale wall showing just above the counter's frame, 293/293
+    /// read as nothing, 31% ("?93") or 1% ("??3"), by how many of its digits it was over.
+    #[test]
+    fn energy_reads_whatever_shows_around_the_counter() {
+        for (name, energy) in [
+            ("camera_off_counter_big_hud_960x540", 100), // 293/293
+            ("sell_gambeson_big_hud_960x540", 93),       // 273/293
+            ("shop_counter_low_big_hud_960x540", 78),    // 231/293
+        ] {
+            // Snow above the frame (12 px down) up to column `to` (over the first digit, two,
+            // three, all of them), and then right of it too.
+            for to in [572, 580, 590, 645] {
+                let mut img = fixture(name);
+                for y in 0..44 {
+                    for x in (556..to).filter(|&x| y < 12 || x >= 637) {
+                        img.px[y * 960 + x] = [225, 228, 235];
+                    }
+                }
+                let c = Canvas::with_hud(img, vision::HUD_SIZES[1]);
+                let got = Library::get().read(&c).energy_pct;
+                assert_eq!(got, Some(energy), "{name}, snow up to {to}");
+            }
+        }
     }
 
     #[test]
@@ -2073,6 +2249,252 @@ mod bot {
     }
 
     #[test]
+    fn tutorial_text_waits_two_seconds_for_its_arrow() {
+        let mut b = brain_with(Settings::default(), ALL);
+        let text = Reading {
+            size: (960, 540),
+            tutorial_text: true,
+            ..Reading::default()
+        };
+        let t = Instant::now();
+        for ms in [0, 1999] {
+            assert!(matches!(
+                b.decide(&text, t + Duration::from_millis(ms)),
+                Action::Wait(_)
+            ));
+        }
+        assert_eq!(
+            click_of(b.decide(&text, t + Duration::from_secs(2))).1,
+            Intent::Read
+        );
+    }
+
+    #[test]
+    fn an_unknown_screen_gets_four_seconds_before_recovery() {
+        let t = Instant::now();
+        for back_out in [None, Some((40, 500))] {
+            let mut b = brain_with(Settings::default(), ALL);
+            let r = Reading {
+                size: (960, 540),
+                back_out,
+                ..Reading::default()
+            };
+            for ms in [0, 3999] {
+                assert!(matches!(
+                    b.decide(&r, t + Duration::from_millis(ms)),
+                    Action::Wait(_)
+                ));
+            }
+            let (at, intent) = click_of(b.decide(&r, t + Duration::from_secs(4)));
+            assert_eq!(intent, Intent::Recover);
+            assert!(back_out.map_or(at.1 < 30, |back| back == at));
+        }
+    }
+
+    #[test]
+    fn a_missed_dialog_tap_retries_at_once_then_from_when_the_game_gave_no_answer() {
+        let mut b = brain_with(Settings::default(), ALL);
+        let t = Instant::now();
+        let at = (900, 480);
+        let r = Reading {
+            size: (960, 540),
+            more: Some(at),
+            ..Reading::default()
+        };
+        assert_eq!(click_of(b.decide(&r, t)), (at, Intent::Read));
+        b.clicked(at, t);
+        // It may have finished a line all but typed out: the next one moves on.
+        let first = t + Duration::from_millis(700);
+        b.no_reaction(at, first);
+        assert_eq!(click_of(b.decide(&r, first)), (at, Intent::Read));
+        b.clicked(at, first);
+        let missed = first + Duration::from_millis(700);
+        b.no_reaction(at, missed);
+        assert!(matches!(
+            b.decide(&r, missed + Duration::from_millis(1499)),
+            Action::Wait(_)
+        ));
+        let again = missed + Duration::from_millis(1500);
+        assert_eq!(click_of(b.decide(&r, again)), (at, Intent::Read));
+        // An answer, and the next one missed is tapped again at once too.
+        b.clicked(at, again);
+        b.reacted(at);
+        assert_eq!(click_of(b.decide(&r, again)), (at, Intent::Read));
+        b.clicked(at, again);
+        b.no_reaction(at, again);
+        assert_eq!(click_of(b.decide(&r, again)), (at, Intent::Read));
+    }
+
+    #[test]
+    fn even_an_unsettled_sell_or_accept_restarts_the_refusal_wait() {
+        let t = Instant::now();
+        let refuse = (300, 450);
+        let out = Reading {
+            size: (960, 540),
+            buttons: vec![(Button::Refuse, refuse)],
+            ..Reading::default()
+        };
+        for button in [Button::Sell, Button::Accept] {
+            let mut b = brain_with(Settings::default(), ALL);
+            assert!(matches!(b.decide(&out, t), Action::Wait(_)));
+            // The dialog moved. Only observe sees the button flash back into view.
+            let mut moving = out.clone();
+            moving.buttons.push((button, (600, 450)));
+            b.observe(&moving);
+            for ms in [300, 599] {
+                b.observe(&out);
+                assert!(matches!(
+                    b.decide(&out, t + Duration::from_millis(ms)),
+                    Action::Wait(_)
+                ));
+            }
+            assert_eq!(
+                click_of(b.decide(&out, t + Duration::from_millis(600))),
+                (refuse, Intent::Refuse)
+            );
+        }
+    }
+
+    #[test]
+    fn a_late_bubble_tap_gets_the_whole_wait_for_its_customer() {
+        let mut b = brain_with(Settings::default(), ALL);
+        let t = Instant::now();
+        let shop = with_customer(&build_shop(0));
+        let (at, intent) = click_of(b.decide(&shop, t));
+        assert_eq!(intent, Intent::Customer);
+        // The bubble bobs as the tap lands, after a long click delay.
+        let sent = t + Duration::from_secs(2);
+        b.clicked(at, sent);
+        b.reacted(at);
+        assert!(matches!(
+            b.decide(&shop, sent + Duration::from_millis(599)),
+            Action::Wait(_)
+        ));
+        assert_eq!(
+            click_of(b.decide(&shop, sent + Duration::from_millis(600))),
+            (at, Intent::Customer)
+        );
+    }
+
+    #[test]
+    fn a_bubble_that_opened_nothing_twice_cools_before_its_third_tap() {
+        // Three taps for nothing leave a bubble alone for minutes: not within the two seconds
+        // a game may be too busy to answer.
+        let mut b = brain_with(Settings::default(), ALL);
+        let t = Instant::now();
+        let mut shop = with_customer(&build_shop(0));
+        shop.buttons.clear();
+        let mut taps = vec![];
+        for ms in (0..60_000).step_by(50) {
+            let now = t + Duration::from_millis(ms);
+            if let Action::Click { at, intent, .. } = b.decide(&shop, now)
+                && intent == Intent::Customer
+            {
+                taps.push(ms);
+                b.clicked(at, now);
+                b.reacted(at);
+            }
+        }
+        assert!(taps.len() >= 3, "{taps:?}");
+        assert!(taps[1] <= 700, "the second tap comes at once: {taps:?}");
+        assert!(taps[2] - taps[1] >= 5_000, "{taps:?}");
+    }
+
+    #[test]
+    fn a_still_camera_finishes_recentring_early_only_after_go_back_has_had_time() {
+        let mut b = build_brain(no_build());
+        let t = Instant::now();
+        b.restarted(t);
+        assert_eq!(act(&mut b, &build_shop(0), t).0, (250, 312));
+        let mut r = Reading {
+            size: (600, 338),
+            buttons: vec![
+                (Button::EditShop, (566, 313)),
+                (Button::DesignDone, (301, 304)),
+            ],
+            ..Reading::default()
+        };
+        assert_eq!(act(&mut b, &r, t + Duration::from_secs(1)).0, (566, 313));
+        let back = t + Duration::from_secs(2);
+        r.buttons.push((Button::GoBack, (300, 304)));
+        assert_eq!(act(&mut b, &r, back).0, (300, 304));
+        r.buttons.pop();
+        for (ms, still) in [(499, 400), (500, 299)] {
+            b.view_still(Duration::from_millis(still));
+            assert!(matches!(
+                b.decide(&r, back + Duration::from_millis(ms)),
+                Action::Wait(_)
+            ));
+        }
+        b.view_still(Duration::from_millis(300));
+        assert_eq!(
+            click_of(b.decide(&r, back + Duration::from_millis(501))),
+            ((301, 304), Intent::Close)
+        );
+    }
+
+    #[test]
+    fn an_errand_gives_up_early_only_on_a_known_screen_at_rest() {
+        let mut b = Brain::new(no_build(), |_| true);
+        let t = Instant::now();
+        let mut r = Reading {
+            size: (960, 540),
+            buttons: vec![
+                (Button::Quest, (450, 480)),
+                (Button::Shop, (30, 510)),
+                (Button::Market, (130, 510)),
+            ],
+            ..Reading::default()
+        };
+        assert_eq!(act(&mut b, &r, t).0, (450, 480));
+        r.buttons = vec![(Button::QuestArea, (260, 430))];
+        let area = t + Duration::from_secs(1);
+        assert_eq!(act(&mut b, &r, area).0, (260, 430));
+        // No Explore. The view must be known and still for three seconds.
+        r.buttons.clear();
+        b.view_still(Duration::from_secs(3));
+        let at = |s| area + Duration::from_secs(s);
+        assert!(matches!(b.decide(&r, at(3)), Action::Wait(_)));
+        // (The areas still showing: the tap on one wasn't taken. A dialog up without Explore is
+        // closed sooner.)
+        r.buttons = vec![(Button::Close, (930, 60)), (Button::QuestArea, (260, 430))];
+        b.view_still(Duration::from_secs(2));
+        assert!(matches!(b.decide(&r, at(5)), Action::Wait(_)));
+        b.view_still(Duration::from_secs(3));
+        let a = b.decide(&r, at(6));
+        assert!(matches!(a, Action::Click { .. }), "given up: {a:?}");
+    }
+
+    #[test]
+    fn a_yellow_crafting_message_counts_only_as_it_appears() {
+        // The card and the rest of the picture stay put. Only the line across the title changes.
+        let before = Frame {
+            width: Thumb::W,
+            height: Thumb::H,
+            rgba: [60, 60, 60, 255].repeat((Thumb::W * Thumb::H) as usize),
+        };
+        let line = |y: u32, rgb: [u8; 3]| {
+            let mut f = Frame {
+                rgba: before.rgba.clone(),
+                ..before
+            };
+            for x in 34..60 {
+                let i = (y * Thumb::W + x) as usize * 4;
+                f.rgba[i..i + 3].copy_from_slice(&rgb);
+            }
+            Thumb::new(&f)
+        };
+        let yellow = [255, 210, 40];
+        let shown = line(9, yellow);
+        let plain = Thumb::new(&before);
+        assert!(!shown.reacted(&plain, (0.25, 0.6)));
+        assert!(shown.message_shown(&plain));
+        assert!(!plain.message_shown(&shown));
+        assert!(!line(9, [255; 3]).message_shown(&plain));
+        assert!(!line(30, yellow).message_shown(&plain));
+    }
+
+    #[test]
     fn taps_through_npc_dialogs() {
         let r = read("dialog_1280x673.png");
         let mut brain = brain_with(Settings::default(), BASIC);
@@ -2110,9 +2532,12 @@ mod bot {
         let (first, why) = clicked(brain.decide(&r, now));
         assert!(why.contains("customer"));
         assert!(r.bubbles.iter().any(|b| b.center == first));
-        // The same customer isn't clicked twice in a row while the game reacts.
+        // The same customer isn't clicked twice in a row while the game reacts, nor another
+        // while their dialog may be opening.
         brain.clicked(first, now);
-        let (second, _) = clicked(brain.decide(&r, now + Duration::from_millis(500)));
+        let soon = brain.decide(&r, now + Duration::from_millis(500));
+        assert!(matches!(soon, Action::Wait(_)), "{soon:?}");
+        let (second, _) = clicked(brain.decide(&r, now + Duration::from_millis(700)));
         assert_ne!(first, second);
     }
 
@@ -2126,6 +2551,39 @@ mod bot {
         let (at, why) = clicked(brain.decide(&r, Instant::now()));
         assert!(near(at, (332, 907), 8), "{at:?}");
         assert!(why.contains("shop"), "{why}");
+    }
+
+    #[test]
+    fn one_press_leaves_the_city() {
+        // Live (28 of 34 returns): the city moving passed for a reaction to Shop within
+        // milliseconds, Shop still showing, and it was pressed again 234 to 490 ms later.
+        let mut city = read("city_958x1000.png");
+        city.buttons
+            .retain(|(b, _)| matches!(b, Button::Shop | Button::Market));
+        let mut brain = brain_with(Settings::default(), BASIC);
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut sent = 0;
+        // Twice over: a press that really did nothing is made again, a second later.
+        for _ in 0..2 {
+            let (at, why) = clicked(brain.decide(&city, ms(sent)));
+            assert!(why.contains("shop"), "{why}");
+            brain.clicked(at, ms(sent));
+            brain.reacted(at);
+            for n in [5, 250, 500, 990] {
+                let a = brain.decide(&city, ms(sent + n));
+                assert!(matches!(a, Action::Wait(_)), "{n} ms: {a:?}");
+            }
+            sent += 1_000;
+        }
+        // The shop itself waits for nothing.
+        let shop = read("shop_958x1000.png");
+        let mut brain = real_brain(Settings::default());
+        let (at, _) = clicked(brain.decide(&city, t0));
+        brain.clicked(at, t0);
+        brain.reacted(at);
+        let (_, why) = clicked(brain.decide(&shop, ms(300)));
+        assert!(why.contains("customer"), "{why}");
     }
 
     /// A brain that knows exactly what the shipped templates can see.
@@ -2200,6 +2658,46 @@ mod bot {
         let (at, why) = clicked(b.decide(&r, t0 + Duration::from_secs(3)));
         assert!(near(at, (318, 319), 6), "{at:?}");
         assert!(why.contains("out of stock"), "{why}");
+        // The next customer in their place, nothing for them either: given its own time.
+        let from = t0 + Duration::from_secs(3);
+        b.clicked(at, from);
+        b.reacted(at);
+        for ms in [500, 700] {
+            let next = b.decide(&r, from + Duration::from_millis(ms));
+            assert!(matches!(next, Action::Wait(_)), "{ms} ms: {next:?}");
+        }
+        let (again, _) = clicked(b.decide(&r, from + Duration::from_millis(850)));
+        assert_eq!(again, at);
+    }
+
+    #[test]
+    fn a_customer_isnt_refused_for_want_of_sell_when_a_fresh_look_shows_it() {
+        let frame = |name: &str| {
+            let img = fixture(name);
+            Frame {
+                width: img.w,
+                height: img.h,
+                rgba: img
+                    .px
+                    .iter()
+                    .flat_map(|p| [p[0], p[1], p[2], 255])
+                    .collect(),
+            }
+        };
+        let (none, sells) = (
+            frame("sell_out_of_stock_1280x673.png"),
+            frame("sell_1280x673.png"),
+        );
+        let r = read("sell_out_of_stock_1280x673.png");
+        let at = r.button(Button::Refuse).expect("Refuse");
+        let check = |unsold| coinkeeper::bot::Recheck::new(&none, &r, 1.0, at).out_of_stock(unsold);
+        assert_eq!(check(true).check(&none), Ok(()));
+        assert_eq!(
+            check(false).check(&sells),
+            Ok(()),
+            "Refuse is there just as it was"
+        );
+        assert!(check(true).check(&sells).is_err());
     }
 
     #[test]
@@ -2634,7 +3132,7 @@ mod bot {
         let (at, intent) = click(b.decide(&warning, t0));
         assert!(near(at, (416, 338), 8), "{at:?}");
         assert_eq!(intent, Intent::Close);
-        // After its own Refuse: Yes, and that is when the refusal counts.
+        // After its own Refuse: Yes.
         let mut b = real_brain(Settings::default());
         b.decide(&oos, t0);
         let t1 = t0 + Duration::from_secs(3);
@@ -2702,8 +3200,9 @@ mod bot {
         assert!(near(at, (316, 346), 6));
         assert_eq!(act(&mut b, &warning, s(3)).1, Intent::ConfirmRefuse);
         assert_eq!(b.take_done(), None);
-        // The shop again: the next customer is sold to as usual.
+        // The shop again: they are gone, and the next customer is sold to as usual.
         b.decide(&shop, s(4));
+        assert_eq!(b.take_done(), Some(Intent::Refuse));
         assert_eq!(act(&mut b, &dialog, s(5)).1, Intent::Sell);
         assert_eq!(b.take_done(), None, "not sold yet");
         b.decide(&shop, s(6));
@@ -2756,20 +3255,18 @@ mod bot {
         assert_eq!(b.take_done(), Some(Intent::Surcharge));
         let mut b = real_brain(surcharge());
         act(&mut b, &lit, s(0));
-        let mut next = b.decide(&lit, s(1));
-        for n in 2..20 {
-            next = b.decide(&lit, s(n));
-        }
-        assert!(
-            matches!(
-                &next,
-                Action::Click {
-                    intent: Intent::Sell,
-                    ..
+        let mut presses = Vec::new();
+        for n in 1..20 {
+            if let Action::Click { at, intent, .. } = b.decide(&lit, s(n)) {
+                presses.push(intent);
+                b.clicked(at, s(n));
+                b.reacted(at);
+                if intent == Intent::Sell {
+                    break;
                 }
-            ),
-            "{next:?}"
-        );
+            }
+        }
+        assert_eq!(presses, [Intent::Surcharge, Intent::Sell]);
         assert_eq!(b.take_done(), None);
 
         // A sale whose screen after never makes sense doesn't count.
@@ -2779,6 +3276,179 @@ mod bot {
             b.decide(&blank, s(n));
         }
         assert_eq!(b.take_done(), None);
+    }
+
+    #[test]
+    fn a_price_press_the_game_dropped_is_made_once_more() {
+        // Live: 5 of 805 Surcharge and Discount presses never greyed the button out, and each
+        // was waited on for 5 s; the other 800 did within 449 ms.
+        let lit = read("sell_1280x673.png");
+        let grey = read("sell_discounted_1280x673.png");
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let surcharge = || {
+            real_brain(Settings {
+                surcharge_at_energy_pct: 10,
+                ..Settings::default()
+            })
+        };
+        // Looks at the lit button until something is pressed: when, and what.
+        let next = |b: &mut Brain, from: u64| {
+            (from..from + 8000)
+                .step_by(50)
+                .find_map(|t| match b.decide(&lit, ms(t)) {
+                    Action::Click { at, intent, .. } => {
+                        b.clicked(at, ms(t));
+                        b.reacted(at);
+                        Some((t - from, intent))
+                    }
+                    _ => None,
+                })
+                .expect("nothing was pressed")
+        };
+        let mut b = surcharge();
+        assert_eq!(act(&mut b, &lit, ms(0)).1, Intent::Surcharge);
+        let (waited, intent) = next(&mut b, 50);
+        assert_eq!(intent, Intent::Surcharge);
+        assert!((600..=1000).contains(&waited), "{waited} ms");
+        // That one is taken: counted once, and sold at the new price.
+        assert!(matches!(b.decide(&lit, ms(3000)), Action::Wait(_)));
+        assert_eq!(act(&mut b, &grey, ms(3150)).1, Intent::Sell);
+        assert_eq!(b.take_done(), Some(Intent::Surcharge));
+        assert_eq!(b.take_done(), None);
+
+        // Dropped again: no third press, sold at the asking price.
+        let mut b = surcharge();
+        act(&mut b, &lit, ms(0));
+        assert_eq!(next(&mut b, 50).1, Intent::Surcharge);
+        let (waited, intent) = next(&mut b, 2000);
+        assert_eq!(intent, Intent::Sell);
+        assert!((600..=1000).contains(&waited), "{waited} ms");
+        assert_eq!(b.take_done(), None);
+
+        // The first greying out as late as it ever did: no second press.
+        let mut b = surcharge();
+        act(&mut b, &lit, ms(0));
+        for t in (20..=460).step_by(40) {
+            assert!(matches!(b.decide(&lit, ms(t)), Action::Wait(_)), "{t} ms");
+        }
+        assert_eq!(act(&mut b, &grey, ms(500)).1, Intent::Sell);
+        assert_eq!(b.take_done(), Some(Intent::Surcharge));
+    }
+
+    #[test]
+    fn a_price_press_with_no_reaction_is_made_once_more_then_sold_at_the_asking_price() {
+        let lit = read("sell_1280x673.png");
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        for (surcharge, price) in [(10, Intent::Surcharge), (0, Intent::Discount)] {
+            let mut b = real_brain(Settings {
+                surcharge_at_energy_pct: surcharge,
+                discount_below_energy_pct: 50,
+                ..Settings::default()
+            });
+            // Presses on the dialog, which never changes, until Sell. `seen`: which of them
+            // passed for a reaction all the same.
+            let mut presses = |from: u64, seen: &[usize]| {
+                let mut got = Vec::new();
+                for t in (from..from + 10_000).step_by(50) {
+                    if let Action::Click { at, intent, .. } = b.decide(&lit, ms(t)) {
+                        b.clicked(at, ms(t));
+                        if intent == Intent::Sell {
+                            b.reacted(at);
+                            b.decide(&read("craft_running_1280x673.png"), ms(t + 1_000));
+                            got.push(intent);
+                            break;
+                        }
+                        if seen.contains(&got.len()) {
+                            b.reacted(at);
+                        } else {
+                            b.no_reaction(at, ms(t + 40));
+                        }
+                        got.push(intent);
+                    }
+                }
+                got
+            };
+            let want = [price, price, Intent::Sell];
+            assert_eq!(presses(0, &[]), want);
+            // The next customer afresh; the two kinds of miss count together.
+            assert_eq!(presses(20_000, &[0]), want);
+            assert_eq!(presses(40_000, &[1]), want);
+        }
+        // The user takes the PC with Sell next: another customer may be there once they're done.
+        for paused in [false, true] {
+            let mut b = real_brain(Settings {
+                surcharge_at_energy_pct: 10,
+                ..Settings::default()
+            });
+            let next = |b: &mut Brain, from: u64| {
+                (from..from + 10_000)
+                    .step_by(50)
+                    .find_map(|t| match b.decide(&lit, ms(t)) {
+                        Action::Click { at, intent, .. } => Some((at, intent, t)),
+                        Action::Wait(_) => None,
+                    })
+                    .expect("a click")
+            };
+            let mut from = 0;
+            for _ in 0..2 {
+                let (at, intent, t) = next(&mut b, from);
+                assert_eq!(intent, Intent::Surcharge);
+                b.clicked(at, ms(t));
+                b.no_reaction(at, ms(t + 40));
+                from = t + 50;
+            }
+            assert_eq!(next(&mut b, from).1, Intent::Sell);
+            b.click_failed();
+            if paused {
+                b.paused();
+            }
+            let want = if paused {
+                Intent::Surcharge
+            } else {
+                Intent::Sell
+            };
+            assert_eq!(next(&mut b, 60_000).1, want);
+        }
+    }
+
+    #[test]
+    fn a_refusal_the_game_dropped_is_pressed_again_at_once() {
+        // Live: Refuse did nothing (1 of 158), and the customer sat there 5.3 s more.
+        let oos = read("sell_out_of_stock_1280x673.png");
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let refuse = |b: &mut Brain, r: &Reading, t: u64| {
+            let (at, intent) = click_of(b.decide(r, ms(t)));
+            assert_eq!(intent, Intent::Refuse, "at {t} ms");
+            b.clicked(at, ms(t));
+            b.no_reaction(at, ms(t + 700));
+        };
+        let mut b = real_brain(Settings::default());
+        b.decide(&oos, ms(0));
+        refuse(&mut b, &oos, 400);
+        refuse(&mut b, &oos, 1150);
+        // Only once: after that its spot cools as before.
+        assert!(matches!(b.decide(&oos, ms(1900)), Action::Wait(_)));
+        assert!(matches!(b.decide(&oos, ms(6000)), Action::Wait(_)));
+        refuse(&mut b, &oos, 7200);
+
+        // Sell showing by then: sold to, not refused.
+        let mut b = real_brain(Settings::default());
+        b.decide(&oos, ms(0));
+        refuse(&mut b, &oos, 400);
+        let sell = read("sell_hero_960x540.png");
+        assert_eq!(click_of(b.decide(&sell, ms(1150))).1, Intent::Sell);
+
+        // A customer the game won't sell to, their dialog showing Sell as the next one's may:
+        // no quick second press.
+        let mut b = real_brain(Settings::default());
+        act(&mut b, &sell, ms(0));
+        act(&mut b, &read("missing_requirements_960x540.png"), ms(500));
+        refuse(&mut b, &sell, 1000);
+        assert!(matches!(b.decide(&sell, ms(1750)), Action::Wait(_)));
+        refuse(&mut b, &sell, 7100);
     }
 
     #[test]
@@ -2793,8 +3463,8 @@ mod bot {
             let now = t0 + Duration::from_secs(6 * n);
             intents.push(act(&mut b, &dialog, now).1);
             // Right after a Sell the game reacted to, the bot lets the dialog close rather than
-            // press again (after the third, it turns the customer away instead).
-            if n < 2 {
+            // press again (or, after the third, turn the customer away).
+            if n < 3 {
                 let soon = now + Duration::from_secs(1);
                 assert!(
                     matches!(b.decide(&dialog, soon), Action::Wait(ref w) if w.contains("sale")),
@@ -2809,6 +3479,244 @@ mod bot {
         );
         assert_eq!(b.take_done(), None);
         assert!(!b.take_notes().is_empty());
+    }
+
+    /// Three customers wanting a Gambeson, their dialogs with Sell and Refuse only: told apart
+    /// by the card over the counter alone.
+    fn gambeson_queue() -> [Reading; 3] {
+        [
+            fixture("sell_gambeson_big_hud_960x540"),
+            gambeson_for_the_next_customer(false),
+            gambeson_for_the_next_customer(true),
+        ]
+        .map(|img| {
+            let mut r = Library::get().read(&Canvas::with_hud(img, vision::HUD_SIZES[1]));
+            r.buttons
+                .retain(|(k, _)| matches!(k, Button::Sell | Button::Refuse));
+            r
+        })
+    }
+
+    /// `r` out of stock: no Sell.
+    fn unsold(r: &Reading) -> Reading {
+        let mut r = r.clone();
+        r.buttons.retain(|&(k, _)| k != Button::Sell);
+        r
+    }
+
+    /// One look of the bot loop at `r`. `settled`: the screen holds still, so it also decides
+    /// on it, and what it presses the game reacts to.
+    fn look(b: &mut Brain, r: &Reading, now: Instant, settled: bool) -> Option<Intent> {
+        b.observe(r);
+        b.watch_unsold(r, now);
+        match settled.then(|| b.decide(r, now))? {
+            Action::Click { at, intent, .. } => {
+                b.clicked(at, now);
+                b.reacted(at);
+                Some(intent)
+            }
+            Action::Wait(_) => None,
+        }
+    }
+
+    fn all_done(b: &mut Brain) -> Vec<Intent> {
+        std::iter::from_fn(|| b.take_done()).collect()
+    }
+
+    #[test]
+    fn the_customer_after_the_last_sell_allowed_is_not_turned_away() {
+        // Live: "Pressed Sell 3 times and the customer is still there; turning them away", and
+        // that third Sell counted as a sale the same second. With the next customer's dialog
+        // straight in its place (about one sale in six), they were refused in their stead.
+        let [first, next, _] = gambeson_queue();
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        // Sell pressed until the last one allowed: when that was.
+        let last_sell = |b: &mut Brain| {
+            let sells: Vec<u64> = (0..=6_000)
+                .step_by(50)
+                .filter(|&ms| {
+                    let on = look(b, &first, at(ms), true);
+                    assert!(matches!(on, None | Some(Intent::Sell)), "{ms}: {on:?}");
+                    on.is_some() && ms >= 5_000
+                })
+                .collect();
+            assert_eq!(all_done(b), []);
+            sells[0]
+        };
+        // It sold: the next customer is sold to as well, never refused.
+        let mut b = real_brain(Settings::default());
+        let sold = last_sell(&mut b);
+        let on = (sold + 400..sold + 2_000)
+            .step_by(50)
+            .find_map(|ms| Some((ms - sold, look(&mut b, &next, at(ms), true)?)));
+        assert_eq!(on, Some((450, Intent::Sell)));
+        assert_eq!(all_done(&mut b), [Intent::Sell]);
+        // It did nothing: the same customer is turned away, and that is no sale.
+        let mut b = real_brain(Settings::default());
+        let sold = last_sell(&mut b);
+        let on = (sold + 50..sold + 6_000)
+            .step_by(50)
+            .find_map(|ms| Some((ms - sold, look(&mut b, &first, at(ms), true)?)));
+        assert!(
+            matches!(on, Some((1_200..=1_300, Intent::Refuse))),
+            "{on:?}"
+        );
+        look(&mut b, &read("craft_running_1280x673.png"), at(9_000), true);
+        assert_eq!(all_done(&mut b), [Intent::Refuse]);
+    }
+
+    #[test]
+    fn the_customer_after_one_turned_away_starts_afresh() {
+        let [first, next, moving] = gambeson_queue();
+        let popup = read("missing_requirements_960x540.png");
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        // The game won't sell to the first one: refused, and the game reacts.
+        let refused = || {
+            let mut b = real_brain(Settings::default());
+            assert_eq!(look(&mut b, &first, at(0), true), Some(Intent::Sell));
+            assert_eq!(look(&mut b, &popup, at(500), true), Some(Intent::Close));
+            assert_eq!(look(&mut b, &first, at(1_000), true), Some(Intent::Refuse));
+            b
+        };
+        // Live, 47 of 162: the next one's dialog straight in its place, no warning, no shop.
+        let mut b = refused();
+        for ms in [1_200, 1_250, 1_300] {
+            look(&mut b, &next, at(ms), false);
+        }
+        assert_eq!(look(&mut b, &next, at(1_600), true), Some(Intent::Sell));
+        assert_eq!(all_done(&mut b), [Intent::Refuse]);
+        // Its card still moving on the first look decided on: neither refused nor sold to yet.
+        let mut b = refused();
+        assert_eq!(look(&mut b, &moving, at(1_600), true), None);
+        assert_eq!(look(&mut b, &next, at(1_650), true), None);
+        assert_eq!(all_done(&mut b), []);
+        assert_eq!(look(&mut b, &next, at(1_700), true), Some(Intent::Sell));
+        // The reaction was false, the same dialog still there: refused again, not sold to.
+        let mut b = refused();
+        look(&mut b, &first, at(1_300), false);
+        assert_eq!(look(&mut b, &first, at(1_600), true), Some(Intent::Refuse));
+        assert_eq!(all_done(&mut b), []);
+    }
+
+    #[test]
+    fn each_customer_turned_away_counts_once() {
+        // Live, 4 of 162 refusals brought the warning up, and only those were counted.
+        let [first, next, _] = gambeson_queue();
+        let out = unsold(&first);
+        let warning = read("refuse_warning_1600x900.png");
+        let shop = read("craft_running_1280x673.png");
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let refused = || {
+            let mut b = real_brain(Settings::default());
+            look(&mut b, &out, at(0), true);
+            assert_eq!(look(&mut b, &out, at(400), true), Some(Intent::Refuse));
+            assert_eq!(all_done(&mut b), [], "not gone yet");
+            b
+        };
+        // The shop next.
+        let mut b = refused();
+        look(&mut b, &shop, at(700), true);
+        look(&mut b, &shop, at(750), true);
+        assert_eq!(all_done(&mut b), [Intent::Refuse]);
+        // The next customer, sold to on the first look that can be: nothing waited for.
+        let mut b = refused();
+        for ms in [600, 650, 700] {
+            look(&mut b, &next, at(ms), false);
+        }
+        assert_eq!(look(&mut b, &next, at(1_000), true), Some(Intent::Sell));
+        assert_eq!(all_done(&mut b), [Intent::Refuse]);
+        // The next one out of stock too: refused as soon as ever, and counted as well.
+        let mut b = refused();
+        for ms in [600, 650, 700] {
+            look(&mut b, &unsold(&next), at(ms), false);
+        }
+        let on = look(&mut b, &unsold(&next), at(1_000), true);
+        assert_eq!(on, Some(Intent::Refuse));
+        look(&mut b, &shop, at(1_300), true);
+        assert_eq!(all_done(&mut b), [Intent::Refuse, Intent::Refuse]);
+        // The warning, its Yes pressed twice (live: the first one's reaction came too soon),
+        // then the shop or a dialog.
+        for after in [&shop, &first] {
+            let mut b = refused();
+            for ms in [800, 850] {
+                let on = look(&mut b, &warning, at(ms), true);
+                assert_eq!(on, Some(Intent::ConfirmRefuse));
+            }
+            assert_eq!(all_done(&mut b), []);
+            look(&mut b, after, at(1_300), true);
+            look(&mut b, after, at(1_350), true);
+            assert_eq!(all_done(&mut b), [Intent::Refuse]);
+        }
+        // A Refuse the game dropped, whether or not something passed for its reaction, is none.
+        for reacts in [false, true] {
+            let dropped = || {
+                let mut b = real_brain(Settings::default());
+                b.decide(&out, at(0));
+                let (spot, intent) = click_of(b.decide(&out, at(400)));
+                assert_eq!(intent, Intent::Refuse);
+                b.clicked(spot, at(400));
+                if reacts {
+                    b.reacted(spot);
+                } else {
+                    b.no_reaction(spot, at(1_100));
+                }
+                look(&mut b, &out, at(1_150), false);
+                b
+            };
+            // Pressed again, and gone: once.
+            let mut b = dropped();
+            assert_eq!(look(&mut b, &out, at(1_500), true), Some(Intent::Refuse));
+            assert_eq!(all_done(&mut b), []);
+            look(&mut b, &shop, at(1_800), true);
+            assert_eq!(all_done(&mut b), [Intent::Refuse], "{reacts}");
+            // Sold to after all.
+            let mut b = dropped();
+            assert_eq!(look(&mut b, &first, at(1_500), true), Some(Intent::Sell));
+            look(&mut b, &shop, at(1_800), true);
+            assert_eq!(all_done(&mut b), [Intent::Sell], "{reacts}");
+        }
+        // One held back was never pressed.
+        let mut b = real_brain(Settings::default());
+        b.decide(&out, at(0));
+        let (spot, _) = click_of(b.decide(&out, at(400)));
+        b.held_briefly(spot, at(400));
+        look(&mut b, &shop, at(700), true);
+        assert_eq!(all_done(&mut b), []);
+    }
+
+    #[test]
+    fn a_slow_game_gets_five_seconds_to_sell_before_the_customer_is_turned_away() {
+        // Sell pressed again every 1.2 s or so: three tries are over in 2.5 s, in which a game
+        // busy with something else may not have answered any.
+        let dialog = read("sell_hero_960x540.png");
+        for reacts in [true, false] {
+            let mut b = real_brain(Settings::default());
+            let t0 = Instant::now();
+            let (mut sells, mut refused) = (vec![], None);
+            for ms in (0..30_000).step_by(50) {
+                let now = t0 + Duration::from_millis(ms);
+                if let Action::Click { at, intent, .. } = b.decide(&dialog, now) {
+                    if intent != Intent::Sell {
+                        assert_eq!(intent, Intent::Refuse);
+                        refused = Some(ms);
+                        break;
+                    }
+                    sells.push(ms);
+                    b.clicked(at, now);
+                    if reacts {
+                        b.reacted(at);
+                    } else {
+                        b.no_reaction(at, now + Duration::from_millis(40));
+                    }
+                }
+            }
+            let refused = refused.expect("never turned away");
+            assert!(sells.len() >= 3, "{reacts}: {sells:?}");
+            assert!(refused >= 5_000, "{reacts}: {sells:?}, {refused}");
+        }
     }
 
     #[test]
@@ -3031,9 +3939,9 @@ mod bot {
             let now = t0 + Duration::from_secs(2 * n);
             let dialog = &queue[n as usize % 3];
             if n > 0 {
-                // (A look at the next customer's dialog before: a card that changed counts once
-                // it shows the same twice running.)
-                let look = b.decide(dialog, now - Duration::from_millis(500));
+                // (A look at the next customer's dialog before, half a second after the last Sell:
+                // a card that changed counts once it shows the same twice running.)
+                let look = b.decide(dialog, now - Duration::from_millis(1500));
                 assert!(matches!(look, Action::Wait(_)), "{n}: {look:?}");
             }
             let (_, intent) = act(&mut b, dialog, now);
@@ -3059,6 +3967,26 @@ mod bot {
             intents,
             [Intent::Sell, Intent::Sell, Intent::Sell, Intent::Refuse]
         );
+        // A Sell the game reacted to whose dialog then stays just as it was didn't take: it is
+        // pressed again after SALE_RETRY_AFTER (1.2 s), not after the whole OUTCOME_WAIT.
+        let mut b = real_brain(Settings::default());
+        act(&mut b, first, t0);
+        let soon = b.decide(first, t0 + Duration::from_millis(300));
+        assert!(
+            matches!(soon, Action::Wait(ref w) if w.contains("sale")),
+            "{soon:?}"
+        );
+        let again = b.decide(first, t0 + Duration::from_millis(1600));
+        assert!(
+            matches!(
+                again,
+                Action::Click {
+                    intent: Intent::Sell,
+                    ..
+                }
+            ),
+            "{again:?}"
+        );
         // A card that changes at every look (still moving) isn't taken for the next customer.
         let mut b = real_brain(Settings::default());
         act(&mut b, first, t0);
@@ -3072,6 +4000,51 @@ mod bot {
                 "{k}: {look:?}"
             );
         }
+        assert_eq!(b.take_done(), None);
+    }
+
+    #[test]
+    fn a_sell_the_opening_dialog_ignored_is_pressed_again_once_its_card_holds_still() {
+        // Live (runs of v0.5.1 dev, 7 of 989 Sells): pressed some 500 ms after the dialog opened,
+        // Sell did nothing, the dialog's own motion passing for a reaction. Its card moved once
+        // more, and the bot then sat 5 s in front of it.
+        let as_read =
+            |img: Image| Library::get().read(&Canvas::with_hud(img, vision::HUD_SIZES[1]));
+        let dialog = as_read(fixture("sell_gambeson_big_hud_960x540"));
+        let moving = as_read(gambeson_for_the_next_customer(true));
+        // (Energy unread: neither surcharged nor discounted.)
+        let [dialog, moving] = [dialog, moving].map(|r| Reading {
+            energy_pct: None,
+            ..r
+        });
+        let closed = read("craft_running_1280x673.png");
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut b = real_brain(Settings::default());
+        assert_eq!(act(&mut b, &dialog, t0).1, Intent::Sell);
+        // Not while the card moves, nor until it has held still for SALE_RETRY_AFTER (1.2 s).
+        for (ms, r) in [
+            (400, &dialog),
+            (600, &moving),
+            (800, &dialog),
+            (1650, &dialog),
+            (1950, &dialog),
+        ] {
+            let look = b.decide(r, at(ms));
+            assert!(
+                matches!(look, Action::Wait(ref w) if w.contains("sale")),
+                "{ms}: {look:?}"
+            );
+        }
+        assert_eq!(act(&mut b, &dialog, at(2050)).1, Intent::Sell);
+        assert_eq!(
+            b.take_done(),
+            None,
+            "the press that did nothing was counted"
+        );
+        // The second press sells: one sale counted.
+        b.decide(&closed, at(2300));
+        assert_eq!(b.take_done(), Some(Intent::Sell));
         assert_eq!(b.take_done(), None);
     }
 
@@ -3173,7 +4146,11 @@ mod bot {
                 b.reacted(at);
                 match intent {
                     Intent::CollectCraft => taps += 1,
-                    Intent::Customer => served += 1,
+                    Intent::Customer => {
+                        served += 1;
+                        // (Their dialog opens, and they are served.)
+                        b.decide(&sell_dialog(Some(50)), now + Duration::from_millis(200));
+                    }
                     other => panic!("{other:?}"),
                 }
             }
@@ -3745,6 +4722,167 @@ mod bot {
         assert!(heavy.reacted(&swords, at) && heavy.cards_changed(&swords, at));
     }
 
+    #[test]
+    fn a_kind_with_no_cards_to_show_counts_as_selected() {
+        // Live, runs of v0.5.1 dev: from one enchantment with nothing in it ("Empty!") to the
+        // next, only the box around the selected kind moves; the tap was waited out as "No
+        // reaction" (the box is barely darker than the bar: 29 of 255). Here: the heavy armor's
+        // capture with that box, down to the icon, moved to the sixth kind.
+        use coinkeeper::bot::kind_selected;
+        use coinkeeper::game::screen::Frame;
+        let frame = |img: &Image| Frame {
+            width: img.w,
+            height: img.h,
+            rgba: img
+                .px
+                .iter()
+                .flat_map(|p| [p[0], p[1], p[2], 255])
+                .collect(),
+        };
+        let name = "craft_heavy_armor_big_hud_960x540";
+        let r = at_big(name);
+        let img = fixture(name);
+        let (from, to) = (r.craft_kinds[0], r.craft_kinds[5]);
+        let scale = img.w as f32 / r.size.0 as f32;
+        let x = |k: (u32, u32)| ((k.0 - 15) as f32 * scale).round() as u32;
+        let mut moved = img.clone();
+        for py in 468..486 {
+            for dx in 0..(30.0 * scale) as u32 {
+                let (a, b) = (
+                    (py * img.w + x(from) + dx) as usize,
+                    (py * img.w + x(to) + dx) as usize,
+                );
+                moved.px.swap(a, b);
+            }
+        }
+        let (was, now) = (frame(&img), frame(&moved));
+        assert_eq!(r.craft_kind, Some(0));
+        for (i, &k) in r.craft_kinds.iter().enumerate() {
+            assert_eq!(kind_selected(&was, r.size, k), i == 0, "before, {i}");
+            assert_eq!(kind_selected(&now, r.size, k), i == 5, "after, {i}");
+        }
+        let at = (to.0 as f32 / r.size.0 as f32, to.1 as f32 / r.size.1 as f32);
+        assert!(
+            !Thumb::new(&now).cards_changed(&Thumb::new(&was), at),
+            "(the check that misses it)"
+        );
+    }
+
+    #[test]
+    fn a_dialogs_next_line_counts_as_its_tap_taken() {
+        // Live: the tap on the "more" marker showed the next line, but around the small marker
+        // little changed, so it counted as no reaction (and was tapped again 6 s later).
+        let thumb = |name: &str| {
+            let img = fixture(name);
+            Thumb::new(&Frame {
+                width: img.w,
+                height: img.h,
+                rgba: img
+                    .px
+                    .iter()
+                    .flat_map(|p| [p[0], p[1], p[2], 255])
+                    .collect(),
+            })
+        };
+        let r = at_big("dialog_line_one_big_hud_960x540");
+        let more = r.more.expect("the more marker");
+        let at = (
+            more.0 as f32 / r.size.0 as f32,
+            more.1 as f32 / r.size.1 as f32,
+        );
+        let (one, two) = (
+            thumb("dialog_line_one_big_hud_960x540"),
+            thumb("dialog_line_two_big_hud_960x540"),
+        );
+        assert!(!two.reacted(&one, at), "(the check it used to miss)");
+        assert!(two.line_changed(&one, at));
+        assert!(!one.line_changed(&one, at));
+    }
+
+    #[test]
+    fn a_dialogs_line_typing_out_counts_as_its_tap_taken() {
+        // Live: a tap finished the line the game was typing out, or moved on to a short one, and
+        // too little of the box changed for it: 2.2 s to the next tap, for each line.
+        let full = fixture("dialog_line_one_big_hud_960x540");
+        let r = at_big("dialog_line_one_big_hud_960x540");
+        let more = r.more.expect("the more marker");
+        let at = (
+            more.0 as f32 / r.size.0 as f32,
+            more.1 as f32 / r.size.1 as f32,
+        );
+        let thumb = |img: &Image| {
+            Thumb::new(&Frame {
+                width: img.w,
+                height: img.h,
+                rgba: img
+                    .px
+                    .iter()
+                    .flat_map(|p| [p[0], p[1], p[2], 255])
+                    .collect(),
+            })
+        };
+        // The line's dark letters, but for those left of `upto` (a share of the width), not
+        // typed yet.
+        let typed = |upto: f32| {
+            let mut img = full.clone();
+            let from = (img.w as f32 * upto) as u32;
+            for y in img.h * 3 / 4..img.h * 92 / 100 {
+                for x in from.max(img.w / 10)..img.w * 9 / 10 {
+                    let p = &mut img.px[(y * img.w + x) as usize];
+                    if p.iter().all(|&v| v < 200) {
+                        *p = [239, 230, 211];
+                    }
+                }
+            }
+            img
+        };
+        let (none, half) = (thumb(&typed(0.0)), thumb(&typed(0.4)));
+        let all = thumb(&full);
+        for (was, now) in [(&none, &half), (&half, &all), (&all, &half)] {
+            assert!(
+                now.change_below(was, 0.75) < 0.04,
+                "(the check that missed)"
+            );
+            assert!(now.line_changed(was, at));
+        }
+        // The "more" marker blinking, or a scene without the box, is no line.
+        let mut blink = full.clone();
+        let (cx, cy) = (full.w * 9 / 10, full.h * 9 / 10);
+        for y in cy - 12..cy + 12 {
+            for x in cx - 15..cx + 15 {
+                blink.px[(y * full.w + x) as usize] = [176, 165, 150];
+            }
+        }
+        assert!(!thumb(&blink).line_changed(&all, at));
+        let scene = |c: [u8; 3]| {
+            let mut img = full.clone();
+            img.px.fill([90, 90, 90]);
+            for x in 0..60 {
+                for y in 0..40 {
+                    img.px[((img.h - 100 + y) * img.w + 200 + x) as usize] = c;
+                }
+            }
+            thumb(&img)
+        };
+        assert!(!scene([40; 3]).line_changed(&scene([239, 230, 211]), at));
+    }
+
+    #[test]
+    fn a_kind_known_to_work_is_given_up_on_sooner() {
+        use coinkeeper::bot::quick_timeout;
+        let ms = Duration::from_millis;
+        let took = |t: u64| std::collections::VecDeque::from(vec![ms(t); 16]);
+        // Live: menu taps answered in 20 to 70 ms.
+        assert_eq!(quick_timeout(true, &took(20)), ms(200));
+        assert_eq!(quick_timeout(true, &took(60)), ms(220));
+        assert_eq!(quick_timeout(false, &took(60)), ms(400));
+        // A game slowed down gets longer all the same.
+        for known in [false, true] {
+            assert_eq!(quick_timeout(known, &took(250)), ms(600));
+            assert_eq!(quick_timeout(known, &took(500)), ms(700));
+        }
+    }
+
     /// What the shipped templates make of `name`: where it clicks and what for.
     fn real_click(name: &str) -> ((u32, u32), Intent) {
         match real_brain(Settings::default()).decide(&read(name), Instant::now()) {
@@ -3867,14 +5005,19 @@ mod bot {
     }
 
     #[test]
-    fn energy_ignores_marks_around_the_counter() {
+    fn energy_takes_only_a_whole_number() {
         assert_eq!(parse_energy("118/290"), Some(40));
-        // The counter frame's edge, read past the number at 1600x900.
-        assert_eq!(parse_energy("118/290/,"), Some(40));
-        assert_eq!(parse_energy(",93/290."), Some(32));
+        assert_eq!(parse_energy("93/290"), Some(32));
         assert_eq!(parse_energy("290/290"), Some(100));
-        assert_eq!(parse_energy("1?8/290"), None);
         assert_eq!(parse_energy("118"), None);
+        // A digit that didn't read is never dropped: the first two were 31% and 1% (discounts at
+        // full energy), and "/" and "," may be what is left of a digit too.
+        for lost in [
+            "?93/293", "??3/293", "2?3/293", "1?8/290", "118/29?", "/93/293", ",93/293", "2,3/293",
+            "2/4/293", "/293", "293/", "",
+        ] {
+            assert_eq!(parse_energy(lost), None, "{lost:?}");
+        }
         // A stray digit read into the number is a misread, not full energy.
         assert_eq!(parse_energy("1422/290"), None);
     }
@@ -3920,6 +5063,137 @@ mod bot {
             intent(b.decide(&read("market_1280x673.png"), t0)),
             Intent::Close
         );
+    }
+
+    #[test]
+    fn the_next_customers_dialog_without_sell_is_no_sale_still_going_through() {
+        // Live: after a sale the next customer's dialog took its place, Sell gone but Refuse
+        // still there (a dialog closing after a sale loses both together), its item card not
+        // telling them apart. The bot took it for the sale still going through and waited
+        // 1.2 s (5 s when the card moved) before turning them away.
+        let mut b = brain_with(settings(80), ALL);
+        let t0 = Instant::now();
+        let (_, intent) = act(&mut b, &sell_dialog(Some(50)), t0);
+        assert_eq!(intent, Intent::Sell);
+        let mut next = sell_dialog(Some(50));
+        next.buttons = vec![(Button::Refuse, (300, 450))];
+        for ms in [100, 300] {
+            b.observe(&next);
+            assert!(matches!(
+                b.decide(&next, t0 + Duration::from_millis(ms)),
+                Action::Wait(_)
+            ));
+        }
+        let done: Vec<_> = std::iter::from_fn(|| b.take_done()).collect();
+        assert!(done.contains(&Intent::Sell), "the sale counted: {done:?}");
+        // Turned away 300 ms after their dialog first showed without Sell.
+        let (at, why) = clicked(b.decide(&next, t0 + Duration::from_millis(400)));
+        assert_eq!(at, (300, 450), "{why}");
+    }
+
+    #[test]
+    fn a_dialog_without_sell_counts_from_its_first_look() {
+        // Live: the 300 ms a dialog must show without Sell were counted only once it could be
+        // pressed (380 ms after it opened), one wait after the other.
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let mut with_sell = sell_dialog(Some(50));
+        with_sell.buttons = vec![(Button::Sell, (480, 450)), (Button::Refuse, (300, 450))];
+        let mut without = with_sell.clone();
+        without.buttons.remove(0);
+        // The looks while it opens, then the first one decided on.
+        let decide = |looks: &[(u64, &Reading)]| {
+            let mut b = brain_with(settings(80), ALL);
+            for &(ms, r) in looks {
+                b.observe(r);
+                b.watch_unsold(r, at(ms));
+            }
+            b.decide(&without, at(looks.last().unwrap().0))
+        };
+        let (spot, why) = clicked(decide(&[(0, &without), (200, &without), (390, &without)]));
+        assert_eq!(spot, (300, 450), "{why}");
+        // Sell showing on a look, or the dialog gone, starts the count over.
+        for r in [&with_sell, &Reading::default()] {
+            assert!(matches!(
+                decide(&[(0, &without), (200, r), (230, &without), (390, &without)]),
+                Action::Wait(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_new_price_is_in_once_both_price_buttons_greyed_out() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let lit = sell_dialog(Some(90));
+        let without = |gone: &[Button]| {
+            let mut r = lit.clone();
+            r.buttons.retain(|(b, _)| !gone.contains(b));
+            r
+        };
+        let one = without(&[Button::Surcharge]);
+        let both = without(&[Button::Surcharge, Button::Discount]);
+        let pressed = |intent, on: &Reading| {
+            let mut p = Repriced::default();
+            p.look(None, on, at(0));
+            p.pressed(intent, on);
+            p
+        };
+        // The pressed one drops out of a look, comes back, then both go: only that is it, and
+        // at once.
+        let mut p = pressed(Intent::Surcharge, &lit);
+        let mut before = &lit;
+        for (ms, r, settled) in [
+            (150, &lit, false),
+            (180, &one, false),
+            (210, &lit, false),
+            (240, &both, true),
+        ] {
+            p.look(Some(before), r, at(ms));
+            assert_eq!(p.settled(r, at(ms)), settled, "{ms} ms");
+            before = r;
+        }
+        // Sell itself moving waits for it to hold still.
+        let mut moved = both.clone();
+        moved.buttons[0].1.1 += 9;
+        p.look(Some(&both), &moved, at(270));
+        assert!(!p.settled(&moved, at(270)));
+        assert!(p.settled(&moved, at(350)));
+        // Neither showing says nothing with no price pressed (the dialog may still be opening,
+        // its price buttons yet to come), nor when only one was offered to begin with.
+        for (intent, on) in [(Intent::Customer, &lit), (Intent::Surcharge, &one)] {
+            let mut p = pressed(intent, on);
+            p.look(Some(on), &both, at(240));
+            assert!(!p.settled(&both, at(240)), "{intent:?}");
+        }
+    }
+
+    #[test]
+    fn a_sell_misread_on_a_look_is_no_sale_gone_through() {
+        // Sell missing from the dialog on one look and back on the next is the same customer,
+        // not yet sold to: no sale counted, no second press while it goes through.
+        let mut b = brain_with(settings(80), ALL);
+        let t0 = Instant::now();
+        let mut dialog = sell_dialog(Some(50));
+        dialog.buttons.push((Button::Refuse, (300, 450)));
+        let (_, intent) = act(&mut b, &dialog, t0);
+        assert_eq!(intent, Intent::Sell);
+        let mut misread = dialog.clone();
+        misread.buttons.retain(|&(b, _)| b != Button::Sell);
+        for (ms, r) in [
+            (100, &misread),
+            (200, &dialog),
+            (300, &misread),
+            (400, &dialog),
+        ] {
+            b.observe(r);
+            match b.decide(r, t0 + Duration::from_millis(ms)) {
+                Action::Wait(_) => {}
+                Action::Click { at, why, .. } => panic!("{ms} ms: {at:?} {why}"),
+            }
+        }
+        let done: Vec<_> = std::iter::from_fn(|| b.take_done()).collect();
+        assert!(!done.contains(&Intent::Sell), "{done:?}");
     }
 
     #[test]
@@ -3971,6 +5245,24 @@ mod bot {
         let mut fewer = a.clone();
         fewer.buttons.pop();
         assert!(!a.same_ui(&fewer));
+        // A finished craft's marker bobbing (or coming and going as it bobs) doesn't count.
+        let mut bobbing = a.clone();
+        bobbing.buttons.push((Button::CollectCraft, (300, 200)));
+        assert!(a.same_ui(&bobbing) && bobbing.same_ui(&a));
+        // The bottom bar sliding in doesn't count either: a click on it waits for it alone.
+        let shop = read("shop_958x1000.png");
+        assert!(
+            shop.buttons.iter().any(|(b, _)| b.on_bar()),
+            "{:?}",
+            shop.buttons
+        );
+        let mut sliding = shop.clone();
+        sliding
+            .buttons
+            .iter_mut()
+            .filter(|(b, _)| b.on_bar())
+            .for_each(|(_, p)| p.1 += 12);
+        assert!(shop.same_ui(&sliding));
         // Customers walking about (bubbles moving) don't count.
         let mut walking = read("shop_958x1000.png");
         let still = walking.clone();
@@ -4085,7 +5377,8 @@ mod bot {
             !matches!(&a, Action::Click { at, .. } if *at == (902, 508)),
             "{a:?}"
         );
-        let (at, why) = clicked(b.decide(&shop(true), t0));
+        // (Off to the city, which never opened: nothing else is started until that is clear.)
+        let (at, why) = clicked(b.decide(&shop(true), t0 + Duration::from_secs(2)));
         assert_eq!(at, (902, 508), "{why}");
     }
 
@@ -4166,6 +5459,44 @@ mod bot {
             let r = read(name);
             assert!(!r.craft_menu && r.craft_tab.is_none(), "{name}");
         }
+    }
+
+    #[test]
+    fn crafting_menu_reads_under_the_begun_crafting_message() {
+        // For two seconds after each craft begins, its message covers the menu's title: the
+        // menu (and its cards) read all the same, rather than wait for the message to go.
+        let r = big("craft_begun_big_hud_960x540");
+        assert!(r.craft_menu && !r.shop);
+        assert_eq!(r.craft_tab, Some(2));
+        // The card under way, Bracers, reads like the others, though the green badge on it (one
+        // is being crafted) covers the spot a card is told by: another can be started. (Live,
+        // Studded Armor so went missing, and a tier 2 was crafted instead of the tier 4.)
+        let cards = |r: &Reading| -> Vec<_> {
+            r.craft_cards
+                .iter()
+                .map(|k| (k.at.0, k.craftable, k.tier))
+                .collect()
+        };
+        let want = |bracers| {
+            [
+                (52, false, Some(3)),
+                (155, bracers, Some(2)),
+                (258, true, Some(1)),
+            ]
+        };
+        assert_eq!(cards(&r), want(true));
+        assert!(near(r.button(Button::CraftAgain).unwrap(), (155, 194), 4));
+        // The same with too little leather for another: its need turns red (as the Thief's
+        // Gloves' "0/2" beside it, copied over its "7"), and the badge doesn't hide that.
+        let mut short = fixture("craft_begun_big_hud_960x540");
+        for y in 409..425 {
+            for x in 86..112 {
+                let (from, to) = (y * 960 + x, y * 960 + x + 149);
+                short.px[to] = short.px[from];
+            }
+        }
+        let short = Library::get().read(&Canvas::with_hud(short, vision::HUD_SIZES[1]));
+        assert_eq!(cards(&short), want(false));
     }
 
     /// The crafting menu at the large HUD as the game shows it: the real captures for what they
@@ -4282,6 +5613,36 @@ mod bot {
         );
     }
 
+    #[test]
+    fn a_craft_press_the_game_ignored_is_made_again_at_once() {
+        let mut b = brain_with(no_build(), ALL);
+        let craft = (565, 315);
+        let shop = Reading {
+            size: (600, 338),
+            shop: true,
+            buttons: vec![(Button::Craft, craft)],
+            craft_slot_free: true,
+            ..Reading::default()
+        };
+        let t = Instant::now();
+        let missed = t + Duration::from_millis(700);
+        let press = |b: &mut Brain, now: Instant| {
+            let pressed = matches!(b.decide(&shop, now), Action::Click { at, .. } if at == craft);
+            if pressed {
+                b.clicked(craft, now);
+            }
+            pressed
+        };
+        assert!(press(&mut b, t));
+        b.no_reaction(craft, missed);
+        assert!(press(&mut b, missed), "at once");
+        // Not over and over: the menu is waited for after a second one.
+        let again = missed + Duration::from_millis(700);
+        b.no_reaction(craft, again);
+        assert!(!press(&mut b, again));
+        assert!(!press(&mut b, again + Duration::from_secs(5)));
+    }
+
     /// The bot's next move on the crafting menu showing `r` at `now`: a click (sent, and played
     /// on `menu`) and why, or why it waits.
     fn menu_step(
@@ -4336,6 +5697,495 @@ mod bot {
         assert_eq!(menu.tab, 1, "{whys:#?}");
         assert_eq!(menu.taps, [(464, 194)], "{whys:#?}");
         assert_eq!(whys.len(), 3, "weapons, the card, close: {whys:#?}");
+    }
+
+    #[test]
+    fn a_crafting_kind_gets_one_immediate_retry_a_look_and_two_looks_a_temporary_lock() {
+        let shop = Reading {
+            size: (600, 338),
+            shop: true,
+            buttons: vec![(Button::Craft, (565, 315))],
+            craft_slot_free: true,
+            ..Reading::default()
+        };
+        let menu = Reading {
+            size: shop.size,
+            buttons: vec![(Button::Close, (570, 60))],
+            craft_menu: true,
+            craft_tab: Some(4),
+            craft_kind: Some(0),
+            craft_kinds: vec![(16, 315), (47, 315), (78, 315)],
+            ..Reading::default()
+        };
+        let t = Instant::now() + Duration::from_secs(60 * 60);
+        let locked = menu.craft_kinds[2];
+        for unlocked in [false, true] {
+            let mut b = brain_with(no_build(), ALL);
+            let mut r = menu.clone();
+            let before = t - Duration::from_secs(15 * 60);
+            for (start, ms, retry) in [
+                (before, 200, false),
+                (before, 600, true),
+                (t, 200, false),
+                (t, 600, true),
+            ] {
+                if !retry {
+                    b.paused();
+                    open_craft_menu(&mut b, &shop, start);
+                    r.craft_kind = Some(0);
+                    assert_eq!(act(&mut b, &r, start).0, r.craft_kinds[1]);
+                    r.craft_kind = Some(1);
+                }
+                let now = start + Duration::from_millis(ms);
+                let (at, _) = clicked(b.decide(&r, now));
+                assert_eq!(at, locked);
+                b.clicked(at, now);
+                assert_eq!(b.retries_kind(at), retry);
+                assert!(!b.retries_kind(r.craft_kinds[0]));
+                b.no_reaction(
+                    at,
+                    now + Duration::from_millis(if retry { 700 } else { 400 }),
+                );
+            }
+            // Leave and come back. Once the kind actually shows, its lock goes away early.
+            if unlocked {
+                b.paused();
+                let later = t + Duration::from_secs(60);
+                open_craft_menu(&mut b, &shop, later);
+                r.craft_kind = Some(2);
+                b.decide(&r, later);
+            }
+            for minutes in [15, 61] {
+                b.paused();
+                let later = t + Duration::from_secs(60 * minutes);
+                open_craft_menu(&mut b, &shop, later);
+                r.craft_kind = Some(0);
+                assert_eq!(act(&mut b, &r, later).0, r.craft_kinds[1]);
+                r.craft_kind = Some(1);
+                let (next, _) = clicked(b.decide(&r, later));
+                assert_eq!(
+                    next == locked,
+                    unlocked || minutes == 61,
+                    "{minutes} min, unlocked {unlocked}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_missed_crafting_tab_keeps_the_previous_kind_in_view() {
+        let mut b = brain_with(no_build(), ALL);
+        let t = Instant::now();
+        let shop = Reading {
+            size: (600, 338),
+            shop: true,
+            craft_slot_free: true,
+            buttons: vec![(Button::Craft, (565, 315))],
+            ..Reading::default()
+        };
+        open_craft_menu(&mut b, &shop, t);
+        let mut r = Reading {
+            size: shop.size,
+            buttons: vec![(Button::Close, (570, 60))],
+            craft_menu: true,
+            craft_tab: Some(4),
+            craft_kinds: vec![(16, 315)],
+            ..Reading::default()
+        };
+        // The selected kind doesn't read. Only one icon showed at first.
+        assert_eq!(act(&mut b, &r, t).0, r.craft_kinds[0]);
+        let (tab, _) = clicked(b.decide(&r, t));
+        assert_eq!(tab, vision::craft_tab_at(r.size, 1));
+        b.clicked(tab, t);
+        b.no_reaction(tab, t + Duration::from_millis(400));
+        // Still on enchantments, with the second kind now visible.
+        r.craft_kinds.push((47, 315));
+        assert_eq!(
+            click_of(b.decide(&r, t + Duration::from_secs(1))).0,
+            r.craft_kinds[1]
+        );
+    }
+
+    #[test]
+    fn a_completely_hidden_craft_title_needs_both_the_message_and_tabs() {
+        // Enough of the title can survive the real message to match on its own.
+        // Cover it altogether, leaving the cards, tab bar and X as captured.
+        let mut img = fixture("craft_begun_big_hud_960x540");
+        let read =
+            |img: &Image| Library::get().read(&Canvas::with_hud(img.clone(), vision::HUD_SIZES[1]));
+        for y in 60..140 {
+            img.px[y * 960 + 300..y * 960 + 800].fill([60, 40, 60]);
+        }
+        assert!(!read(&img).craft_menu);
+        for y in 84..96 {
+            for x in (360..600).step_by(8) {
+                img.px[y * 960 + x..y * 960 + x + 4].fill([255, 210, 20]);
+            }
+        }
+        let r = read(&img);
+        assert!(r.craft_menu && r.craft_tab == Some(2));
+        assert!(r.button(Button::CraftAgain).is_some());
+        img.px[525 * 960..].fill([0; 3]);
+        assert!(!read(&img).craft_menu);
+    }
+
+    #[test]
+    fn waits_for_the_crafting_menu_to_finish_coming_in() {
+        // Live: the menu's tab bar read on its first frame, before its X, its kinds and its
+        // cards; the tab tapped then was held back (the menu still moving) and its spot left
+        // alone for a second. Taps wait for the X.
+        let mut b = real_brain(Settings {
+            use_market: false,
+            ..Settings::default()
+        });
+        let shop = big("craft_slots_free_big_hud_960x540");
+        let t0 = Instant::now();
+        open_craft_menu(&mut b, &shop, t0);
+        let menu = CraftMenu::on(3);
+        let mut coming = menu.screen();
+        coming.buttons.retain(|(b, _)| *b != Button::Close);
+        coming.craft_kinds.clear();
+        coming.craft_kind = None;
+        coming.craft_cards.clear();
+        match b.decide(&coming, t0 + Duration::from_millis(150)) {
+            Action::Wait(why) => assert!(why.contains("Opening"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        let (_, why) = clicked(b.decide(&menu.screen(), t0 + Duration::from_millis(200)));
+        assert!(why.starts_with("Looking"), "{why}");
+        // A menu whose X never reads is gone through all the same, a moment later.
+        let mut b = real_brain(Settings {
+            use_market: false,
+            ..Settings::default()
+        });
+        open_craft_menu(&mut b, &shop, t0);
+        let mut no_x = menu.screen();
+        no_x.buttons.retain(|(b, _)| *b != Button::Close);
+        assert!(matches!(
+            b.decide(&no_x, t0 + Duration::from_secs(1)),
+            Action::Wait(_)
+        ));
+        let (_, why) = clicked(b.decide(&no_x, t0 + Duration::from_secs(4)));
+        assert!(why.starts_with("Looking"), "{why}");
+    }
+
+    #[test]
+    fn a_locked_kind_stays_locked_for_the_next_look() {
+        // Live: the enchantments past the ones unlocked don't react to a tap. They were tapped
+        // twice on every look through the menu (some 3 s each time): the selected kind doesn't
+        // read there, the bot took the one it had asked for as showing, and forgot the lock.
+        let mut b = real_brain(Settings {
+            use_market: false,
+            ..Settings::default()
+        });
+        let shop = big("craft_slots_free_big_hud_960x540");
+        let locked = (4, 2);
+        let trip = |b: &mut Brain, menu: &mut CraftMenu, t0: Instant| -> Vec<(u32, u32)> {
+            open_craft_menu(b, &shop, t0);
+            let mut taps = Vec::new();
+            for i in 1..200 {
+                let mut r = menu.screen();
+                if menu.tab == 4 {
+                    r.craft_kind = None;
+                }
+                let now = t0 + Duration::from_secs(i);
+                match b.decide(&r, now) {
+                    Action::Click { at, .. } => {
+                        b.clicked(at, now);
+                        if menu.tab == locked.0
+                            && r.craft_kinds.iter().position(|&p| p == at) == Some(locked.1)
+                        {
+                            taps.push(at);
+                            b.no_reaction(at, now + Duration::from_millis(700));
+                        } else {
+                            b.reacted(at);
+                            menu.press(&r, at);
+                        }
+                    }
+                    Action::Wait(why) => panic!("expected a click, got a wait ({why})"),
+                }
+                if menu.closed {
+                    return taps;
+                }
+            }
+            panic!("never closed the menu");
+        };
+        let t0 = Instant::now();
+        let mut menu = CraftMenu::on(0);
+        assert_eq!(
+            trip(&mut b, &mut menu, t0).len(),
+            2,
+            "tapped, and once more"
+        );
+        // A look through it all again later (the last one too old to go by): the same, in case
+        // the game only ignored those taps. After that: not tapped.
+        for (n, taps) in [(1, 2), (2, 0), (3, 0)] {
+            let mut menu = CraftMenu::on(0);
+            let at = t0 + Duration::from_secs(n * 15 * 60);
+            assert_eq!(trip(&mut b, &mut menu, at).len(), taps, "look {n}");
+        }
+    }
+
+    #[test]
+    fn a_kind_selected_already_is_no_locked_kind() {
+        // The enchantments' selected kind doesn't read: the bot taps their first kind, selected
+        // already, and nothing changes. That is no lock: the others are looked at too, and it
+        // is looked at again next time.
+        let mut b = real_brain(Settings {
+            use_market: false,
+            ..Settings::default()
+        });
+        let shop = big("craft_slots_free_big_hud_960x540");
+        let trip = |b: &mut Brain, menu: &mut CraftMenu, t0: Instant| -> Vec<usize> {
+            open_craft_menu(b, &shop, t0);
+            let mut kinds = Vec::new();
+            for i in 1..200 {
+                let mut r = menu.screen();
+                if menu.tab == 4 {
+                    r.craft_kind = None;
+                }
+                let now = t0 + Duration::from_secs(i);
+                match b.decide(&r, now) {
+                    Action::Click { at, .. } => {
+                        b.clicked(at, now);
+                        let kind = r.craft_kinds.iter().position(|&p| p == at);
+                        if menu.tab == 4
+                            && let Some(k) = kind
+                        {
+                            kinds.push(k);
+                        }
+                        if menu.tab == 4 && kind == Some(menu.kind[4]) {
+                            b.no_reaction(at, now + Duration::from_millis(700));
+                        } else {
+                            b.reacted(at);
+                            menu.press(&r, at);
+                        }
+                    }
+                    Action::Wait(why) => panic!("expected a click, got a wait ({why})"),
+                }
+                if menu.closed {
+                    return kinds;
+                }
+            }
+            panic!("never closed the menu");
+        };
+        let t0 = Instant::now();
+        assert_eq!(trip(&mut b, &mut CraftMenu::on(0), t0), [0, 1, 2]);
+        let later = t0 + Duration::from_secs(15 * 60);
+        assert_eq!(trip(&mut b, &mut CraftMenu::on(0), later), [0, 1, 2]);
+    }
+
+    #[test]
+    fn an_ignored_tap_is_not_taken_for_the_kind_showing() {
+        // Weapons open on their first kind, which doesn't read, and the only recipe known is in
+        // the second. A tap on that kind is ignored: it isn't showing for that (its recipe was
+        // dropped, and the first kind tapped instead, for nothing).
+        let mut b = real_brain(no_market());
+        let mut shop = big("craft_slots_free_big_hud_960x540");
+        shop.craft_slots = Some(1);
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        // As the menu shows: the captured swords, with cards, are the second kind here.
+        let screen = |menu: &CraftMenu, read: bool| {
+            let mut at = CraftMenu::on(menu.tab);
+            at.kind = menu.kind;
+            if menu.tab == 1 {
+                at.kind[1] = match menu.kind[1] {
+                    0 => 1,
+                    1 => 0,
+                    k => k,
+                };
+            }
+            at.bare = menu.tab != 1;
+            let mut r = at.screen();
+            r.craft_kind = (read || menu.tab != 1).then_some(menu.kind[menu.tab]);
+            r
+        };
+        let mut menu = CraftMenu::on(1);
+        open_craft_menu(&mut b, &shop, s(0));
+        for n in 1..200 {
+            let r = screen(&menu, true);
+            menu_step(&mut b, &mut menu, &r, s(n)).unwrap();
+            if menu.closed {
+                break;
+            }
+        }
+        assert_eq!(menu.taps.len(), 1);
+
+        // The next trip: the first four taps on the second kind (known to work) are ignored.
+        let mut menu = CraftMenu::on(1);
+        open_craft_menu(&mut b, &shop, s(300));
+        let second = screen(&menu, false).craft_kinds[1];
+        let mut now = s(301);
+        for _ in 0..4 {
+            let (at, why) = clicked(b.decide(&screen(&menu, false), now));
+            assert_eq!(at, second, "{why}");
+            b.clicked(at, now);
+            now += Duration::from_millis(700);
+            b.no_reaction(at, now);
+        }
+        let r = screen(&menu, false);
+        menu_step(&mut b, &mut menu, &r, now).unwrap();
+        let r = screen(&menu, false);
+        let why = menu_step(&mut b, &mut menu, &r, now).unwrap();
+        assert!(why.starts_with("Crafting"), "{why}");
+    }
+
+    #[test]
+    fn a_kind_ignored_three_times_in_one_trip_counts_as_one_look() {
+        // On the way to a recipe a kind is tapped three times. All three ignored, that kind was
+        // locked for an hour in a single trip: two trips are meant to find it so.
+        let mut shop = big("craft_slots_free_big_hud_960x540");
+        shop.craft_slots = Some(1);
+        // A trip that opens on another kind of weapon, the only recipe being in the swords: how
+        // many taps on the swords (`ignored`, or not), and how many crafts.
+        let trip = |b: &mut Brain, t0: Instant, read: bool, ignored: bool| {
+            open_craft_menu(b, &shop, t0);
+            let mut menu = CraftMenu::on(1);
+            menu.kind[1] = 3;
+            let mut taps = 0;
+            for n in 1..200 {
+                menu.bare = menu.tab != 1;
+                let mut r = menu.screen();
+                if menu.tab == 1 && !read {
+                    r.craft_kind = None;
+                }
+                let now = t0 + Duration::from_secs(n);
+                let (at, _) = clicked(b.decide(&r, now));
+                b.clicked(at, now);
+                if menu.tab == 1 && r.craft_kinds.first() == Some(&at) {
+                    taps += 1;
+                    if ignored {
+                        b.no_reaction(at, now + Duration::from_millis(700));
+                        continue;
+                    }
+                }
+                b.reacted(at);
+                menu.press(&r, at);
+                if menu.closed {
+                    return (taps, menu.taps.len());
+                }
+            }
+            panic!("never closed the menu");
+        };
+        let t0 = Instant::now();
+        let at = |n: u64| t0 + Duration::from_secs(n * 300);
+        for works in [true, false] {
+            let mut b = real_brain(no_market());
+            // Found while no kind read as selected: the swords aren't known to work.
+            assert_eq!(trip(&mut b, at(0), false, false).1, 1);
+            assert_eq!(trip(&mut b, at(1), true, true), (3, 0));
+            if works {
+                assert_eq!(trip(&mut b, at(2), true, false).1, 1, "locked by one trip");
+            } else {
+                assert_eq!(trip(&mut b, at(2), true, true), (2, 0));
+                // (Nothing to craft: the next look is ten minutes later.)
+                assert_eq!(trip(&mut b, at(5), true, true), (0, 0), "found so twice");
+            }
+        }
+    }
+
+    #[test]
+    fn a_locked_first_kind_does_not_hide_the_others() {
+        // The first enchantment is locked, and which one shows doesn't read: the others are
+        // looked at all the same (the whole category used to be passed over).
+        let mut b = real_brain(no_market());
+        let shop = big("craft_slots_free_big_hud_960x540");
+        let trip = |b: &mut Brain, t0: Instant, read: bool| {
+            open_craft_menu(b, &shop, t0);
+            let mut menu = CraftMenu::on(0);
+            menu.bare = true;
+            menu.kind[4] = 1;
+            let mut taps = Vec::new();
+            for n in 1..200 {
+                let now = t0 + Duration::from_secs(n);
+                let mut r = menu.screen();
+                if menu.tab == 4 && !read {
+                    r.craft_kind = None;
+                }
+                let (at, _) = clicked(b.decide(&r, now));
+                b.clicked(at, now);
+                let kind = r.craft_kinds.iter().position(|&p| p == at);
+                if menu.tab == 4
+                    && let Some(k) = kind
+                {
+                    taps.push(k);
+                    if k == 0 || k == menu.kind[4] {
+                        b.no_reaction(at, now + Duration::from_millis(700));
+                        continue;
+                    }
+                }
+                b.reacted(at);
+                menu.press(&r, at);
+                if menu.closed {
+                    return taps;
+                }
+            }
+            panic!("never closed the menu: {taps:?}");
+        };
+        let t0 = Instant::now();
+        let look = |n: u64| t0 + Duration::from_secs(n * 15 * 60);
+        assert_eq!(trip(&mut b, look(0), true), [0, 2, 0], "tapped twice");
+        assert_eq!(trip(&mut b, look(1), true), [0, 2, 0], "and next time");
+        assert_eq!(trip(&mut b, look(2), false), [1, 2], "locked");
+        // Where no kind read, the one tapped first is only guessed to be showing: the one really
+        // showing (tapped for nothing) isn't locked for that, but tapped again each time.
+        let mut b = real_brain(no_market());
+        for n in 0..3 {
+            assert_eq!(trip(&mut b, look(n), false), [0, 1, 2, 1], "{n}");
+        }
+    }
+
+    #[test]
+    fn a_kind_that_works_is_never_locked() {
+        // Live: the game ignored taps on the seventh kind (armor's and weapons', which work),
+        // twice in a row, and the bot took it for locked: none of its recipes for an hour.
+        let mut b = real_brain(no_market());
+        let shop = big("craft_slots_free_big_hud_960x540");
+        let gloves = 6;
+        let first = Instant::now();
+        // A look through it all, with every tap on that kind of armor ignored (or only those
+        // from the kind before it): which kind showed when it was tapped.
+        let trip = |b: &mut Brain, t0: Instant, ignored: &dyn Fn(usize) -> bool| {
+            open_craft_menu(b, &shop, t0);
+            let mut menu = CraftMenu::on(0);
+            let mut from = Vec::new();
+            for n in 1..200 {
+                let now = t0 + Duration::from_secs(n);
+                let r = menu.screen();
+                let (at, _) = clicked(b.decide(&r, now));
+                b.clicked(at, now);
+                if menu.tab == 2 && r.craft_kinds.get(gloves) == Some(&at) {
+                    // Known to work once it has shown: no longer wait on a second miss.
+                    assert_eq!(b.knows_kind(at), t0 > first);
+                    assert_eq!(b.retries_kind(at), t0 == first && !from.is_empty());
+                    from.push(menu.kind[2]);
+                    if ignored(menu.kind[2]) {
+                        b.no_reaction(at, now + Duration::from_millis(700));
+                        continue;
+                    }
+                }
+                b.reacted(at);
+                menu.press(&r, at);
+                if menu.closed {
+                    return from;
+                }
+            }
+            panic!("never closed the menu: {from:?}");
+        };
+        let look = |n: u64| first + Duration::from_secs(n * 15 * 60);
+        assert_eq!(trip(&mut b, look(0), &|_| false), [5]);
+        // It ignored one tap: tapped once more, after the others.
+        assert_eq!(trip(&mut b, look(1), &|from| from == 5), [5, 9]);
+        // It ignores them all: tapped a few times on every look, never locked.
+        for n in 2..5 {
+            assert_eq!(
+                trip(&mut b, look(n), &|_| true),
+                [5, 9, 9, 9, 9],
+                "look {n}"
+            );
+        }
+        assert_eq!(trip(&mut b, look(5), &|_| false), [5]);
     }
 
     #[test]
@@ -4395,6 +6245,262 @@ mod bot {
         b.reacted(again);
         let (close, _) = clicked(b.decide(&swords, t1 + Duration::from_secs(3)));
         assert_eq!(close, swords.button(Button::Close).unwrap());
+    }
+
+    #[test]
+    fn a_crafting_kind_whose_tap_was_not_sent_is_not_taken_for_the_one_showing() {
+        let mut b = real_brain(Settings {
+            use_market: false,
+            ..Settings::default()
+        });
+        let t0 = Instant::now();
+        let mut one = big("craft_slots_free_big_hud_960x540");
+        one.craft_slots = Some(1);
+        open_craft_menu(&mut b, &one, t0);
+        // A menu whose showing kind can't be read off the bar.
+        let mut menu = CraftMenu::on(1);
+        menu.bare = true;
+        let screen = |m: &CraftMenu| {
+            let mut r = m.screen();
+            r.craft_kind = None;
+            r
+        };
+        let mut unsent = 0;
+        for n in 1..60 {
+            let now = t0 + Duration::from_secs(n);
+            let r = screen(&menu);
+            let Action::Click { at, why, .. } = b.decide(&r, now) else {
+                continue;
+            };
+            if r.craft_kinds.contains(&at) {
+                // The user was busy with the mouse: the same kind is tapped next, not passed over.
+                b.click_failed();
+                let (again, why2) = clicked(b.decide(&r, now + Duration::from_millis(100)));
+                assert_eq!(again, at, "{n}: {why}, then {why2}");
+                unsent += 1;
+            }
+            b.clicked(at, now + Duration::from_millis(100));
+            b.reacted(at);
+            menu.press(&r, at);
+            if menu.closed {
+                break;
+            }
+        }
+        assert!(unsent >= 3, "{unsent}");
+    }
+
+    #[test]
+    fn a_round_whose_first_click_was_not_sent_is_as_due_as_before() {
+        // Live, 143 of 439 presses on Craft were dropped for the bottom bar still sliding in,
+        // and the next came 8 s later: only a click that went in starts a round's timer.
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let off = || Settings {
+            use_market: false,
+            ..no_build()
+        };
+        let mut craft = big("craft_slots_free_big_hud_960x540");
+        craft.craft_slots = Some(1);
+        // (With crafts under way the mark hides how many slots are left.)
+        let mut notice = big("craft_notice_big_hud_960x540");
+        (notice.craft_slot_free, notice.craft_slots) = (false, None);
+        let mut quiet = read("crafts_ready_960x540.png");
+        quiet.buttons.retain(|(b, _)| *b != Button::CollectCraft);
+        quiet.bubbles.clear();
+        quiet.craft_slot_free = false;
+        let mut no_goals = quiet.clone();
+        no_goals.buttons.retain(|(b, _)| *b != Button::Goals);
+        let sale = read("sell_1280x673.png");
+        for (shop, button, settings) in [
+            (&craft, Button::Craft, off()),
+            (&notice, Button::Craft, off()),
+            (&quiet, Button::Goals, off()),
+            (&no_goals, Button::City, off()),
+        ] {
+            let want = shop.button(button).unwrap();
+            let mut b = real_brain(settings);
+            let (at, why) = clicked(b.decide(shop, t0));
+            assert_eq!(at, want, "{why}");
+            b.click_failed();
+            // A customer's sale in between doesn't lose it either.
+            act(&mut b, &sale, ms(400));
+            let (at, why) = clicked(b.decide(shop, ms(800)));
+            assert_eq!(at, want, "{button:?}: {why}");
+            // Sent, it counts: not again at once (the sale drops the round).
+            b.clicked(at, ms(800));
+            b.reacted(at);
+            act(&mut b, &sale, ms(1_200));
+            let a = b.decide(shop, ms(1_600));
+            assert!(
+                !matches!(a, Action::Click { at, .. } if at == want),
+                "{button:?}: {a:?}"
+            );
+        }
+        // A look into expanding the shop.
+        let shop = Reading {
+            shop_level: Some(20),
+            ..build_shop(30_000_000)
+        };
+        let mut b = build_brain(Settings {
+            build_upgrades: false,
+            ..Settings::default()
+        });
+        let expands = |a: &Action| matches!(a, Action::Click { why, .. } if why.contains("expand"));
+        let a = b.decide(&shop, t0);
+        assert!(expands(&a), "{a:?}");
+        b.click_failed();
+        act(&mut b, &sale, ms(400));
+        let a = b.decide(&shop, ms(800));
+        assert!(expands(&a), "{a:?}");
+    }
+
+    #[test]
+    fn a_bottom_bar_button_is_pressed_only_once_it_holds_still() {
+        use coinkeeper::bot::BarSlide;
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let at = |craft: Option<u32>, city: Option<u32>| Reading {
+            buttons: [(Button::Craft, 880, craft), (Button::City, 60, city)]
+                .into_iter()
+                .filter_map(|(b, x, y)| Some((b, (x, y?))))
+                .collect(),
+            ..Reading::default()
+        };
+        let mut bar = BarSlide::default();
+        let rest = |bar: &BarSlide, n| [Button::Craft, Button::City].map(|b| bar.at_rest(b, ms(n)));
+        // Craft slides in, City after it (as live): each is waited for on its own.
+        bar.see(&at(Some(330), None), ms(0));
+        bar.see(&at(Some(312), None), ms(60));
+        bar.see(&at(Some(312), Some(330)), ms(210));
+        assert_eq!(rest(&bar, 259), [false, false]);
+        assert_eq!(rest(&bar, 260), [true, false]);
+        // City looks still for 179 ms, then moves on.
+        bar.see(&at(Some(312), Some(330)), ms(389));
+        assert_eq!(rest(&bar, 389), [true, false]);
+        bar.see(&at(Some(312), Some(312)), ms(390));
+        assert_eq!(rest(&bar, 589), [true, false]);
+        assert_eq!(rest(&bar, 590), [true, true]);
+        // Creeping on by 2 px a look is no rest, however long it goes on.
+        for n in 1..=20 {
+            bar.see(
+                &at(Some(312 - 2 * n), Some(312)),
+                ms(600 + 90 * u64::from(n)),
+            );
+            assert_eq!(rest(&bar, 600 + 90 * u64::from(n)), [n < 2, true], "{n}");
+        }
+        // Gone behind a menu, then back where it was: waited for afresh.
+        bar.see(&at(None, None), ms(5_000));
+        assert_eq!(rest(&bar, 5_000), [false, false]);
+        bar.see(&at(Some(272), Some(312)), ms(9_000));
+        assert_eq!(rest(&bar, 9_199), [false, false]);
+        assert_eq!(rest(&bar, 9_200), [true, true]);
+    }
+
+    #[test]
+    fn the_view_holds_still_once_the_camera_does_whoever_walks_about() {
+        use coinkeeper::bot::{VIEW_STILL_FOR, ViewStill};
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        // The shop floor's tiles with the camera at `camera`, and a customer at `walker`.
+        let look = |camera: u32, walker: u32| {
+            let px = (0..960 * 540).flat_map(|i| {
+                let (x, y) = (i % 960, i / 960);
+                let tile = ((x + camera) / 60 + y / 60) % 2 == 0;
+                let customer = (walker..walker + 50).contains(&x) && (200..300).contains(&y);
+                match (customer, tile) {
+                    (true, _) => [200, 40, 40, 255],
+                    (_, true) => [150, 120, 90, 255],
+                    _ => [60, 50, 40, 255],
+                }
+            });
+            Thumb::new(&Frame {
+                width: 960,
+                height: 540,
+                rgba: px.collect(),
+            })
+        };
+        let mut view = ViewStill::new(t0);
+        view.see(&look(0, 100), ms(500));
+        // Gliding: moved since the look before, at every look.
+        for (n, camera) in [(530, 10), (560, 20), (590, 30), (1_000, 40)] {
+            view.see(&look(camera, 100), ms(n));
+            assert_eq!(view.held(ms(n)), Duration::ZERO, "at {n} ms");
+        }
+        // At rest, the customer walking on: still since the last look that moved.
+        for (n, walker) in [(1_030, 110), (1_060, 140), (1_200, 300), (1_300, 340)] {
+            view.see(&look(40, walker), ms(n));
+            assert_eq!(view.held(ms(n)), Duration::from_millis(n - 1_000));
+        }
+        assert_eq!(view.held(ms(1_300)), VIEW_STILL_FOR);
+        // Off again: from the start.
+        view.see(&look(70, 340), ms(1_330));
+        view.see(&look(70, 340), ms(1_400));
+        assert_eq!(view.held(ms(1_400)), Duration::from_millis(70));
+    }
+
+    #[test]
+    fn a_crafting_card_that_did_not_react_is_tapped_again_but_never_past_the_free_slots() {
+        // Live: a card tap that did nothing was waited on for 5.2 s before the next.
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let mut b = real_brain(no_market());
+        let mut shop = big("craft_slots_free_big_hud_960x540");
+        shop.craft_slots = Some(1);
+        craft_trip(&mut b, &shop, &mut CraftMenu::on(1), s(0));
+        shop.craft_slots = Some(2);
+        open_craft_menu(&mut b, &shop, s(300));
+        let swords = CraftMenu::on(1).screen();
+        let (card, why) = clicked(b.decide(&swords, s(301)));
+        assert!(why.starts_with("Crafting"), "{why}");
+        b.clicked(card, s(301));
+        let missed = s(301) + Duration::from_millis(700);
+        b.no_reaction(card, missed);
+        // At once, the same card.
+        let (again, why) = clicked(b.decide(&swords, missed));
+        assert_eq!(again, card, "{why}");
+        b.clicked(again, missed);
+        b.no_reaction(again, missed + Duration::from_millis(700));
+        // Two slots were free, two taps sent: either may have started a craft unseen, so no
+        // third (a full queue offers a slot for gems).
+        let (at, why) = clicked(b.decide(&swords, s(303)));
+        assert_eq!(Some(at), swords.button(Button::Close), "{why}");
+    }
+
+    #[test]
+    fn a_card_held_back_does_not_keep_the_next_view_waiting() {
+        // Live: the first craft used up the materials, so the second tap on its card was held
+        // back; the best recipe left, in another view, had its card at the same spot, and
+        // waited 0.65 s for it to cool.
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let mut b = real_brain(no_market());
+        let mut shop = big("craft_slots_free_big_hud_960x540");
+        shop.craft_slots = Some(1);
+        craft_trip(&mut b, &shop, &mut CraftMenu::on(1), s(0));
+        shop.craft_slots = Some(2);
+        open_craft_menu(&mut b, &shop, s(300));
+        let swords = CraftMenu::on(1).screen();
+        let (card, _) = clicked(b.decide(&swords, s(301)));
+        b.held_briefly(card, s(301));
+        // The same view, the card craftable still: its spot cools first.
+        let ms = |n: u64| s(301) + Duration::from_millis(n);
+        assert!(matches!(b.decide(&swords, ms(50)), Action::Wait(_)));
+        // Used up: on to the armor, whose best card is moved to the spot held back.
+        let mut bare = swords.clone();
+        bare.craft_cards
+            .iter_mut()
+            .for_each(|c| c.craftable = false);
+        let (tab, why) = clicked(b.decide(&bare, ms(100)));
+        assert_eq!(tab, vision::craft_tab_at(bare.size, 2), "{why}");
+        b.clicked(tab, ms(150));
+        b.reacted(tab);
+        let mut armor = CraftMenu::on(2).screen();
+        armor.craft_cards.retain(|c| c.craftable);
+        armor.craft_cards.truncate(1);
+        armor.craft_cards[0].at = card;
+        let (at, why) = clicked(b.decide(&armor, ms(300)));
+        assert_eq!(at, card, "{why}");
+        assert!(why.starts_with("Crafting"), "{why}");
     }
 
     #[test]
@@ -4927,6 +7033,35 @@ mod bot {
         at_big(name)
     }
 
+    /// Paints `r` of `img` in the colour at its top left corner.
+    pub(super) fn wipe(img: &mut Image, r: Rect) {
+        let c = img.get(r.x, r.y);
+        for y in r.y..r.y + r.h {
+            for x in r.x..r.x + r.w {
+                img.px[(y * img.w + x) as usize] = c;
+            }
+        }
+    }
+
+    /// The new offer's price step at 4,200 gold (4,095, 130% of its base value 3,150, is the
+    /// target): the one at 3,300, its first two digits the 4 of "48 Hours" and the 2 of "12
+    /// Hours" (the same font and size, on the same plain box).
+    pub(super) fn offer_at_4200() -> Image {
+        let mut img = fixture("offer_price_up_big_hud_960x540");
+        for (from, x0, to, w) in [
+            ("offer_duration_48h_big_hud_960x540", 457, 474, 10),
+            ("offer_duration_big_hud_960x540", 465, 488, 11),
+        ] {
+            let digits = fixture(from);
+            for y in 361..384 {
+                for i in 0..w {
+                    img.px[(y * 960 + to + i) as usize] = digits.get(x0 + i, y);
+                }
+            }
+        }
+        img
+    }
+
     /// The listings with their finished trade taken away (collected first, see
     /// `collects_finished_market_trades`), so only the free slot and the "+" are left.
     fn listings() -> Reading {
@@ -5102,12 +7237,19 @@ mod bot {
         }
     }
 
+    /// What `b` does about `r`, showing since a moment before `now` (the number on a new
+    /// offer's step counts only once it has held still).
+    fn on_step(b: &mut Brain, r: &Reading, now: Instant) -> Action {
+        b.offer_shows(r, now - Duration::from_millis(100));
+        b.decide(r, now)
+    }
+
     #[test]
     fn fills_free_trade_slots_with_the_most_valuable_stacks() {
         let t0 = Instant::now();
         let s = |ms: u64| t0 + Duration::from_millis(ms);
         let mut b = real_brain(Settings::default());
-        let mut step = |r: &Reading, ms: u64| match b.decide(r, s(ms)) {
+        let mut step = |r: &Reading, ms: u64| match on_step(&mut b, r, s(ms)) {
             Action::Click { at, why, intent } => (at, why, intent),
             other => panic!("expected a click, got {other:?}"),
         };
@@ -5144,8 +7286,8 @@ mod bot {
         let (at, _, _) = step(&up, 10_000);
         assert_eq!(Some(at), up.button(Button::OfferMore));
         // (Still 3,300 a moment later: the press hasn't shown yet.)
-        assert!(matches!(b.decide(&up, s(10_500)), Action::Wait(_)));
-        let mut step = |r: &Reading, ms: u64| match b.decide(r, s(ms)) {
+        assert!(matches!(on_step(&mut b, &up, s(10_500)), Action::Wait(_)));
+        let mut step = |r: &Reading, ms: u64| match on_step(&mut b, r, s(ms)) {
             Action::Click { at, why, intent } => (at, why, intent),
             other => panic!("expected a click, got {other:?}"),
         };
@@ -5184,7 +7326,7 @@ mod bot {
                 (big("offer_quantity_big_hud_960x540"), 6_000),
                 (big("offer_quantity_max_big_hud_960x540"), 7_000),
             ] {
-                clicked(b.decide(&r, s(ms)));
+                clicked(on_step(&mut b, &r, s(ms)));
             }
             b
         };
@@ -5193,7 +7335,7 @@ mod bot {
         // "▶" decided on at 9.0 s, sent only at 10.2 s (the gap between clicks, a mouse in
         // use in Background mode).
         let mut b = started();
-        let (at, why) = clicked(b.decide(&r, s(9_000)));
+        let (at, why) = clicked(on_step(&mut b, &r, s(9_000)));
         assert_eq!(at, more, "{why}");
         assert!(!b.judges_by_number(at), "not sent yet");
         b.clicked(at, s(10_200));
@@ -5203,22 +7345,226 @@ mod bot {
         // At 11.0 s, 2 s after deciding but 0.8 s after sending, the price not changed yet is
         // no end of its range: wait for it (it used to stop raising and price it at 3,150).
         assert!(
-            matches!(b.decide(&r, s(11_000)), Action::Wait(_)),
+            matches!(on_step(&mut b, &r, s(11_000)), Action::Wait(_)),
             "{:?}",
-            b.decide(&r, s(11_000))
+            on_step(&mut b, &r, s(11_000))
         );
         // It changes: the next press.
         let up = big("offer_price_up_big_hud_960x540");
-        let (at, why) = clicked(b.decide(&up, s(11_200)));
+        let (at, why) = clicked(on_step(&mut b, &up, s(11_200)));
         assert_eq!(Some(at), up.button(Button::OfferMore), "{why}");
         // A press that really does nothing (the number still the same 1.5 s after it was
         // sent) is the end of its range: the price stands.
         let mut b = started();
-        let (at, _) = clicked(b.decide(&r, s(9_000)));
+        let (at, _) = clicked(on_step(&mut b, &r, s(9_000)));
         b.clicked(at, s(10_200));
-        assert!(matches!(b.decide(&r, s(11_600)), Action::Wait(_)));
-        let (at, why) = clicked(b.decide(&r, s(11_800)));
+        assert!(matches!(on_step(&mut b, &r, s(11_600)), Action::Wait(_)));
+        let (at, why) = clicked(on_step(&mut b, &r, s(11_800)));
         assert_eq!(Some(at), r.button(Button::Next), "{why}");
+    }
+
+    #[test]
+    fn a_new_offer_waits_for_its_next_screen_and_a_number_at_rest() {
+        let t0 = Instant::now();
+        let s = |ms: u64| t0 + Duration::from_millis(ms);
+        // An offer whose quantity is set: Next sent at 7.0 s.
+        let quantity = big("offer_quantity_max_big_hud_960x540");
+        let next = quantity.button(Button::Next).expect("Next");
+        let started = || {
+            let mut b = real_brain(Settings::default());
+            for (r, ms) in [
+                (listings(), 0),
+                (big("create_listing_big_hud_960x540"), 2_000),
+                (big("offer_picker_big_hud_960x540"), 4_000),
+                (big("offer_quantity_big_hud_960x540"), 6_000),
+                (quantity.clone(), 7_000),
+            ] {
+                let (at, _) = clicked(on_step(&mut b, &r, s(ms)));
+                b.clicked(at, s(ms));
+            }
+            b
+        };
+        // The dialog between two steps: its X shows, Next and the arrows don't (live, some
+        // 130 ms). Neither closed nor, while the quantity still shows, Next pressed again.
+        let mut between = quantity.clone();
+        between.offer = None;
+        between
+            .buttons
+            .retain(|(k, _)| matches!(k, Button::Close | Button::Back));
+        let close = between.button(Button::Close).expect("its X");
+        let mut b = started();
+        b.reacted(next);
+        for (r, ms) in [(&quantity, 7_100), (&between, 7_130), (&between, 7_230)] {
+            let a = on_step(&mut b, r, s(ms));
+            assert!(matches!(a, Action::Wait(_)), "{ms}: {a:?}");
+        }
+        // Still only that a second later: closed after all.
+        let (at, why) = clicked(on_step(&mut b, &between, s(8_100)));
+        assert_eq!(at, close, "{why}");
+        // The price step caught in passing, not read yet, and the quantity back on the next
+        // looks: its Next, at the same spot, isn't pressed again (that could skip the price).
+        let mut b = started();
+        b.reacted(next);
+        let mut passing = big("offer_price_big_hud_960x540");
+        passing.offer.as_mut().unwrap().value = None;
+        for (r, ms) in [(&passing, 7_710), (&quantity, 7_750), (&quantity, 7_820)] {
+            b.offer_shows(r, s(ms));
+            let a = b.decide(r, s(ms));
+            assert!(matches!(a, Action::Wait(_)), "{ms}: {a:?}");
+        }
+        // The price step shows, though no reaction to Next was seen: raised at once...
+        let mut b = started();
+        b.no_reaction(next, s(7_700));
+        let price = big("offer_price_big_hud_960x540");
+        let (more, _) = clicked(on_step(&mut b, &price, s(7_750)));
+        assert_eq!(Some(more), price.button(Button::OfferMore));
+        b.clicked(more, s(7_800));
+        // ...but a price just changed counts only once it held still (3,150 on its way to
+        // 3,300 can read as 300, which would press "▶" once too often)...
+        let up = big("offer_price_up_big_hud_960x540");
+        for (v, ms) in [(3150, 7_850), (300, 7_880), (300, 7_910), (4200, 7_950)] {
+            let r = with_value(up.clone(), v);
+            b.offer_shows(&r, s(ms));
+            let a = b.decide(&r, s(ms));
+            assert!(matches!(a, Action::Wait(_)), "{v}: {a:?}");
+        }
+        // ...and then Next, at the same spot as the quantity's, doesn't wait out a cooldown.
+        let (at, why) = clicked(b.decide(&with_value(up, 4200), s(8_020)));
+        assert_eq!(at, next, "{why}");
+        assert!(why.contains("4200 gold each"), "{why}");
+    }
+
+    #[test]
+    fn a_press_on_a_new_offer_is_held_back_once_its_numbers_changed() {
+        use coinkeeper::bot::Recheck;
+        let frame = |img: &Image| Frame {
+            width: img.w,
+            height: img.h,
+            rgba: img
+                .px
+                .iter()
+                .flat_map(|p| [p[0], p[1], p[2], 255])
+                .collect(),
+        };
+        let hud = vision::HUD_SIZES[1];
+        // "▶" and Next decided on at 3,300: the arrow looks the same whatever the price.
+        let shown = frame(&fixture("offer_price_up_big_hud_960x540"));
+        let r = big("offer_price_up_big_hud_960x540");
+        let later = frame(&offer_at_4200());
+        let price = |f: &Frame| {
+            let r = Library::get().read(&Canvas::from_frame_hud(f, hud));
+            r.offer.and_then(|f| f.value)
+        };
+        assert_eq!((price(&shown), price(&later)), (Some(3_300), Some(4_200)));
+        for b in [Button::OfferMore, Button::OfferLess, Button::Next] {
+            let recheck = Recheck::new(&shown, &r, hud, r.button(b).unwrap());
+            assert_eq!(recheck.check(&shown), Ok(()), "{b:?}");
+            assert!(
+                recheck.check(&later).unwrap_err().contains("numbers"),
+                "{b:?}"
+            );
+        }
+        // Its X closes it whatever it reads.
+        let recheck = Recheck::new(&shown, &r, hud, r.button(Button::Close).unwrap());
+        assert_eq!(recheck.check(&later), Ok(()));
+        // What comes in after tax, not read when Next was decided on, reads now (it may not
+        // match the price set): held back, to be judged first.
+        let full = fixture("offer_duration_big_hud_960x540");
+        let mut unread = full.clone();
+        wipe(&mut unread, Rect::new(576, 318, 60, 20));
+        let unread = frame(&unread);
+        let r = Library::get().read(&Canvas::from_frame_hud(&unread, hud));
+        assert_eq!(r.offer.map(|f| f.info[1]), Some(None));
+        let recheck = Recheck::new(&unread, &r, hud, r.button(Button::Next).unwrap());
+        assert_eq!(recheck.check(&unread), Ok(()));
+        assert!(
+            recheck
+                .check(&frame(&full))
+                .unwrap_err()
+                .contains("numbers")
+        );
+    }
+
+    #[test]
+    fn confirm_is_held_back_once_any_row_of_the_offer_changed() {
+        use coinkeeper::bot::Recheck;
+        let frame = |img: &Image| Frame {
+            width: img.w,
+            height: img.h,
+            rgba: img
+                .px
+                .iter()
+                .flat_map(|p| [p[0], p[1], p[2], 255])
+                .collect(),
+        };
+        let hud = vision::HUD_SIZES[1];
+        let offer = |f: &Frame| {
+            let r = Library::get().read(&Canvas::from_frame_hud(f, hud));
+            r.offer.expect("the summary")
+        };
+        // 6 at 3,780 gold each after tax, for 12 hours.
+        let img = fixture("offer_summary_big_hud_960x540");
+        let shown = frame(&img);
+        let r = big("offer_summary_big_hud_960x540");
+        let confirm = r.button(Button::Confirm).expect("Confirm");
+        let recheck = Recheck::new(&shown, &r, hud, confirm);
+        assert_eq!(recheck.check(&shown), Ok(()));
+        let was = offer(&shown);
+        // One row at a time, by its own digits: the price's 3 as the quantity, its 7 over the 8
+        // (all the summary shows of the price is what each brings after tax), the 1 of 12 hours
+        // gone; and the gold coin turned into a gem's blue.
+        let copied = |(x, y): (u32, u32), (to_x, to_y): (u32, u32), w: u32, h: u32| {
+            let mut other = img.clone();
+            for (dx, dy) in (0..h).flat_map(|dy| (0..w).map(move |dx| (dx, dy))) {
+                let to = (to_y + dy) * img.w + to_x + dx;
+                other.px[to as usize] = img.get(x + dx, y + dy);
+            }
+            other
+        };
+        let mut hours = img.clone();
+        wipe(&mut hours, Rect::new(549, 325, 8, 14));
+        let mut coin = img.clone();
+        for y in 295..314 {
+            for x in 546..562 {
+                let p = &mut coin.px[y * 960 + x];
+                let [r, g, b] = p.map(i32::from);
+                if r > 190 && g > 80 && r - b > 120 {
+                    *p = [60, 160, 230];
+                }
+            }
+        }
+        for (what, other, want) in [
+            (
+                "quantity",
+                copied((567, 297), (593, 268), 9, 14),
+                OfferForm {
+                    value: Some(3),
+                    ..was
+                },
+            ),
+            (
+                "proceeds",
+                copied((579, 297), (585, 297), 6, 14),
+                OfferForm {
+                    info: [Some(3_770), None],
+                    ..was
+                },
+            ),
+            (
+                "duration",
+                hours,
+                OfferForm {
+                    hours: Some(2),
+                    ..was
+                },
+            ),
+            ("price in gold", coin, OfferForm { gold: false, ..was }),
+        ] {
+            let other = frame(&other);
+            assert_eq!(offer(&other), want, "{what}");
+            let held = recheck.check(&other).expect_err(what);
+            assert!(held.contains("numbers"), "{what}: {held}");
+        }
     }
 
     #[test]
@@ -5235,12 +7581,12 @@ mod bot {
                 (big("offer_quantity_big_hud_960x540"), 6_000),
                 (big("offer_quantity_max_big_hud_960x540"), 7_000),
             ] {
-                clicked(b.decide(&r, s(ms)));
+                clicked(on_step(&mut b, &r, s(ms)));
             }
             b
         };
         let closes = |b: &mut Brain, r: &Reading, ms: u64| {
-            let (at, why) = clicked(b.decide(r, s(ms)));
+            let (at, why) = clicked(on_step(b, r, s(ms)));
             assert_eq!(Some(at), r.button(Button::Close), "{why}");
         };
         // A price not in gold.
@@ -5255,28 +7601,30 @@ mod bot {
         closes(&mut started(Settings::default()), &r, 9_000);
         // A price over 3x the base value comes down ("◀"), never goes up.
         let r = with_value(big("offer_price_big_hud_960x540"), 9_600);
-        let (at, _) = clicked(started(Settings::default()).decide(&r, s(9_000)));
+        let (at, _) = clicked(on_step(&mut started(Settings::default()), &r, s(9_000)));
         assert_eq!(Some(at), r.button(Button::OfferLess));
         // Even a markup set far too high stops at 3x.
         let mut b = started(Settings {
             market_markup_pct: 1000,
             ..Settings::default()
         });
-        let (at, why) = clicked(b.decide(&with_value(r.clone(), 9_450), s(9_000)));
+        let (at, why) = clicked(on_step(&mut b, &with_value(r.clone(), 9_450), s(9_000)));
         assert_eq!(Some(at), r.button(Button::Next), "{why}");
         assert!(why.contains("(300%"), "{why}");
         // 48 hours comes back to 12 ("◀").
         let r = big("offer_duration_48h_big_hud_960x540");
         let mut b = started(Settings::default());
-        clicked(b.decide(
+        clicked(on_step(
+            &mut b,
             &with_value(big("offer_price_up_big_hud_960x540"), 4800),
             s(9_000),
         ));
-        let (at, _) = clicked(b.decide(&r, s(11_000)));
+        let (at, _) = clicked(on_step(&mut b, &r, s(11_000)));
         assert_eq!(Some(at), r.button(Button::OfferLess));
         // What comes in after tax not matching the price (4,320 is 90% of 4,800, not 4,200).
         let mut b = started(Settings::default());
-        clicked(b.decide(
+        clicked(on_step(
+            &mut b,
             &with_value(big("offer_price_up_big_hud_960x540"), 4200),
             s(9_000),
         ));
@@ -5291,7 +7639,7 @@ mod bot {
                 ),
                 (big("offer_duration_big_hud_960x540"), 11_000),
             ] {
-                clicked(b.decide(&r, s(ms)));
+                clicked(on_step(&mut b, &r, s(ms)));
             }
             closes(&mut b, &wrong, 13_000);
         }
@@ -5300,11 +7648,15 @@ mod bot {
             market_keep: 30,
             ..Settings::default()
         });
-        clicked(b.decide(&listings(), s(0)));
-        clicked(b.decide(&big("create_listing_big_hud_960x540"), s(2_000)));
+        clicked(on_step(&mut b, &listings(), s(0)));
+        clicked(on_step(
+            &mut b,
+            &big("create_listing_big_hud_960x540"),
+            s(2_000),
+        ));
         closes(&mut b, &big("offer_picker_big_hud_960x540"), 4_000);
         // ...and not tried again this visit.
-        let (at, _) = clicked(b.decide(&listings(), s(6_000)));
+        let (at, _) = clicked(on_step(&mut b, &listings(), s(6_000)));
         assert_ne!(Some(at), listings().button(Button::MarketSlot));
         // An offer the bot didn't start is closed (never Next or Confirm).
         for (name, r) in [
@@ -5371,7 +7723,7 @@ mod bot {
                 ),
                 (duration, 11_000),
             ] {
-                clicked(b.decide(&r, s(ms)));
+                clicked(on_step(&mut b, &r, s(ms)));
             }
             b
         };
@@ -5380,12 +7732,25 @@ mod bot {
         let close = summary.button(Button::Close);
         // The real large-HUD summary, every row as set: Confirm.
         let mut b = set_up(Settings::default(), 21);
-        let (at, why, intent) = match b.decide(&summary, s(13_000)) {
+        let (at, why, intent) = match on_step(&mut b, &summary, s(13_000)) {
             Action::Click { at, why, intent } => (at, why, intent),
             other => panic!("{other:?}"),
         };
         assert_eq!((Some(at), intent), (confirm, Intent::ListOffer), "{why}");
         assert!(why.contains("6 at 4200 gold each"), "{why}");
+        // Sent: its dialog closes by itself. Its X isn't pressed meanwhile, whether the summary
+        // still shows or only the X does; a second later it is.
+        b.clicked(at, s(13_100));
+        b.reacted(at);
+        let mut fading = summary.clone();
+        fading.offer = None;
+        fading.buttons.retain(|(k, _)| *k == Button::Close);
+        for (r, ms) in [(&summary, 13_250), (&fading, 13_400), (&fading, 14_050)] {
+            let a = b.decide(r, s(ms));
+            assert!(matches!(a, Action::Wait(_)), "{ms}: {a:?}");
+        }
+        let (at, why) = clicked(b.decide(&fading, s(14_150)));
+        assert_eq!(Some(at), close, "{why}");
         // A row that doesn't read: no Confirm on a guess; a moment later it is closed.
         for unread in [
             |f: &mut OfferForm| f.value = None,
@@ -5395,9 +7760,9 @@ mod bot {
             let mut r = summary.clone();
             unread(r.offer.as_mut().unwrap());
             let mut b = set_up(Settings::default(), 21);
-            assert!(matches!(b.decide(&r, s(13_000)), Action::Wait(_)));
-            assert!(matches!(b.decide(&r, s(15_000)), Action::Wait(_)));
-            let (at, why) = clicked(b.decide(&r, s(20_000)));
+            assert!(matches!(on_step(&mut b, &r, s(13_000)), Action::Wait(_)));
+            assert!(matches!(on_step(&mut b, &r, s(15_000)), Action::Wait(_)));
+            let (at, why) = clicked(on_step(&mut b, &r, s(20_000)));
             assert_eq!(Some(at), close, "{why}");
         }
         // Read, but not as set: no gold coin, another price, quantity or duration.
@@ -5410,7 +7775,7 @@ mod bot {
             let mut r = summary.clone();
             wrong(r.offer.as_mut().unwrap());
             let mut b = set_up(Settings::default(), 21);
-            let (at, why) = clicked(b.decide(&r, s(13_000)));
+            let (at, why) = clicked(on_step(&mut b, &r, s(13_000)));
             assert_eq!(Some(at), close, "{why}");
             assert!(b.take_notes().iter().any(|n| n.contains("summary")));
         }
@@ -5420,7 +7785,7 @@ mod bot {
             market_keep: 16,
             ..Settings::default()
         });
-        let (at, why) = clicked(b.decide(&summary, s(13_000)));
+        let (at, why) = clicked(on_step(&mut b, &summary, s(13_000)));
         assert_eq!(Some(at), close, "{why}");
         // "In Inventory" misread high (30): the card's 21 counts, the smaller of the two.
         let mut b = set_up(Settings::default(), 30);
@@ -5428,7 +7793,7 @@ mod bot {
             market_keep: 16,
             ..Settings::default()
         });
-        let (at, why) = clicked(b.decide(&summary, s(13_000)));
+        let (at, why) = clicked(on_step(&mut b, &summary, s(13_000)));
         assert_eq!(Some(at), close, "{why}");
         // And the other way round: "In Inventory" 20, under the card's 21, counts.
         let mut b = set_up(Settings::default(), 20);
@@ -5436,7 +7801,19 @@ mod bot {
             market_keep: 15,
             ..Settings::default()
         });
-        let (at, why) = clicked(b.decide(&summary, s(13_000)));
+        let (at, why) = clicked(on_step(&mut b, &summary, s(13_000)));
+        assert_eq!(Some(at), close, "{why}");
+        // The market turned off meanwhile; or the user had the PC, so it may be an offer of theirs.
+        let mut b = set_up(Settings::default(), 21);
+        b.set_settings(Settings {
+            use_market: false,
+            ..Settings::default()
+        });
+        let (at, why) = clicked(on_step(&mut b, &summary, s(13_000)));
+        assert_eq!(Some(at), close, "{why}");
+        let mut b = set_up(Settings::default(), 21);
+        b.paused();
+        let (at, why) = clicked(on_step(&mut b, &summary, s(13_000)));
         assert_eq!(Some(at), close, "{why}");
         // The minimum listing value raised meanwhile: 6 x 3,780 = 22,680 after tax is too little.
         let mut b = set_up(Settings::default(), 21);
@@ -5444,7 +7821,7 @@ mod bot {
             market_min_listing: 22_681,
             ..Settings::default()
         });
-        let (at, why) = clicked(b.decide(&summary, s(13_000)));
+        let (at, why) = clicked(on_step(&mut b, &summary, s(13_000)));
         assert_eq!(Some(at), close, "{why}");
         assert!(b.take_notes().iter().any(|n| n.contains("22681 minimum")));
     }
@@ -5461,13 +7838,17 @@ mod bot {
                 market_min_listing: min,
                 ..Settings::default()
             });
-            clicked(b.decide(&listings(), s(0)));
-            clicked(b.decide(&big("create_listing_big_hud_960x540"), s(2_000)));
+            clicked(on_step(&mut b, &listings(), s(0)));
+            clicked(on_step(
+                &mut b,
+                &big("create_listing_big_hud_960x540"),
+                s(2_000),
+            ));
             b
         };
         // Not even all 20 spare (73,700 gold) would bring the minimum: the picker is closed.
         let mut b = to_picker(100_000);
-        let (at, why) = clicked(b.decide(&picker, s(4_000)));
+        let (at, why) = clicked(on_step(&mut b, &picker, s(4_000)));
         assert_eq!(Some(at), picker.button(Button::Close), "{why}");
         assert!(b.take_notes().iter().any(|n| n.contains("100000 gold")));
         assert!(
@@ -5482,9 +7863,9 @@ mod bot {
             (&picker, 4_000),
             (&big("offer_quantity_big_hud_960x540"), 6_000),
         ] {
-            clicked(b.decide(r, s(ms)));
+            clicked(on_step(&mut b, r, s(ms)));
         }
-        let (at, why) = clicked(b.decide(&quantity, s(7_000)));
+        let (at, why) = clicked(on_step(&mut b, &quantity, s(7_000)));
         assert_eq!(Some(at), quantity.button(Button::Close), "{why}");
         assert!(
             b.take_notes()
@@ -5501,9 +7882,9 @@ mod bot {
             (&picker, 4_000),
             (&big("offer_quantity_big_hud_960x540"), 6_000),
         ] {
-            clicked(b.decide(r, s(ms)));
+            clicked(on_step(&mut b, r, s(ms)));
         }
-        let (at, why) = clicked(b.decide(&quantity, s(7_000)));
+        let (at, why) = clicked(on_step(&mut b, &quantity, s(7_000)));
         assert_eq!(Some(at), quantity.button(Button::Next), "{why}");
     }
 
@@ -5748,6 +8129,21 @@ mod bot {
         }
         let (at, _) = clicked(real_brain(Settings::default()).decide(&dialog, s(0)));
         assert_eq!(Some(at), dialog.button(Button::Close));
+        // Nor one open after the "+" wasn't pressed (the user busy with the mouse, or the click
+        // held back): it's one they opened. Not pressed, the "+" is as due as it was before.
+        for held in [false, true] {
+            let (mut b, a) = buy(Settings::default());
+            let (at, _) = clicked(a);
+            if held {
+                b.held_briefly(at, s(1_000));
+            } else {
+                b.click_failed();
+                assert_eq!(clicked(b.decide(&full, s(1_500))).0, at);
+                b.click_failed();
+            }
+            let (at, why) = clicked(b.decide(&dialog, s(2_000)));
+            assert_eq!(Some(at), dialog.button(Button::Close), "held {held}: {why}");
+        }
         // Never even looked at with building off, or no slot buying.
         for settings in [
             Settings {
@@ -5899,6 +8295,64 @@ mod bot {
     }
 
     #[test]
+    fn an_x_is_pressed_with_a_gem_beside_it_but_not_with_a_gem_button_under_it() {
+        // Live, an offer for real money stayed open for minutes: the blue tip of its ribbon, by
+        // its X, passed for a gem price.
+        use coinkeeper::bot::Recheck;
+        let img = fixture("trade_slot_purchase_960x540.png");
+        let frame = |img: &Image| Frame {
+            width: img.w,
+            height: img.h,
+            rgba: (img.px.iter())
+                .flat_map(|p| [p[0], p[1], p[2], 255])
+                .collect(),
+        };
+        let r = read("trade_slot_purchase_960x540.png");
+        let x = r.button(Button::Close).expect("X");
+        // The HUD's gem icon, left of the X.
+        let shop = Canvas::new(fixture("shop_958x1000.png"));
+        let icon = shop
+            .image()
+            .crop(Rect::new(shop.image().w - 135, 0, 42, 40));
+        let mut gem = img.clone();
+        for v in 0..icon.h {
+            for u in 0..icon.w {
+                let (px, py) = (x.0 - 60 + u, x.1 - 20 + v);
+                gem.px[(py * img.w + px) as usize] = icon.get(u, v);
+            }
+        }
+        assert!(vision::costly_at(&gem, x), "a gem by the X");
+        let check = Recheck::new(&frame(&img), &r, 1.0, x);
+        assert_eq!(check.check(&frame(&gem)), Ok(()));
+        // Any other button there is held back.
+        let mut other = r.clone();
+        other.seen.iter_mut().for_each(|(label, _)| {
+            if label == "Close" {
+                *label = "Next".into();
+            }
+        });
+        let check_other = Recheck::new(&frame(&img), &other, 1.0, x);
+        let why = check_other.check(&frame(&gem)).unwrap_err();
+        assert!(why.contains("gems"), "{why}");
+        // And so is the X with a gem button in its place, or gone.
+        let mut button = img.clone();
+        for v in x.1 - 18..x.1 + 18 {
+            for u in x.0 - 60..x.0 + 60 {
+                button.px[(v * img.w + u) as usize] = [80, 215, 235];
+            }
+        }
+        let why = check.check(&frame(&button)).unwrap_err();
+        assert!(why.contains("gems"), "{why}");
+        let mut gone = img.clone();
+        for v in x.1 - 18..x.1 + 18 {
+            for u in x.0 - 60..x.0 + 60 {
+                gone.px[(v * img.w + u) as usize] = [90, 40, 70];
+            }
+        }
+        assert!(check.check(&frame(&gone)).is_err());
+    }
+
+    #[test]
     fn rechecks_the_target_right_before_clicking() {
         use coinkeeper::bot::Recheck;
         let img = fixture("goals_claim_960x540.png");
@@ -5930,6 +8384,12 @@ mod bot {
             }
         }
         assert!(check.check(&frame(&gems)).is_err());
+        // The window resized to the same shape reads just the same, but the click was aimed by
+        // its old size.
+        let bigger = img.resize(1280, 720);
+        assert_eq!(work_size(1280, 720), work_size(960, 540));
+        let why = check.check(&frame(&bigger)).unwrap_err();
+        assert!(why.contains("changed size"), "{why}");
 
         // A customer's bubble bobbing a few pixels between deciding and clicking is still that
         // customer; the bubble gone (they walked off, a dialog opened) is not.
@@ -5957,6 +8417,80 @@ mod bot {
             }
         }
         assert!(check.check(&frame(&gone)).is_err());
+    }
+
+    #[test]
+    fn a_part_of_a_read_sees_a_label_exactly_where_the_whole_read_does() {
+        // The check before a press looks only for what its target's label depends on. It has to
+        // miss and find the label exactly as a whole read does: on every screenshot, for every
+        // label any of them shows (a "Ready" in the city, a bubble behind a dialog...).
+        let labels: std::collections::BTreeSet<&str> = SCREENS
+            .iter()
+            .map(|s| s.0)
+            .chain(PIECES.iter().map(|p| p.0))
+            .flat_map(|n| vision::HUD_SIZES.map(|h| read_hud(n, h)))
+            .flat_map(|r| r.seen.iter().map(|(l, _)| l.as_str()))
+            .collect();
+        let lib = Library::get();
+        let checked = Mutex::new(HashMap::new());
+        each_screen(|name, hud| {
+            let c = Canvas::with_hud(fixture(name), hud);
+            let whole = read_hud(name, hud);
+            for &label in &labels {
+                let Some(part) = lib.seen_as(&c, label) else {
+                    continue;
+                };
+                let seen = whole.seen.iter().filter(|(l, _)| l == label);
+                let seen: Vec<Rect> = seen.map(|&(_, r)| r).collect();
+                assert_eq!(part, seen, "{label} on {name} at HUD {hud}");
+                *checked.lock().unwrap().entry(label).or_insert(0) += seen.len();
+            }
+        });
+        // What most presses land on is checked that way, and was there to be seen.
+        let checked = checked.into_inner().unwrap();
+        for label in [
+            "Customer",
+            "Talk",
+            "Sell",
+            "Surcharge",
+            "Discount",
+            "Refuse",
+            "CollectCraft",
+            "Craftable",
+            "Craft",
+            "Close",
+            "City",
+        ] {
+            assert!(checked.get(label).is_some_and(|&n| n > 0), "{label}");
+        }
+        // A Sell button counts, but not with the "Warning!" up (no screenshot has one that still
+        // matches behind it, so put one there).
+        let sale = Canvas::new(fixture("sell_1280x673.png"));
+        let sell = lib.seen_as(&sale, "Sell").unwrap()[0];
+        let button = sale.image().crop(sell);
+        let warning = Canvas::new(fixture("refuse_warning_1600x900.png"));
+        let mut blank = warning.image().clone();
+        blank.px.fill([0; 3]);
+        for (name, img, counts) in [
+            ("nothing else", &blank, 1),
+            ("the warning", warning.image(), 0),
+        ] {
+            let mut img = img.clone();
+            for y in 0..button.h {
+                let (to, from) = ((sell.y + y) * img.w + sell.x, y * button.w);
+                img.px[to as usize..][..button.w as usize]
+                    .copy_from_slice(&button.px[from as usize..][..button.w as usize]);
+            }
+            let c = Canvas::new(img);
+            assert_eq!(lib.seen_as(&c, "Sell").unwrap().len(), counts, "{name}");
+            let whole = lib.read(&c);
+            let whole = whole.seen.iter().filter(|(l, _)| l == "Sell").count();
+            assert_eq!(whole, counts, "{name}, the whole read");
+        }
+        // Anything not known to be told by a part of the read takes all of it.
+        let c = Canvas::new(fixture("shop_958x1000.png"));
+        assert_eq!(lib.seen_as(&c, "Back"), None);
+        assert_eq!(lib.seen_as(&c, "Tutorial arrow"), None);
     }
 
     #[test]
@@ -6963,6 +9497,14 @@ missing_requirements_960x540 1.6 |
                 "Close@430,76 Relist@363,268",
             ),
             ("offer_relisted_big_hud_960x540 1.6", "Close@430,76"),
+            (
+                "craft_begun_big_hud_960x540 1.6",
+                "Close@574,61 CraftAgain@155,194",
+            ),
+            // v0.5.1: an NPC's dialog, its first line and its next (no button: its marker is
+            // read as `more`).
+            ("dialog_line_one_big_hud_960x540 1.6", ""),
+            ("dialog_line_two_big_hud_960x540 1.6", ""),
         ];
         let mut want: std::collections::BTreeMap<String, String> = V030_BUTTONS
             .lines()
@@ -7711,6 +10253,56 @@ missing_requirements_960x540 1.6 |
     }
 
     #[test]
+    fn a_request_is_filled_only_with_its_numbers_still_the_same() {
+        use coinkeeper::bot::Recheck;
+        let name = "fulfill_request_big_hud_960x540";
+        let r = at_big(name);
+        let img = fixture(name);
+        let frame = |img: &Image| Frame {
+            width: img.w,
+            height: img.h,
+            rgba: (img.px.iter())
+                .flat_map(|p| [p[0], p[1], p[2], 255])
+                .collect(),
+        };
+        let hud = vision::HUD_SIZES[1];
+        let gain = r.button(Button::FillRequest).unwrap();
+        // "In Inventory", up and right of Gold Gain, no longer reads 23 (the last digit gone).
+        let label = r.seen.iter().find(|(l, _)| l == "FillRequest");
+        let label = label.expect("Gold Gain").1;
+        let k = label.w as f32 / 50.0 * img.w as f32 / r.size.0 as f32;
+        let mut later = img.clone();
+        let (x, y) = (label.x * img.w / r.size.0, label.y * img.h / r.size.1);
+        let (dx, up) = ((133.0 * k) as u32, (57.0 * k) as u32);
+        let row = Rect::new(x + dx, y - up, (50.0 * k) as u32, (18.0 * k) as u32);
+        wipe(&mut later, row);
+        let fill = Recheck::new(&frame(&img), &r, hud, gain);
+        assert_eq!(fill.check(&frame(&img)), Ok(()));
+        let held = fill.check(&frame(&later)).unwrap_err();
+        assert!(held.contains("request"), "{held}");
+        // Its X closes it whatever it reads.
+        let close = Recheck::new(&frame(&img), &r, hud, r.button(Button::Close).unwrap());
+        assert_eq!(close.check(&frame(&later)), Ok(()));
+        // Only filling it is held back when the settings (how many to keep) change meanwhile.
+        assert!(fill.gives_away() && !close.gives_away());
+    }
+
+    #[test]
+    fn a_click_that_may_have_been_sent_isnt_taken_for_one_called_off() {
+        // (Stop pressed while the game stalls on a market buy: its price is still charged.)
+        use coinkeeper::game::screen;
+        for e in [
+            screen::CLICK_CANCELLED_ERR,
+            screen::CLICK_STALE_ERR,
+            screen::USER_BUSY_ERR,
+            screen::USER_ACTIVE_ERR,
+        ] {
+            assert!(screen::never_sent(e), "{e}");
+        }
+        assert!(!screen::never_sent("The game isn't answering."));
+    }
+
+    #[test]
     fn keeps_the_stock_and_only_fills_requests_it_opened() {
         let t = |s| Instant::now() + Duration::from_secs(s);
         let deal = at_big("fulfill_request_big_hud_960x540");
@@ -7721,13 +10313,22 @@ missing_requirements_960x540 1.6 |
             (Some(at), intent),
             (deal.button(Button::Close), Intent::Close)
         );
+        // Nor one open after the user had the PC: it may be one they opened.
+        let tab = at_big("market_requests_big_hud_960x540");
+        let mut b = real_brain(Settings::default());
+        press(&mut b, &tab, t(0));
+        b.paused();
+        let (at, intent, _) = press(&mut b, &deal, t(2));
+        assert_eq!(
+            (Some(at), intent),
+            (deal.button(Button::Close), Intent::Close)
+        );
         // Keeping 23 of each item: the 23rd isn't sold...
         let mut b = real_brain(Settings {
             market_keep: 23,
             request_sell_last: false,
             ..Settings::default()
         });
-        let tab = at_big("market_requests_big_hud_960x540");
         press(&mut b, &tab, t(0));
         let (at, intent, why) = press(&mut b, &deal, t(2));
         assert_eq!(
@@ -8219,41 +10820,15 @@ missing_requirements_960x540 1.6 |
     #[test]
     fn expands_the_shop_through_design_and_edit_shop() {
         let t0 = Instant::now();
-        let design = Reading {
-            size: (600, 338),
-            buttons: vec![
-                (Button::EditShop, (566, 313)),
-                (Button::DesignDone, (301, 304)),
-            ],
-            ..Reading::default()
-        };
-        let edit = Reading {
-            size: (600, 338),
-            buttons: vec![
-                (Button::ExpandPlot, (203, 120)),
-                (Button::GoBack, (300, 304)),
-            ],
-            ..Reading::default()
-        };
-        let dialog = Reading {
-            size: (600, 338),
-            gold: Some(30_000_000),
-            expand_price: Some(1_000_000),
-            buttons: vec![(Button::ExpandGold, (231, 258)), (Button::Close, (429, 85))],
-            ..Reading::default()
-        };
+        let (steps, dialog) = expand_screens();
         // Design, Edit Shop, a "+" plot, then the gold Expand (or, over the limit, the X).
         let expand = |s: Settings| {
             let mut b = build_brain(s);
             trust_gold(&mut b, 30_000_000);
             let mut t = t0;
-            for (r, want) in [
-                (&build_shop(30_000_000), (250, 312)),
-                (&design, (566, 313)),
-                (&edit, (203, 120)),
-            ] {
+            for (r, want) in &steps {
                 let (at, why) = clicked(b.decide(r, t));
-                assert_eq!(at, want, "{why}");
+                assert_eq!(at, *want, "{why}");
                 t += Duration::from_secs(2);
             }
             act(&mut b, &dialog, t)
@@ -8275,6 +10850,213 @@ missing_requirements_960x540 1.6 |
         // An "Expand Shop" it didn't come for is closed.
         let (at, _) = clicked(build_brain(Settings::default()).decide(&dialog, t0));
         assert_eq!(at, (429, 85));
+    }
+
+    /// A screen, and the spot tapped on it.
+    type Tap = (Reading, (u32, u32));
+
+    /// What a look into expanding the shop goes through, up to the "+" plot, and the spots it
+    /// taps there; then the "Expand Shop" dialog.
+    fn expand_screens() -> ([Tap; 3], Reading) {
+        let screen = |buttons: &[(Button, (u32, u32))]| Reading {
+            size: (600, 338),
+            gold: Some(30_000_000),
+            buttons: buttons.to_vec(),
+            ..Reading::default()
+        };
+        let design = screen(&[
+            (Button::EditShop, (566, 313)),
+            (Button::DesignDone, (301, 304)),
+        ]);
+        let edit = screen(&[
+            (Button::ExpandPlot, (203, 120)),
+            (Button::GoBack, (300, 304)),
+        ]);
+        let dialog = Reading {
+            expand_price: Some(1_000_000),
+            ..screen(&[(Button::ExpandGold, (231, 258)), (Button::Close, (429, 85))])
+        };
+        let steps = [
+            (build_shop(30_000_000), (250, 312)),
+            (design, (566, 313)),
+            (edit, (203, 120)),
+        ];
+        (steps, dialog)
+    }
+
+    /// From the shop to the tap on a "+" plot, sent at the time returned.
+    fn to_expand_plot(b: &mut Brain, t0: Instant) -> Instant {
+        trust_gold(b, 30_000_000);
+        let mut t = t0;
+        for (r, want) in &expand_screens().0 {
+            t += Duration::from_secs(2);
+            assert_eq!(act(b, r, t).0, *want);
+        }
+        t
+    }
+
+    #[test]
+    fn a_paying_click_never_sent_is_tried_again_and_a_sent_one_is_not() {
+        // The paying click dropped (the user moving the mouse, another play mode): the dialog
+        // was then closed as not the bot's own, and the purchase put off for hours.
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut full = listings();
+        full.buttons.retain(|(b, _)| *b != Button::MarketSlot);
+        let slot = at_big("slot_purchase_big_hud_960x540");
+        let expand_only = || Settings {
+            build_upgrades: false,
+            ..Settings::default()
+        };
+        // Each at its dialog, what pays there, and where the next look for one begins.
+        type Case = (Intent, Reading, Button, Reading, Box<dyn Fn() -> Brain>);
+        let to_slot = full.clone();
+        let cases: [Case; 3] = [
+            (
+                Intent::Upgrade,
+                upgrade_dialog(Furniture::Rack, 100_000, 30_000_000),
+                Button::UpgradeGold,
+                build_shop(30_000_000),
+                Box::new(move || {
+                    let mut b = build_brain(upgrades_only());
+                    to_upgrade_dialog(&mut b, t0);
+                    b
+                }),
+            ),
+            (
+                Intent::Expand,
+                expand_screens().1,
+                Button::ExpandGold,
+                build_shop(30_000_000),
+                Box::new(move || {
+                    let mut b = build_brain(expand_only());
+                    to_expand_plot(&mut b, t0);
+                    b
+                }),
+            ),
+            (
+                Intent::BuySlot,
+                slot,
+                Button::SlotGold,
+                full,
+                Box::new(move || {
+                    let mut b = real_brain(Settings::default());
+                    b.observe(&to_slot);
+                    b.observe(&to_slot);
+                    act(&mut b, &to_slot, t0 + ms(6_000));
+                    b
+                }),
+            ),
+        ];
+        for (intent, dialog, gold, before, start) in &cases {
+            let intent = *intent;
+            let pay = dialog.button(*gold).expect("gold button");
+            let close = dialog.button(Button::Close).expect("X");
+            let at_dialog = |b: &mut Brain, t: Instant| match b.decide(dialog, t) {
+                Action::Click { at, intent, .. } => (at, intent),
+                other => panic!("{intent:?}: {other:?}"),
+            };
+            let t = t0 + ms(8_000);
+            // Never sent, however long the user goes on (longer than a look may take): pressed
+            // as soon as it can be, still held to its price and gold.
+            let mut b = start();
+            for n in 0..100 {
+                assert_eq!(at_dialog(&mut b, t + ms(2_000 * n)), (pay, intent), "{n}");
+                assert!(b.spending().is_some());
+                b.click_failed();
+                assert_eq!(b.spending(), None);
+            }
+            let t = t + ms(200_000);
+            assert_eq!(at_dialog(&mut b, t), (pay, intent));
+            assert!(b.spending().is_some());
+            // Sent: never a second time, not even once its spot has cooled or a later click
+            // couldn't be sent.
+            b.clicked(pay, t);
+            for n in [500, 7_000, 14_000] {
+                assert_eq!(at_dialog(&mut b, t + ms(n)), (close, Intent::Close));
+                assert_eq!(b.spending(), None);
+                b.click_failed();
+            }
+            // Nor is another look begun.
+            let begins = |a: &Action| {
+                matches!(a, Action::Click { why, .. }
+                    if why.contains("expanding") || why.contains("furniture to upgrade")
+                        || why.contains("another trade slot"))
+            };
+            let a = b.decide(before, t + ms(21_000));
+            assert!(!begins(&a), "{intent:?}: {a:?}");
+            // One that failed partway may have been sent: not a second time either.
+            let mut b = start();
+            let t = t0 + ms(8_000);
+            assert_eq!(at_dialog(&mut b, t), (pay, intent));
+            b.pay_maybe_sent(t);
+            b.click_failed();
+            assert_eq!(at_dialog(&mut b, t + ms(500)), (close, Intent::Close));
+            // Never sent, and the dialog gone by the next look (the user closed it): looked for
+            // again at once, not hours later.
+            let mut b = start();
+            assert_eq!(at_dialog(&mut b, t), (pay, intent));
+            b.click_failed();
+            let a = b.decide(before, t + ms(500));
+            assert!(begins(&a), "{intent:?}: {a:?}");
+            // Never sent, for the user took the PC: a dialog open once they're done may be one
+            // they opened. Closed, not paid for; then looked for again.
+            let mut b = start();
+            assert_eq!(at_dialog(&mut b, t), (pay, intent));
+            b.click_failed();
+            b.paused();
+            assert_eq!(at_dialog(&mut b, t + ms(13_000)), (close, Intent::Close));
+            let a = b.decide(before, t + ms(20_000));
+            assert!(begins(&a), "{intent:?}: {a:?}");
+        }
+        // Held back (the price or gold no longer read the same): closed, and looked at again
+        // once the spot has cooled.
+        for (intent, dialog, gold, before, start) in &cases[..2] {
+            let mut b = start();
+            let t = t0 + ms(8_000);
+            assert_eq!(click_of(b.decide(dialog, t)).1, *intent);
+            b.held(dialog.button(*gold).unwrap(), t);
+            let looks = |a: Action| {
+                matches!(&a, Action::Click { why, .. }
+                    if why.contains("expanding") || why.contains("furniture to upgrade"))
+            };
+            assert!(!looks(b.decide(before, t + ms(1_000))), "{intent:?}");
+            assert!(looks(b.decide(before, t + ms(7_000))), "{intent:?}");
+        }
+    }
+
+    #[test]
+    fn a_look_into_expanding_waits_for_its_dialog() {
+        // Live, 4 looks of 4 that tapped a "+" plot: "Go back" pressed 90 to 359 ms after, the
+        // price never read.
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let (steps, dialog) = expand_screens();
+        let edit = &steps[2].0;
+        // The dialog up, its price not read yet (still growing): not one to close.
+        let unread = Reading {
+            expand_price: None,
+            ..dialog.clone()
+        };
+        let start = || {
+            let mut b = build_brain(Settings::default());
+            let t = to_expand_plot(&mut b, t0);
+            (b, t)
+        };
+        let (mut b, t) = start();
+        for (r, n) in [(edit, 90), (edit, 359), (&unread, 600), (edit, 950)] {
+            let a = b.decide(r, t + ms(n));
+            assert!(matches!(a, Action::Wait(_)), "{n}: {a:?}");
+        }
+        assert_eq!(
+            act(&mut b, &dialog, t + ms(980)),
+            ((231, 258), Intent::Expand)
+        );
+        // No dialog came: out again.
+        let (mut b, t) = start();
+        assert!(matches!(b.decide(edit, t + ms(300)), Action::Wait(_)));
+        let (at, why) = clicked(b.decide(edit, t + ms(1_100)));
+        assert_eq!(at, (300, 304), "{why}");
     }
 
     #[test]
@@ -8522,6 +11304,40 @@ missing_requirements_960x540 1.6 |
             assert_eq!(at, want, "{n}: {why}");
             b.clicked(at, s(n));
         }
+    }
+
+    #[test]
+    fn a_complete_passing_by_is_no_reason_to_recentre() {
+        // Live, v0.5.1 in testing: a "COMPLETE" out of view at the counter showed for a moment as
+        // the camera glided. 11 taps in 6 minutes, 8 held back (the tag gone by then), and 6
+        // of those still led to a trip through Design and Edit Shop.
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let quiet = build_shop(30_000_000);
+        let mut complete = quiet.clone();
+        complete
+            .buttons
+            .push((Button::FurnitureComplete, (303, 119)));
+        let taps = |a: &Action| matches!(a, Action::Click { at, .. } if *at == (303, 119));
+        let mut b = build_brain(no_build());
+        b.view_still(Duration::ZERO);
+        let a = b.decide(&complete, t0);
+        assert!(!taps(&a), "the view still moving: {a:?}");
+        // At rest it is tapped...
+        b.view_still(Duration::from_millis(300));
+        let a = b.decide(&complete, ms(300));
+        assert!(taps(&a), "{a:?}");
+        // ...but held back, the tag gone: the camera wasn't moved, nothing to bring back.
+        b.held((303, 119), ms(350));
+        let a = b.decide(&quiet, ms(500));
+        assert!(!recenters(&a), "{a:?}");
+        // One that went in may have moved it.
+        let a = b.decide(&complete, ms(8_000));
+        assert!(taps(&a), "{a:?}");
+        b.clicked((303, 119), ms(8_000));
+        b.reacted((303, 119));
+        let a = b.decide(&quiet, ms(9_000));
+        assert!(recenters(&a), "{a:?}");
     }
 
     #[test]
@@ -8807,6 +11623,166 @@ missing_requirements_960x540 1.6 |
         assert!(recenters(&a), "{a:?}");
     }
 
+    /// Design mode, and Edit Shop in it, as a re-centring sees them.
+    fn design_mode() -> Reading {
+        Reading {
+            size: (600, 338),
+            buttons: vec![
+                (Button::EditShop, (566, 313)),
+                (Button::DesignDone, (301, 304)),
+            ],
+            ..Reading::default()
+        }
+    }
+
+    fn edit_shop() -> Reading {
+        Reading {
+            size: (600, 338),
+            buttons: vec![(Button::GoBack, (300, 304))],
+            ..Reading::default()
+        }
+    }
+
+    /// A brain just back in the quiet `shop` from the city at `t0`: a re-centring is due.
+    fn back_from_city(settings: Settings, t0: Instant) -> Brain {
+        let mut b = build_brain(settings);
+        let city = Reading {
+            size: (600, 338),
+            buttons: vec![(Button::Shop, (29, 305)), (Button::Market, (141, 305))],
+            ..Reading::default()
+        };
+        assert_eq!(act(&mut b, &city, t0).0, (29, 305));
+        b
+    }
+
+    #[test]
+    fn a_recentring_goes_on_from_a_design_mode_that_opened_by_itself() {
+        // Live, v0.5.1: a tap on a "COMPLETE" there was no room for opened design mode while the
+        // Design press waited for the bottom bar: Design was then waited for, for 3 s, 9 times.
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut b = back_from_city(no_build(), t0);
+        let a = b.decide(&build_shop(30_000_000), ms(3_000));
+        assert!(recenters(&a), "{a:?}");
+        b.click_failed();
+        let a = b.decide(&design_mode(), ms(3_500));
+        assert!(recenters(&a), "{a:?}");
+        assert_eq!(clicked(a).0, (566, 313));
+        // Still the shop: Design again at once.
+        let mut b = back_from_city(no_build(), t0);
+        let shop = build_shop(30_000_000);
+        assert!(recenters(&b.decide(&shop, ms(3_000))));
+        b.click_failed();
+        let a = b.decide(&shop, ms(3_500));
+        assert!(recenters(&a), "{a:?}");
+        assert_eq!(Some(clicked(a).0), shop.button(Button::Design));
+    }
+
+    #[test]
+    fn nothing_is_started_from_a_shop_the_city_is_opening_over() {
+        // Live, v0.5.1: the shop still showed for 234 to 677 ms after City was pressed; Design was
+        // pressed in it (to look into expanding), the city opened, and Edit Shop was waited for.
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut shop = build_shop(30_000_000);
+        shop.buttons.push((Button::City, (29, 305)));
+        let mut b = real_brain(Settings {
+            build_upgrades: false,
+            use_market: false,
+            ..Settings::default()
+        });
+        trust_gold(&mut b, 30_000_000);
+        let (at, why) = clicked(b.decide(&shop, t0));
+        assert_eq!(at, (29, 305), "{why}");
+        b.clicked(at, t0);
+        b.reacted(at);
+        b.view_still(Duration::from_secs(5));
+        for n in [50, 300, 700] {
+            let a = b.decide(&with_customer(&shop), ms(n));
+            assert!(matches!(a, Action::Wait(_)), "{n}: {a:?}");
+        }
+        // Still the shop: the press wasn't taken, and is made once more...
+        let (at, why) = clicked(b.decide(&shop, ms(1_050)));
+        assert_eq!(at, (29, 305), "{why}");
+        b.clicked(at, ms(1_050));
+        assert!(matches!(b.decide(&shop, ms(1_500)), Action::Wait(_)));
+        // ...only once: then the shop's work goes on.
+        let (at, why) = clicked(b.decide(&shop, ms(2_100)));
+        assert!(why.contains("expanding"), "{at:?} {why}");
+    }
+
+    #[test]
+    fn a_press_an_errand_made_that_wasnt_taken_is_made_once_more() {
+        // Live, v0.5.1: Go back pressed while Edit Shop's camera still moved did nothing, and
+        // "Done" was waited for in Edit Shop for 3 s; a Done that did nothing cost 6 s.
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut b = back_from_city(no_build(), t0);
+        assert_eq!(
+            act(&mut b, &build_shop(30_000_000), ms(3_000)).0,
+            (250, 312)
+        );
+        assert_eq!(act(&mut b, &design_mode(), ms(3_500)).0, (566, 313));
+        assert_eq!(act(&mut b, &edit_shop(), ms(4_000)).0, (300, 304));
+        // (Not while the camera moves, nor sooner than the game may take.)
+        b.view_still(Duration::from_millis(100));
+        let a = b.decide(&edit_shop(), ms(5_100));
+        assert!(matches!(a, Action::Wait(_)), "{a:?}");
+        b.view_still(Duration::from_millis(400));
+        let a = b.decide(&edit_shop(), ms(4_900));
+        assert!(matches!(a, Action::Wait(_)), "{a:?}");
+        assert_eq!(act(&mut b, &edit_shop(), ms(5_200)).0, (300, 304));
+        // Its settle starts over with it, and the errand goes on.
+        let a = b.decide(&design_mode(), ms(5_500));
+        assert!(matches!(a, Action::Wait(_)), "{a:?}");
+        assert_eq!(act(&mut b, &design_mode(), ms(5_900)).0, (301, 304));
+        // Done not taken either: once more, and no more than that.
+        let a = b.decide(&design_mode(), ms(6_300));
+        assert!(matches!(a, Action::Wait(_)), "{a:?}");
+        let a = b.decide(&design_mode(), ms(7_000));
+        assert!(recenters(&a), "{a:?}");
+        let (at, _) = clicked(a);
+        assert_eq!(at, (301, 304));
+        b.clicked(at, ms(7_000));
+        let a = b.decide(&design_mode(), ms(8_100));
+        assert!(!recenters(&a), "{a:?}");
+    }
+
+    #[test]
+    fn a_quest_dialog_without_explore_is_closed_soon() {
+        // Live: of 77 quest areas opened, 61 showed no Explore (no heroes free) and were each
+        // waited on for 3 s; the other 16 showed it within 371 ms of the tap.
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut city = read("city_958x1000.png");
+        city.buttons.retain(|(k, _)| *k != Button::Complete);
+        let areas = read("quest_areas_960x540.png");
+        let team = read("quest_team_960x540.png");
+        let mut none = team.clone();
+        none.buttons.retain(|(k, _)| *k != Button::Explore);
+        let close = none.button(Button::Close).expect("the dialog's X");
+        let opened = || {
+            let mut b = real_brain(Settings {
+                use_market: false,
+                ..Settings::default()
+            });
+            act(&mut b, &city, t0);
+            act(&mut b, &areas, ms(1_000));
+            b.view_still(Duration::from_millis(500));
+            b
+        };
+        let mut b = opened();
+        assert!(matches!(b.decide(&none, ms(1_400)), Action::Wait(_)));
+        assert_eq!(clicked(b.decide(&none, ms(1_800))).0, close);
+        // Explore a little late is still pressed; the list of areas still up is no such dialog.
+        let mut b = opened();
+        assert!(matches!(b.decide(&none, ms(1_600)), Action::Wait(_)));
+        assert_eq!(act(&mut b, &team, ms(1_650)).1, Intent::QuestStart);
+        let mut list = none.clone();
+        list.buttons.push((Button::QuestArea, (262, 433)));
+        assert!(matches!(opened().decide(&list, ms(1_800)), Action::Wait(_)));
+    }
+
     #[test]
     fn a_quiet_shop_is_recentred_less_and_less_often() {
         // Live in v0.4.1 the shop was just quiet, and Design, Done ran every 3 minutes. Each
@@ -9043,20 +12019,24 @@ missing_requirements_960x540 1.6 |
             market_min_listing: 30_000,
             ..Settings::default()
         });
-        clicked(b.decide(&listings(), s(0)));
-        clicked(b.decide(&create, s(2_000)));
-        let (at, why) = clicked(b.decide(&picker, s(4_000)));
+        clicked(on_step(&mut b, &listings(), s(0)));
+        clicked(on_step(&mut b, &create, s(2_000)));
+        let (at, why) = clicked(on_step(&mut b, &picker, s(4_000)));
         assert_eq!(at, armor.at, "{why}");
-        clicked(b.decide(&big("offer_quantity_big_hud_960x540"), s(6_000)));
+        clicked(on_step(
+            &mut b,
+            &big("offer_quantity_big_hud_960x540"),
+            s(6_000),
+        ));
         // The game takes 6 of it in one offer (22,110 gold after tax): closed.
-        let (at, why) = clicked(b.decide(&quantity, s(7_000)));
+        let (at, why) = clicked(on_step(&mut b, &quantity, s(7_000)));
         assert_eq!(Some(at), quantity.button(Button::Close), "{why}");
         // The next visit: the helms (29 at 2,340 after tax: 67,860), not the armor again.
         let later = 7_000 + 16 * 60 * 1_000;
-        let (at, why) = clicked(b.decide(&listings(), s(later)));
+        let (at, why) = clicked(on_step(&mut b, &listings(), s(later)));
         assert_eq!(Some(at), listings().button(Button::MarketSlot), "{why}");
-        clicked(b.decide(&create, s(later + 2_000)));
-        let (at, why) = clicked(b.decide(&picker, s(later + 4_000)));
+        clicked(on_step(&mut b, &create, s(later + 2_000)));
+        let (at, why) = clicked(on_step(&mut b, &picker, s(later + 4_000)));
         assert_eq!(at, helms.at, "{why}");
     }
 
@@ -9433,7 +12413,7 @@ missing_requirements_960x540 1.6 |
             .filter(|&tap| tap == at)
             .count();
         assert!(tries > 0, "never tried again");
-        // A tap that got a reaction in between starts the count again.
+        // A tap that opened a customer's dialog in between starts the count again...
         let mut b = real_brain(Settings::default());
         for n in 0..6 {
             let now = t0 + Duration::from_secs(10 * n);
@@ -9444,8 +12424,78 @@ missing_requirements_960x540 1.6 |
                 b.no_reaction(tap, now + Duration::from_secs(3));
             } else {
                 b.reacted(tap);
+                b.decide(&sell_dialog(Some(50)), now + Duration::from_millis(300));
             }
         }
+        // ...but not one the game seemed to react to with no dialog after (live: the
+        // shopkeeper's gift bubble bobs; tapped 13 times in a row, every 7 s): the bubble still
+        // there after it is a miss.
+        let mut b = real_brain(Settings::default());
+        let mut taps = 0;
+        for n in 0..12 {
+            let now = t0 + Duration::from_secs(10 * n);
+            if let Action::Click { at: tap, .. } = b.decide(&r, now) {
+                b.clicked(tap, now);
+                if tap == at {
+                    taps += 1;
+                    if n % 2 == 0 {
+                        b.no_reaction(tap, now + Duration::from_millis(400));
+                    } else {
+                        b.reacted(tap);
+                    }
+                }
+            }
+        }
+        assert_eq!(taps, 3, "then left alone");
+        // A bubble just tapped isn't tapped again while its dialog may still be opening.
+        let mut b = real_brain(Settings::default());
+        let (tap, _) = clicked(b.decide(&r, t0));
+        b.clicked(tap, t0);
+        b.reacted(tap);
+        assert!(matches!(
+            b.decide(&r, t0 + Duration::from_millis(100)),
+            Action::Wait(_)
+        ));
+        // Nor is another (its dialog would come in over the tap): with two bubbles each
+        // seeming to react, they were tapped by turns, neither ever a miss.
+        let mut many = at_big("shop_customers_under_bar_big_hud_960x540");
+        many.buttons
+            .retain(|(k, _)| !matches!(k, Button::CollectCraft | Button::FurnitureComplete));
+        assert!(many.bubbles.len() >= 2);
+        let mut b = real_brain(Settings::default());
+        let (tap, why) = clicked(b.decide(&many, t0));
+        assert!(many.bubbles.iter().any(|b| b.center == tap), "{why}");
+        b.clicked(tap, t0 + Duration::from_millis(100));
+        b.reacted(tap);
+        for ms in [200, 500] {
+            match b.decide(&many, t0 + Duration::from_millis(ms)) {
+                Action::Wait(_) => {}
+                Action::Click { at, why, .. } => panic!("{ms} ms: {at:?} {why}"),
+            }
+        }
+        // Nor after the miss that gives up on one: its dialog may still come.
+        let mut b = real_brain(Settings::default());
+        let mut third = t0;
+        for n in 0..3 {
+            third = t0 + Duration::from_secs(10 * n);
+            let (tap, _) = clicked(b.decide(&r, third));
+            b.clicked(tap, third);
+            b.no_reaction(tap, third + Duration::from_millis(400));
+        }
+        let soon = b.decide(&many, third + Duration::from_millis(500));
+        assert!(matches!(soon, Action::Wait(_)), "{soon:?}");
+        clicked(b.decide(&many, third + Duration::from_millis(700)));
+        // Its dialog coming after all: that was a customer, and the next one there is served.
+        let mut b = real_brain(Settings::default());
+        for n in 0..3 {
+            third = t0 + Duration::from_secs(10 * n);
+            let (tap, _) = clicked(b.decide(&r, third));
+            b.clicked(tap, third);
+            b.no_reaction(tap, third + Duration::from_millis(400));
+        }
+        b.decide(&sell_dialog(Some(50)), third + Duration::from_millis(500));
+        let (tap, why) = clicked(b.decide(&r, third + Duration::from_secs(10)));
+        assert_eq!(tap, at, "{why}");
         // Misses minutes apart (lag now and then) don't add up to a dead bubble either.
         let mut b = real_brain(Settings::default());
         for n in 0..6 {
@@ -9472,9 +12522,10 @@ missing_requirements_960x540 1.6 |
         let at = r.bubbles[0].center;
         let t0 = Instant::now();
         let mut b = real_brain(Settings::default());
-        // Gives up on it from `from` (seconds), and returns when it is tapped next.
-        let give_up = |b: &mut Brain, from: u64| -> u64 {
-            let mut misses = 0;
+        // Gives up on it from `from` (seconds), `missed` taps on it already, and returns when it
+        // is tapped next (that tap a miss too, once the bubble is still there after it).
+        let give_up = |b: &mut Brain, from: u64, missed: u32| -> u64 {
+            let mut misses = missed;
             let mut s = from;
             while misses < 3 {
                 assert!(s < from + 10 * 60, "stopped tapping it ({misses} misses)");
@@ -9507,8 +12558,8 @@ missing_requirements_960x540 1.6 |
         };
         let mut from = 0;
         let mut gaps = vec![];
-        for _ in 0..4 {
-            let back = give_up(&mut b, from);
+        for n in 0..4 {
+            let back = give_up(&mut b, from, u32::from(n > 0));
             gaps.push((back - from) / 60);
             from = back;
         }
@@ -9519,7 +12570,7 @@ missing_requirements_960x540 1.6 |
             clicked(b.decide(&sell_dialog(Some(100)), t0 + Duration::from_secs(from + 2)));
         assert!(why.contains("customer"), "{why}");
         b.clicked(at, t0 + Duration::from_secs(from + 2));
-        let back = give_up(&mut b, from + 10);
+        let back = give_up(&mut b, from + 10, 0);
         assert_eq!((back - from - 10) / 60, 5);
     }
 
@@ -9750,6 +12801,16 @@ missing_requirements_960x540 1.6 |
         // Until "In Inventory" reads one more, it waits...
         assert!(matches!(b.decide(&cheap, t(5_000)), Action::Wait(_)));
         assert!(b.take_bought().is_empty());
+        // ...its prices gone for a moment or not (live, 223-447 ms after the press)...
+        let mut blink = cheap.clone();
+        blink.buy = None;
+        blink
+            .buttons
+            .retain(|(k, _)| !matches!(k, Button::BuyGold | Button::BuyGems));
+        for ms in [5_100, 5_400] {
+            let a = b.decide(&blink, t(ms));
+            assert!(matches!(a, Action::Wait(_)), "{ms}: {a:?}");
+        }
         // ...then counts it, and buys another.
         let mut one = cheap.clone();
         one.buy.as_mut().unwrap().stock = Some(1);
@@ -9780,6 +12841,60 @@ missing_requirements_960x540 1.6 |
         assert!(b.take_bought().is_empty());
         if let Action::Click { at, .. } = b.decide(&list, t(20_000)) {
             assert_ne!(Some(at), list.button(Button::OffersTab));
+        }
+    }
+
+    #[test]
+    fn an_item_open_after_the_user_had_the_pc_is_not_bought() {
+        let t0 = Instant::now();
+        let t = |s: u64| t0 + Duration::from_secs(s);
+        let cheap = at_big("buy_cheap_big_hud_960x540");
+        for paused in [false, true] {
+            let mut b = real_brain(cheap_rules());
+            press(&mut b, &quiet_listings(), t(0));
+            press(&mut b, &at_big("market_offers_big_hud_960x540"), t(2));
+            if paused {
+                b.paused();
+            }
+            b.observe(&cheap);
+            b.observe(&cheap);
+            let (at, intent, why) = press(&mut b, &cheap, t(20));
+            let want = if paused {
+                (Button::Close, Intent::Close)
+            } else {
+                (Button::BuyGold, Intent::MarketBuy)
+            };
+            assert_eq!((Some(at), intent), (cheap.button(want.0), want.1), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_buy_sent_before_the_user_had_the_pc_is_settled_after() {
+        let t0 = Instant::now();
+        let t = |s: u64| t0 + Duration::from_secs(s);
+        let cheap = at_big("buy_cheap_big_hud_960x540");
+        let offers = at_big("market_offers_big_hud_960x540");
+        // Another in stock by then: bought. None: it wasn't sold, and trading pauses.
+        for stock in [0, 1] {
+            let mut b = real_brain(Settings {
+                market_slot_max_price: 0,
+                ..cheap_rules()
+            });
+            press(&mut b, &quiet_listings(), t(0));
+            press(&mut b, &offers, t(2));
+            b.observe(&cheap);
+            b.observe(&cheap);
+            assert_eq!(press(&mut b, &cheap, t(4)).1, Intent::MarketBuy);
+            b.paused();
+            let mut after = cheap.clone();
+            after.buy.as_mut().unwrap().stock = Some(stock);
+            assert_eq!(press(&mut b, &after, t(17)).1, Intent::Close);
+            assert_eq!(b.take_bought().len() as u64, stock);
+            // The next visit, 16 minutes later.
+            let a = b.decide(&quiet_listings(), t(16 * 60));
+            let looks = matches!(a, Action::Click { at, .. }
+                if Some(at) == quiet_listings().button(Button::OffersTab));
+            assert_eq!(looks, stock == 1, "{a:?}");
         }
     }
 
@@ -9890,10 +13005,16 @@ missing_requirements_960x540 1.6 |
         // counted as bought.
         let mut f = open(gems(true, 10));
         click_of(f.decide(&dear, t(4)));
-        f.buy_maybe_sent();
+        f.pay_maybe_sent(t(4));
         f.click_failed();
         assert_eq!((f.trader.ledger.day_gems, f.trader.ledger.items), (2, 0));
         assert_eq!(f.buying(), None);
+        // Nor tried again a second later (each try would be charged): its dialog is closed.
+        let (at, intent) = click_of(f.decide(&dear, t(5)));
+        assert_eq!(
+            (Some(at), intent),
+            (dear.button(Button::Close), Intent::Close)
+        );
     }
 
     #[test]
@@ -9963,11 +13084,12 @@ mod live_settings {
     //! A running bot plays by settings changed mid-session, without Stop and Start. The bot
     //! loop runs for real, against a stand-in game showing real screenshots.
 
-    use super::bot::fixture;
-    use coinkeeper::bot::vision::{Button, Image, Reading};
+    use super::bot::{fixture, offer_at_4200, wipe};
+    use coinkeeper::bot::vision::{self, Button, Canvas, Image, Library, Reading, Rect};
     use coinkeeper::bot::{Action, Bot, Brain, Game, GameWindow};
     use coinkeeper::game::screen::{self, Frame};
     use coinkeeper::types::{BotStatus, PlayMode, Settings};
+    use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
@@ -9982,15 +13104,66 @@ mod live_settings {
         /// `game_path` of every look for the game.
         found: Vec<Option<PathBuf>>,
         launches: u32,
+        /// Every look of the bot loop (Idle mode only): when it began, and when its picture was
+        /// there. (The bot's own time for it is a little later, before anything else it does.)
+        looked: Vec<(Instant, Instant)>,
+        /// When each press was asked for (before its wait), and when it landed (the bot takes it
+        /// for sent a little later).
+        asked: Vec<Instant>,
+        landed: Vec<Instant>,
+        /// When the window first knew of each press the bot's log says got no reaction (only
+        /// with a [`Fake::record`]).
+        given_up: Vec<Instant>,
+        requested: Vec<Duration>,
         /// For every press, how long its screen had been showing.
         since_shown: Vec<Duration>,
+        /// ...and how many looks at it the bot loop took (Idle mode only).
+        looks: Vec<u32>,
+        /// For every press but the first, how long after the last one its look and it came.
+        since_press: Vec<(Duration, Duration)>,
+        /// Where each press landed (window pixels), and when.
+        at: Vec<((u32, u32), Instant)>,
+        /// ...and on which of [`Fake::screens`].
+        on: Vec<usize>,
+        /// Where the press [`Fake::moves_on`] waited for was to go.
+        moved_on_at: Option<(u32, u32)>,
         closes: u32,
     }
+
+    /// How long the bot waited for an answer to its press `i`, which never came: longer than the
+    /// first, no longer than the second. A machine that stalls moves the two apart, but never
+    /// past the time waited. (`None`: it hasn't given up on that press.)
+    fn patience(seen: &Seen, i: usize) -> Option<(Duration, Duration)> {
+        let landed = *seen.landed.get(i)?;
+        let next = seen.landed.get(i + 1);
+        let mut given_up = seen.given_up.iter().copied();
+        let given_up = given_up.find(|t| *t > landed && next.is_none_or(|n| t < n))?;
+        // The looks at it unanswered. The bot gave up at the last of them, and not yet at the one
+        // before: so it waits longer than from the first look (by when it had noted the press as
+        // sent) to the picture of that one.
+        let looks = seen.looked.iter();
+        let looks: Vec<_> = looks
+            .filter(|(began, done)| *began > landed && *done <= given_up)
+            .collect();
+        let more_than = match looks[..] {
+            [first, .., waiting, _] => waiting.1 - first.0,
+            _ => Duration::ZERO,
+        };
+        Some((more_than, given_up - landed))
+    }
+
+    /// Pictures shown one after the other, and how long each.
+    type Passing = Vec<(Arc<Frame>, Duration)>;
 
     struct Fake {
         /// What the game shows: each press moves on to the next of these (after the last, the
         /// first again), black for a moment in between so presses register.
         screens: Vec<Frame>,
+        /// What shows on the way to a screen (its index) instead of black.
+        on_the_way: Mutex<HashMap<usize, Passing>>,
+        /// ...or one for each look of the bot loop (Idle mode only), however long it takes for
+        /// it: the screen shows from the look after them on.
+        look_by_look: Mutex<HashMap<usize, Vec<Arc<Frame>>>>,
         shown: std::sync::atomic::AtomicUsize,
         /// Attaching for this play mode is refused while the window stays open.
         refuse: Mutex<Option<PlayMode>>,
@@ -10001,11 +13174,79 @@ mod live_settings {
         open: AtomicBool,
         /// Launching opens the window again.
         opens: AtomicBool,
+        /// Change straight to the next picture, without a black frame registering the press.
+        direct: AtomicBool,
         /// The picture gets a little brighter and darker every millisecond (an animation).
         flicker: AtomicBool,
         user_idle: Mutex<Duration>,
         /// A new frame at most this often, like a real game's frame rate (zero: at once).
         frame_gap: Mutex<Duration>,
+        /// How long the screen is black after a press.
+        blank: Mutex<Duration>,
+        /// How long each press waits before its look (as for the user's mouse to be still).
+        still_wait: Mutex<Duration>,
+        /// During the next press's wait the game moves on to its next screen by itself.
+        moves_on: AtomicBool,
+        /// Where the bot keeps its log, if a test wants [`Seen::given_up`].
+        record: Mutex<Option<PathBuf>>,
+    }
+
+    /// What a press landed on.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum On {
+        Button(Button),
+        /// A craftable card of the crafting menu, or one of its tabs.
+        Card,
+        CraftTab(usize),
+        Bubble,
+        /// The "more" marker of a dialog.
+        More,
+        Nothing,
+    }
+
+    impl On {
+        /// What `r` shows at `at`.
+        fn of(r: &Reading, at: (u32, u32)) -> Self {
+            let near = |p: (u32, u32)| p.0.abs_diff(at.0) <= 3 && p.1.abs_diff(at.1) <= 3;
+            if r.craft_cards.iter().any(|c| c.craftable && near(c.at)) {
+                Self::Card
+            } else if let Some(&(b, _)) = r.buttons.iter().find(|b| near(b.1)) {
+                Self::Button(b)
+            } else if r.offer_cards.iter().any(|c| near(c.at)) {
+                Self::Button(Button::OfferItem)
+            } else if let Some(t) = (0..5)
+                .filter(|_| r.craft_menu)
+                .find(|&t| near(vision::craft_tab_at(r.size, t)))
+            {
+                Self::CraftTab(t)
+            } else if r.bubbles.iter().any(|b| near(b.center)) {
+                Self::Bubble
+            } else if r.more.is_some_and(near) {
+                Self::More
+            } else {
+                Self::Nothing
+            }
+        }
+    }
+
+    /// The customer the game won't sell to, turned away: Sell, the popup's X, Refuse, Yes.
+    const REFUSED_SALE: [On; 4] = [
+        On::Button(Button::Sell),
+        On::Button(Button::Close),
+        On::Button(Button::Refuse),
+        On::Button(Button::ConfirmRefuse),
+    ];
+
+    fn frame_of(img: &Image) -> Frame {
+        Frame {
+            width: img.w,
+            height: img.h,
+            rgba: img
+                .px
+                .iter()
+                .flat_map(|p| [p[0], p[1], p[2], 255])
+                .collect(),
+        }
     }
 
     #[derive(Clone)]
@@ -10019,16 +13260,29 @@ mod live_settings {
         fn script_of(screens: Vec<Frame>) -> Self {
             Self(Arc::new(Fake {
                 screens,
+                on_the_way: Mutex::default(),
+                look_by_look: Mutex::default(),
                 shown: Default::default(),
                 refuse: Mutex::default(),
                 seen: Mutex::default(),
                 press: Mutex::default(),
                 open: AtomicBool::new(true),
                 opens: AtomicBool::new(true),
+                direct: AtomicBool::new(false),
                 flicker: AtomicBool::new(false),
                 user_idle: Mutex::new(Duration::MAX),
                 frame_gap: Mutex::new(Duration::ZERO),
+                blank: Mutex::new(Duration::from_millis(300)),
+                still_wait: Mutex::new(Duration::from_millis(100)),
+                moves_on: AtomicBool::new(false),
+                record: Mutex::default(),
             }))
+        }
+
+        fn direct(names: &[&str]) -> Self {
+            let fake = Self::script(names);
+            fake.0.direct.store(true, Ordering::SeqCst);
+            fake
         }
 
         fn showing(name: &str) -> Self {
@@ -10037,23 +13291,30 @@ mod live_settings {
 
         /// Showing the screenshots `names`, the next one after each press.
         fn script(names: &[&str]) -> Self {
-            let frame = |name: &str| {
-                let img: Image = fixture(name);
-                Frame {
-                    width: img.w,
-                    height: img.h,
-                    rgba: img
-                        .px
-                        .iter()
-                        .flat_map(|p| [p[0], p[1], p[2], 255])
-                        .collect(),
-                }
-            };
-            Self::script_of(names.iter().map(|n| frame(n)).collect())
+            Self::script_of(names.iter().map(|n| frame_of(&fixture(n))).collect())
         }
 
         fn seen(&self) -> Seen {
             self.0.seen.lock().unwrap().clone()
+        }
+
+        /// What each press so far landed on. This game moves on whatever is pressed: a test
+        /// that means a particular button has to look here.
+        fn pressed(&self) -> Vec<On> {
+            let seen = self.seen();
+            let mut read = HashMap::new();
+            let on = seen.at.iter().zip(&seen.on);
+            on.map(|(&(at, _), &screen)| {
+                let f = &self.0.screens[screen];
+                let r = read.entry(screen).or_insert_with(|| {
+                    let read = |hud| Library::get().read(&Canvas::from_frame_hud(f, hud));
+                    // (The usual size, unless the bigger one shows more.)
+                    let read = vision::HUD_SIZES.map(read).into_iter().rev();
+                    read.max_by_key(|r| (r.recognized(), r.seen.len())).unwrap()
+                });
+                On::of(r, (at.0 * r.size.0 / f.width, at.1 * r.size.1 / f.height))
+            })
+            .collect()
         }
     }
 
@@ -10078,8 +13339,13 @@ mod live_settings {
                 fake: self.0.clone(),
                 mode,
                 blank_until: None,
+                on_the_way: Vec::new(),
+                look_by_look: Vec::new(),
                 shown_at: Instant::now(),
                 last_frame: None,
+                looks: Default::default(),
+                look_began: Default::default(),
+                pressed_at: None,
             })
         }
 
@@ -10101,9 +13367,34 @@ mod live_settings {
         fake: Arc<Fake>,
         mode: PlayMode,
         blank_until: Option<Instant>,
+        /// What shows on the way to the screen showing now, each until when.
+        on_the_way: Vec<(Arc<Frame>, Instant)>,
+        look_by_look: Vec<Arc<Frame>>,
         /// When the screen showing now appeared (after the blank following a press).
         shown_at: Instant,
         last_frame: Option<Instant>,
+        /// Looks since the last press: in Idle mode the bot loop asks once each whether the user
+        /// is there (frames don't tell: the live view takes some of its own).
+        looks: std::cell::Cell<u32>,
+        /// A look of the bot loop began then, and has no picture yet.
+        look_began: std::cell::Cell<Option<Instant>>,
+        pressed_at: Option<Instant>,
+    }
+
+    impl FakeWindow {
+        /// Note the presses the bot has given up on since the last time (see
+        /// [`Seen::given_up`]).
+        fn note_given_up(&self) {
+            let Some(dir) = self.fake.record.lock().unwrap().clone() else {
+                return;
+            };
+            let log = std::fs::read_to_string(dir.join("activity.log")).unwrap_or_default();
+            let n = log.matches("No reaction to: ").count();
+            let mut seen = self.fake.seen.lock().unwrap();
+            if n > seen.given_up.len() {
+                seen.given_up.resize(n, Instant::now());
+            }
+        }
     }
 
     impl GameWindow for FakeWindow {
@@ -10115,6 +13406,7 @@ mod live_settings {
             if !self.is_open() {
                 return Err("closed".into());
             }
+            self.note_given_up();
             // Wait for the next frame, as capturing a real window does.
             let gap = *self.fake.frame_gap.lock().unwrap();
             if let Some(due) = self.last_frame.map(|t| t + gap) {
@@ -10125,7 +13417,19 @@ mod live_settings {
             }
             self.last_frame = Some(Instant::now());
             let screens = &self.fake.screens;
-            let s = &screens[self.fake.shown.load(Ordering::SeqCst) % screens.len()];
+            let now = Instant::now();
+            let passing = self.on_the_way.iter().find(|(_, until)| now < *until);
+            let passing = passing.map(|(f, _)| f).or_else(|| {
+                // (Only for a second: past that the bot rightly takes an arrow for one that did
+                // nothing, however few its looks.)
+                let soon = self.pressed_at? + Duration::from_secs(1) > now;
+                let look = (self.looks.get() as usize).saturating_sub(1);
+                self.look_by_look.get(look).filter(|_| soon)
+            });
+            let s = passing.map_or_else(
+                || &screens[self.fake.shown.load(Ordering::SeqCst) % screens.len()],
+                |f| &**f,
+            );
             let mut rgba = if self.blank_until.is_some_and(|t| Instant::now() < t) {
                 vec![0; s.rgba.len()]
             } else {
@@ -10143,11 +13447,16 @@ mod live_settings {
                 let lift = (ms / 3 % 30) as u8 + 1;
                 rgba.iter_mut().for_each(|v| *v = v.saturating_add(lift));
             }
-            Ok(Frame {
+            let frame = Frame {
                 width: s.width,
                 height: s.height,
                 rgba,
-            })
+            };
+            if let Some(began) = self.look_began.take() {
+                let mut seen = self.fake.seen.lock().unwrap();
+                seen.looked.push((began, Instant::now()));
+            }
+            Ok(frame)
         }
 
         fn is_open(&self) -> bool {
@@ -10155,26 +13464,35 @@ mod live_settings {
         }
 
         fn user_idle_for(&self) -> Duration {
+            self.looks.set(self.looks.get() + 1);
+            self.look_began.set(Some(Instant::now()));
             *self.fake.user_idle.lock().unwrap()
         }
 
         fn click_checked(
             &mut self,
-            _x: u32,
-            _y: u32,
+            x: u32,
+            y: u32,
             cancel: &dyn Fn() -> bool,
             still_valid: &mut dyn FnMut(&Frame, &mut dyn FnMut()) -> bool,
             _view: &mut dyn screen::View,
         ) -> Result<(), String> {
+            let (asked, requested) = (Instant::now(), self.shown_at.elapsed());
+            self.note_given_up();
             // Like Background mode waiting for the user's mouse to be still: a moment in which
             // the click can still be called off.
-            let until = Instant::now() + Duration::from_millis(100);
+            let until = Instant::now() + *self.fake.still_wait.lock().unwrap();
             while Instant::now() < until {
                 if cancel() {
                     return Err(screen::CLICK_CANCELLED_ERR.into());
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
+            if self.fake.moves_on.swap(false, Ordering::SeqCst) {
+                self.fake.shown.fetch_add(1, Ordering::SeqCst);
+                self.fake.seen.lock().unwrap().moved_on_at = Some((x, y));
+            }
+            let looked = Instant::now();
             let fresh = self.capture()?;
             if !still_valid(&fresh, &mut || {}) {
                 return Err(screen::CLICK_STALE_ERR.into());
@@ -10187,11 +13505,39 @@ mod live_settings {
             let shown = self.shown_at.elapsed();
             let mut seen = fake.seen.lock().unwrap();
             seen.clicks.push(self.mode);
+            seen.asked.push(asked);
+            seen.landed.push(Instant::now());
+            seen.requested.push(requested);
             seen.since_shown.push(shown);
+            seen.looks.push(self.looks.take());
+            let now = Instant::now();
+            if let Some(last) = self.pressed_at.replace(now) {
+                seen.since_press.push((looked - last, now - last));
+            }
+            seen.at.push(((x, y), now));
+            seen.on
+                .push(fake.shown.load(Ordering::SeqCst) % fake.screens.len());
             drop(seen);
-            fake.shown.fetch_add(1, Ordering::SeqCst);
-            self.blank_until = Some(Instant::now() + Duration::from_millis(300));
-            self.shown_at = Instant::now() + Duration::from_millis(300);
+            let to = (fake.shown.fetch_add(1, Ordering::SeqCst) + 1) % fake.screens.len();
+            let mut until = Instant::now();
+            self.on_the_way.clear();
+            let looks = fake.look_by_look.lock().unwrap().get(&to).cloned();
+            self.look_by_look = looks.unwrap_or_default();
+            if !self.look_by_look.is_empty() {
+                self.blank_until = None;
+            } else if let Some(way) = fake.on_the_way.lock().unwrap().get(&to) {
+                for (f, lasts) in way {
+                    until += *lasts;
+                    self.on_the_way.push((f.clone(), until));
+                }
+                self.blank_until = None;
+            } else if fake.direct.load(Ordering::SeqCst) {
+                self.blank_until = None;
+            } else {
+                until += *fake.blank.lock().unwrap();
+                self.blank_until = Some(until);
+            }
+            self.shown_at = until;
             Ok(())
         }
     }
@@ -10249,13 +13595,14 @@ mod live_settings {
 
     #[test]
     fn live_view_shows_thirty_pictures_a_second_while_the_bot_waits() {
-        // A screen the bot only waits on for now (nothing recognized, not yet time to tap past
-        // it), in a game that animates at 60 frames a second: a steady 30 pictures a second (it
-        // was 20, and before that 15 at most, and none at all during each wait).
+        // A screen the bot only waits on for now (nothing recognized; it taps past it after 4 s,
+        // and only what came before that counts), in a game that animates at 60 frames a second:
+        // a steady 30 pictures a second (it was 20, and before that 15 at most, and none at all
+        // during each wait). (A small window: a slow machine keeps up with its pictures.)
         let fake = FakeGame::new(Frame {
-            width: 1280,
-            height: 673,
-            rgba: vec![0; 1280 * 673 * 4],
+            width: 480,
+            height: 270,
+            rgba: vec![0; 480 * 270 * 4],
         });
         fake.0.flicker.store(true, Ordering::SeqCst);
         *fake.0.frame_gap.lock().unwrap() = Duration::from_millis(16);
@@ -10263,23 +13610,28 @@ mod live_settings {
         let times = Arc::new(Mutex::new(Vec::<Instant>::new()));
         let t = times.clone();
         bot.on_preview(move || t.lock().unwrap().push(Instant::now()));
-        std::thread::sleep(Duration::from_secs(4));
+        wait_for("2.5 s of pictures, or a tap", || {
+            times.lock().unwrap().len() >= 75 || !fake.seen().asked.is_empty()
+        });
         bot.stop();
-        assert!(fake.seen().clicks.is_empty(), "the bot clicked");
-        let times = times.lock().unwrap().clone();
-        // From the second picture on (the first look takes longer). The typical gap shows the
-        // pace; the overall rate only that it never runs ahead of it (a busy CI machine may
-        // stall a picture now and then).
-        assert!(times.len() >= 30, "only {} pictures in 4 s", times.len());
+        let mut times = times.lock().unwrap().clone();
+        if let Some(tap) = fake.seen().asked.first() {
+            times.retain(|t| t < tap);
+        }
+        // From the second picture on (the first look takes longer). The quickest ten gaps in a row
+        // show the pace: a busy machine only makes some longer, and at 20 a second ten took near
+        // 500 ms. The overall rate shows that it never runs ahead of 30 (from any of the first
+        // few on: one may have been held up on its way here).
+        assert!(times.len() >= 30, "only {} pictures", times.len());
         let times = &times[1..];
-        let fps = (times.len() - 1) as f64 / (times[times.len() - 1] - times[0]).as_secs_f64();
-        let mut gaps: Vec<u128> = times
-            .windows(2)
-            .map(|w| (w[1] - w[0]).as_millis())
-            .collect();
-        gaps.sort_unstable();
-        let median = gaps[gaps.len() / 2];
-        assert!((25..=45).contains(&median), "median gap {median} ms");
+        let end = times.len() - 1;
+        let fps = |i: usize| (end - i) as f64 / (times[end] - times[i]).as_secs_f64();
+        let fps = (0..10).map(fps).fold(f64::INFINITY, f64::min);
+        let ten = times.windows(11).map(|w| w[10] - w[0]).min().unwrap();
+        assert!(
+            ten <= Duration::from_millis(400),
+            "ten pictures in {ten:?} at best"
+        );
         assert!(fps <= 31.0, "{fps:.1} pictures/s");
     }
 
@@ -10350,6 +13702,120 @@ mod live_settings {
         assert_eq!(seen.attached, [PlayMode::Background], "re-attached");
         assert_eq!((seen.found.len(), seen.launches, seen.closes), (1, 0, 0));
         bot.stop();
+        let mut prices = fake.pressed();
+        let dialog = [Button::Sell, Button::Surcharge, Button::Discount].map(On::Button);
+        prices.retain(|p| dialog.contains(p));
+        prices.dedup();
+        assert_eq!(prices, dialog);
+    }
+
+    #[test]
+    fn lists_an_offer_press_by_press_without_waiting_out_its_arrows() {
+        // After an arrow, the next press goes by its number: no waiting out 700 ms (some 30
+        // looks) for a reaction the whole picture never shows. Looks, not time: a slow machine
+        // takes longer over each, never more of them. At most: the old number, one caught
+        // mid-change, then the new one until it has held still for 60 ms (4 more looks at 60
+        // pictures a second, 5 should the first be slow to come in).
+        let looks = list_an_offer();
+        assert!(
+            looks.iter().all(|&n| (2..=8).contains(&n)),
+            "looks from each arrow to the next press: {looks:?}"
+        );
+    }
+
+    /// The bot lists one offer in the stand-in game, every press checked: how many looks it took
+    /// from each of its three arrow presses to the next press.
+    fn list_an_offer() -> [u32; 3] {
+        let big = |name: &str| fixture(&format!("{name}_big_hud_960x540"));
+        // The listings with a free slot, their finished trade painted over.
+        let mut listings = big("market_listings");
+        let r = Library::get().read(&Canvas::with_hud(listings.clone(), vision::HUD_SIZES[1]));
+        let (x, y) = r.button(Button::CollectMarket).expect("a finished trade");
+        let (x, y) = (x * 960 / r.size.0, y * 540 / r.size.1);
+        wipe(&mut listings, Rect::new(x - 40, y - 14, 80, 28));
+        // The dialog between two steps: Next and the arrows gone, its X still there.
+        let between = |name: &str| {
+            let mut img = big(name);
+            wipe(&mut img, Rect::new(260, 350, 440, 125));
+            Arc::new(frame_of(&img))
+        };
+        // 3,300 on its way to 4,200, caught reading as 300.
+        let mut half = big("offer_price_up");
+        wipe(&mut half, Rect::new(472, 360, 16, 24));
+        // (What comes in after tax is for another price there: taken away.)
+        let mut duration = big("offer_duration");
+        wipe(&mut duration, Rect::new(576, 318, 60, 20));
+        let fake = FakeGame::script_of(
+            [
+                &big("shop"),
+                &listings,
+                &big("create_listing"),
+                &big("offer_picker"),
+                &big("offer_quantity"),
+                &big("offer_quantity_max"),
+                &big("offer_price"),
+                &big("offer_price_up"),
+                &offer_at_4200(),
+                &duration,
+                &big("offer_summary"),
+                &listings,
+            ]
+            .map(frame_of)
+            .into(),
+        );
+        // An arrow's number changes a look after its press; a step takes longer to show.
+        let ms = Duration::from_millis;
+        let still = |name: &str| Arc::new(frame_of(&big(name)));
+        *fake.0.on_the_way.lock().unwrap() = HashMap::from([
+            (6, vec![(between("offer_quantity_max"), ms(250))]),
+            (9, vec![(between("offer_price_up"), ms(250))]),
+        ]);
+        *fake.0.look_by_look.lock().unwrap() = HashMap::from([
+            (5, vec![still("offer_quantity")]),
+            (7, vec![still("offer_price")]),
+            (8, vec![still("offer_price_up"), Arc::new(frame_of(&half))]),
+        ]);
+        *fake.0.frame_gap.lock().unwrap() = ms(16);
+        let bot = Bot::start_with(
+            Settings {
+                mode: PlayMode::Idle,
+                ..quick()
+            },
+            fake.clone(),
+        );
+        wait_for("the offer's presses", || fake.seen().at.len() >= 11);
+        let at = fake.seen().at;
+        // From the quantity on: "⏭", Next, "▶" twice, Next, Next (12 hours), Confirm.
+        let (max, more, next) = ((660, 372), (611, 372), (580, 442));
+        let r = Library::get().read(&Canvas::with_hud(
+            big("offer_summary"),
+            vision::HUD_SIZES[1],
+        ));
+        let (x, y) = r.button(Button::Confirm).expect("the summary's Confirm");
+        let confirm = (x * 960 / r.size.0, y * 540 / r.size.1);
+        let presses = [max, next, more, more, next, next, confirm];
+        for (i, want) in presses.into_iter().enumerate() {
+            let got = at[4 + i].0;
+            assert!(
+                got.0.abs_diff(want.0) <= 40 && got.1.abs_diff(want.1) <= 15,
+                "press {i}: {got:?}, not {want:?}; {:?}",
+                bot.log()
+            );
+        }
+        wait_for("the offer listed", || bot.stats().offers_listed >= 1);
+        let log = bot.log();
+        assert!(
+            log.iter()
+                .any(|l| l.contains("for sale on the market: 6 at 4200 gold each")),
+            "{log:?}"
+        );
+        bot.stop();
+        assert_eq!(
+            fake.pressed()[1..4],
+            [Button::MarketSlot, Button::CreateOffer, Button::OfferItem].map(On::Button)
+        );
+        let looks = fake.seen().looks;
+        [4, 6, 7].map(|i| looks[i + 1])
     }
 
     #[test]
@@ -10381,6 +13847,10 @@ mod live_settings {
             "{log:?}"
         );
         bot.stop();
+        let pressed = fake.pressed();
+        for customer in [&pressed[..4], &pressed[5..9]] {
+            assert_eq!(customer, REFUSED_SALE, "{pressed:?}");
+        }
     }
 
     #[test]
@@ -10428,6 +13898,415 @@ mod live_settings {
             bot.log()
         );
         bot.stop();
+        let pressed = fake.pressed();
+        let sell = |p: &On| *p == On::Button(Button::Sell);
+        assert!(pressed.iter().all(sell), "{pressed:?}");
+    }
+
+    #[test]
+    fn a_dialogs_next_line_is_an_answer_even_when_the_marker_stays_put() {
+        let fake = FakeGame::direct(&[
+            "dialog_line_one_big_hud_960x540",
+            "dialog_line_two_big_hud_960x540",
+        ]);
+        let bot = Bot::start_with(quick(), fake.clone());
+        wait_for("the next line or a missed tap", || {
+            fake.seen().clicks.len() >= 2 || bot.log().iter().any(|s| s.starts_with("No reaction"))
+        });
+        bot.stop();
+        assert!(fake.seen().clicks.len() >= 2);
+        assert_eq!(fake.pressed()[0], On::More);
+    }
+
+    /// The first press in a game showing the shop with a free crafting slot, after `way` (the
+    /// second of all).
+    fn first_craft_press(way: &[(Arc<Frame>, Duration)]) -> Seen {
+        // Warm up the templates so their loading time can't stand in for the slide.
+        coinkeeper::bot::vision::Library::get();
+        // (The dialog's Sell first: `way` shows after a press.)
+        let fake = FakeGame::script(&["sell_1280x673", "craft_slots_free_big_hud_960x540"]);
+        *fake.0.blank.lock().unwrap() = Duration::ZERO;
+        if !way.is_empty() {
+            let mut ways = fake.0.on_the_way.lock().unwrap();
+            ways.insert(1, way.to_vec());
+        }
+        let bot = Bot::start_with(
+            Settings {
+                mode: PlayMode::Idle,
+                ..quick()
+            },
+            fake.clone(),
+        );
+        wait_for("a bar press", || fake.seen().clicks.len() >= 2);
+        bot.stop();
+        assert_eq!(fake.pressed()[1], On::Button(Button::Craft));
+        fake.seen()
+    }
+
+    #[test]
+    fn a_bottom_bar_tap_waits_until_the_bar_is_at_rest() {
+        // Live, its clicks waited 400 ms: 73 in run 26's 1,163 gaps. 200 ms at rest do.
+        let seen = first_craft_press(&[]);
+        let waited = seen.requested[1];
+        assert!(
+            waited >= Duration::from_millis(200),
+            "asked after {waited:?}"
+        );
+        // No look after those 200 ms still waits (timed by the looks, so a slow machine doesn't
+        // matter: see `a_non_sale_dialog_can_be_pressed_as_soon_as_it_settles`).
+        let (shown, asked) = (seen.landed[0], seen.asked[1]);
+        let looks: Vec<_> = (seen.looked.iter())
+            .filter(|l| l.0 > shown && l.1 < asked)
+            .collect();
+        assert!(looks.len() >= 2, "pressed at first sight");
+        if let [_, second, .., waiting, _] = looks[..] {
+            let waited = waiting.1 - second.0;
+            assert!(
+                waited < Duration::from_millis(300),
+                "still waiting at {waited:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bottom_bar_tap_waits_for_a_bar_still_sliding() {
+        let shop = fixture("craft_slots_free_big_hud_960x540");
+        // (Where Craft reads on `img`, in its pixels.)
+        let craft = |img: &Image| {
+            let c = Canvas::with_hud(img.clone(), vision::HUD_SIZES[1]);
+            let (w, h) = c.size();
+            let at = vision::Library::get().read(&c).button(Button::Craft)?;
+            Some((at.0 * img.w / w, at.1 * img.h / h))
+        };
+        let rest = craft(&shop).unwrap();
+        // The bar (the bottom 100 px) that much lower.
+        let lower = |by: u32| {
+            let mut img = shop.clone();
+            let (w, top) = (img.w as usize, (img.h - 100) as usize);
+            for y in (top..img.h as usize).rev() {
+                let from = y.saturating_sub(by as usize).max(top);
+                img.px.copy_within(from * w..(from + 1) * w, y * w);
+            }
+            img
+        };
+        let steps: Vec<_> = [15, 10, 5].map(lower).into();
+        for (img, by) in steps.iter().zip([15, 10, 5]) {
+            let at = craft(img).expect("Craft reads on the way");
+            assert!(
+                at.1.abs_diff(rest.1 + by) <= 1,
+                "{at:?} {by} px under {rest:?}"
+            );
+        }
+        let way: Vec<_> = steps
+            .iter()
+            .map(|i| (Arc::new(frame_of(i)), Duration::from_millis(100)))
+            .collect();
+        let seen = first_craft_press(&way);
+        let (waited, at) = (seen.requested[1], seen.at[1].0);
+        assert!(
+            waited >= Duration::from_millis(200),
+            "asked after {waited:?}"
+        );
+        assert!(
+            at.0.abs_diff(rest.0) < 30 && at.1.abs_diff(rest.1) < 15,
+            "{at:?}"
+        );
+    }
+
+    #[test]
+    fn dialogs_opened_back_to_back_each_get_their_own_lock() {
+        // The new customer takes the other's place without an intervening frame of the shop.
+        let fake = FakeGame::direct(&["sell_hero_960x540", "sell_1280x673"]);
+        let bot = Bot::start_with(quick(), fake.clone());
+        wait_for("the second Sell", || fake.seen().clicks.len() >= 2);
+        bot.stop();
+        assert_eq!(fake.pressed()[..2], [On::Button(Button::Sell); 2]);
+        let shown = fake.seen().requested[1];
+        assert!(
+            shown >= Duration::from_millis(380),
+            "requested after {shown:?}"
+        );
+    }
+
+    #[test]
+    fn waiting_for_the_game_polls_sooner_than_an_idle_shop() {
+        // An unchanged frame needs only one read. Count decisions, not live-view captures.
+        let fake = FakeGame::new(Frame {
+            width: 480,
+            height: 270,
+            rgba: vec![0; 480 * 270 * 4],
+        });
+        let bot = Bot::start_with(
+            Settings {
+                tick_ms: 100,
+                ..quick()
+            },
+            fake,
+        );
+        wait_for(
+            "the first look",
+            || matches!(bot.status(), BotStatus::Running(s) if s.contains("recognize")),
+        );
+        let start = Instant::now();
+        let mut peak = 0.0_f32;
+        while start.elapsed() < Duration::from_secs(2) && peak < 15.0 {
+            std::thread::sleep(Duration::from_millis(20));
+            peak = peak.max(bot.stats().fps);
+        }
+        bot.stop();
+        assert!(
+            peak >= 15.0,
+            "{peak} looks per second with a 100 ms idle tick"
+        );
+    }
+
+    #[test]
+    fn the_first_press_has_no_previous_click_to_add_jitter_to() {
+        let fake = FakeGame::showing("dialog_1280x673");
+        // Magnify the random pause so that even a small draw would be obvious.
+        let bot = Bot::start_with(
+            Settings {
+                click_jitter_ms: 1_000_000,
+                ..quick()
+            },
+            fake.clone(),
+        );
+        wait_for("a dialog tap decided on", || {
+            !fake.seen().clicks.is_empty()
+                || matches!(bot.status(), BotStatus::Running(s) if s.contains("Reading a dialog"))
+        });
+        let start = Instant::now();
+        while fake.seen().clicks.is_empty() && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        bot.stop();
+        assert!(
+            !fake.seen().clicks.is_empty(),
+            "jitter held back the first press"
+        );
+    }
+
+    #[test]
+    fn a_missed_customer_tap_gets_longer_when_the_game_has_been_slow() {
+        let ms = Duration::from_millis;
+        // What the bot did until it gave up on its press `i`.
+        let until_missed = |fake: &FakeGame, i: usize| {
+            let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("missed_tap");
+            let _ = std::fs::remove_dir_all(&dir);
+            *fake.0.record.lock().unwrap() = Some(dir.clone());
+            let s = Settings {
+                mode: PlayMode::Idle,
+                ..quick()
+            };
+            let bot = Bot::start_recording(s, fake.clone(), Some(dir));
+            wait_for("the unanswered tap", || patience(&fake.seen(), i).is_some());
+            bot.stop();
+            let (seen, pressed) = (fake.seen(), fake.pressed());
+            // (Not where it gave up on Close itself, see below: it may have pressed that again.)
+            if i == 0 || patience(&seen, 0).is_none() {
+                assert_eq!(pressed[i], On::Bubble);
+                assert!(i == 0 || pressed[0] == On::Button(Button::Close));
+            }
+            seen
+        };
+        let seen = until_missed(&FakeGame::direct(&["shop_958x1000"]), 0);
+        let (more_than, at_most) = patience(&seen, 0).unwrap();
+        assert!(
+            more_than < ms(400) && at_most >= ms(400),
+            "customer: waited {more_than:?} to {at_most:?}"
+        );
+
+        // Closing a popup took 300 ms. Give the customer's bubble longer to answer too: twice
+        // that and 100 ms more.
+        let slow_close = || {
+            let fake = FakeGame::direct(&["pass_popup_1280x673", "shop_958x1000", "shop_958x1000"]);
+            let popup = Arc::new(frame_of(&fixture("pass_popup_1280x673")));
+            fake.0
+                .on_the_way
+                .lock()
+                .unwrap()
+                .insert(1, vec![(popup, ms(300))]);
+            until_missed(&fake, 1)
+        };
+        // (A machine that stalls for 400 ms right then has the bot give up on Close itself.)
+        let seen = (0..5).map(|_| slow_close());
+        let seen = seen
+            .into_iter()
+            .find(|s| patience(s, 0).is_none())
+            .expect("Close answered in time");
+        let (_, slow) = patience(&seen, 1).unwrap();
+        // (The bot counts from when it noted Close as sent: before its next look.)
+        let close = seen.landed[0];
+        let next = seen.looked.iter().find(|l| l.0 > close).unwrap().0;
+        assert!(
+            slow + 2 * (next - close) >= ms(690),
+            "slow customer: {slow:?}"
+        );
+    }
+
+    #[test]
+    fn an_unanswered_dialog_tap_gets_the_full_reaction_wait() {
+        let fake = FakeGame::direct(&["dialog_1280x673"]);
+        let bot = Bot::start_with(quick(), fake.clone());
+        wait_for("the unanswered tap", || {
+            bot.log().iter().any(|s| s.starts_with("No reaction"))
+        });
+        // (No upper limit: a busy machine only adds time.)
+        let waited = fake.seen().landed[0].elapsed();
+        bot.stop();
+        assert_eq!(fake.pressed()[0], On::More);
+        assert!(waited >= Duration::from_millis(700), "{waited:?}");
+    }
+
+    #[test]
+    fn a_non_sale_dialog_can_be_pressed_as_soon_as_it_settles() {
+        let fake = FakeGame::showing("pass_popup_1280x673");
+        let bot = Bot::start_with(
+            Settings {
+                mode: PlayMode::Idle,
+                ..quick()
+            },
+            fake.clone(),
+        );
+        wait_for("Close", || !fake.seen().clicks.is_empty());
+        bot.stop();
+        assert_eq!(fake.pressed()[0], On::Button(Button::Close));
+        // The bot counts from its first look's picture, some time before its second look, to the
+        // picture of the look that sent the press. No look after 80 ms should still wait.
+        let seen = fake.seen();
+        let asked = seen.asked[0];
+        let looks: Vec<_> = seen.looked.iter().filter(|l| l.1 < asked).collect();
+        assert!(looks.len() >= 2, "pressed at first sight");
+        if let [_, second, .., waiting, _] = looks[..] {
+            let waited = waiting.1 - second.0;
+            assert!(
+                waited < Duration::from_millis(150),
+                "still settling at {waited:?}"
+            );
+        }
+        let settled = asked - looks[0].1;
+        assert!(
+            settled >= Duration::from_millis(80),
+            "pressed after {settled:?}"
+        );
+    }
+
+    #[test]
+    fn a_customer_whose_sell_shows_while_the_press_waits_is_not_refused() {
+        // Out of stock, so Refuse; while that press waits for the user's mouse, the next
+        // customer's dialog takes the place of this one, its Refuse in the same spot and Sell
+        // on it (or a gift's Accept).
+        let mut no_sell = fixture("sell_hero_960x540");
+        wipe(&mut no_sell, Rect::new(520, 322, 180, 50));
+        for (none, next, want) in [
+            (
+                fixture("sell_out_of_stock_1280x673"),
+                "sell_1280x673",
+                Button::Sell,
+            ),
+            (no_sell, "gift_960x540", Button::Accept),
+        ] {
+            let read = |img: &Image| Library::get().read(&Canvas::new(img.clone()));
+            let (before, after) = (read(&none), read(&fixture(next)));
+            assert!(!before.sellable() && after.button(want).is_some());
+            let screens = [none, fixture(next), fixture("craft_running_1280x673")];
+            let fake = FakeGame::script_of(screens.iter().map(frame_of).collect());
+            fake.0.moves_on.store(true, Ordering::SeqCst);
+            let bot = Bot::start_with(
+                Settings {
+                    surcharge_at_energy_pct: 0,
+                    discount_below_energy_pct: 0,
+                    ..quick()
+                },
+                fake.clone(),
+            );
+            wait_for("a press", || !fake.seen().at.is_empty());
+            bot.stop();
+            // The press that waited was for Refuse, there on both dialogs.
+            let (x, y) = fake.seen().moved_on_at.expect("a press to wait");
+            for (r, img) in [(&before, &screens[0]), (&after, &screens[1])] {
+                let at = (x * r.size.0 / img.w, y * r.size.1 / img.h);
+                assert_eq!(On::of(r, at), On::Button(Button::Refuse), "{at:?}");
+            }
+            assert_eq!(fake.pressed()[0], On::Button(want));
+        }
+    }
+
+    #[test]
+    fn a_price_press_the_game_ignores_twice_ends_in_a_plain_sale() {
+        // The dialog stays just as it was after each press on Surcharge: no reaction, twice.
+        let dialog = "sell_1280x673";
+        let fake = FakeGame::direct(&[dialog, dialog, dialog, "craft_running_1280x673"]);
+        let bot = Bot::start_with(
+            Settings {
+                surcharge_at_energy_pct: 10,
+                ..quick()
+            },
+            fake.clone(),
+        );
+        wait_for("three presses", || fake.seen().at.len() >= 3);
+        let (log, surcharged) = (bot.log(), bot.stats().surcharged);
+        bot.stop();
+        let want = [Button::Surcharge, Button::Surcharge, Button::Sell];
+        assert_eq!(fake.pressed()[..3], want.map(On::Button), "{log:?}");
+        assert_eq!(surcharged, 0);
+    }
+
+    #[test]
+    fn a_craft_counts_when_only_its_yellow_message_appears() {
+        let mut fake = FakeGame::direct(&[
+            "craft_slots_free_big_hud_960x540",
+            "craft_swords_big_hud_960x540",
+            "craft_heavy_armor_big_hud_960x540",
+            "craft_medicine_big_hud_960x540",
+            "craft_heavy_armor_big_hud_960x540",
+            "craft_heavy_armor_big_hud_960x540",
+        ]);
+        let screens = &mut Arc::get_mut(&mut fake.0).unwrap().screens;
+        // One kind per tab. The last tab uses a copy of the armor cards, with
+        // the last tab lit. Its tier-two recipe ties for best and is on screen.
+        for f in &mut screens[1..] {
+            for y in 465..540 {
+                f.rgba[(y * 960 + 50) * 4..(y * 960 + 565) * 4].fill(0);
+            }
+        }
+        for f in &mut screens[4..] {
+            for y in 530..540 {
+                f.rgba[(y * 960 + 600) * 4..(y * 960 + 960) * 4].fill(0);
+                for x in 896..950 {
+                    let i = (y * 960 + x) * 4;
+                    f.rgba[i..i + 3].copy_from_slice(&[255, 190, 20]);
+                }
+            }
+        }
+        for y in 82..99 {
+            for x in 360..600 {
+                let i = (y * 960 + x) * 4;
+                screens[5].rgba[i..i + 3].copy_from_slice(&[255, 220, 15]);
+            }
+        }
+        // Let the bar settle during the two readings of its free-slot count.
+        *fake.0.frame_gap.lock().unwrap() = Duration::from_millis(225);
+        let bot = Bot::start_with(quick(), fake.clone());
+        wait_for("Craft pressed", || !fake.seen().clicks.is_empty());
+        *fake.0.frame_gap.lock().unwrap() = Duration::ZERO;
+        wait_for("the crafting card", || fake.seen().clicks.len() >= 5);
+        wait_for("the game's answer", || {
+            bot.stats().crafts_started > 0
+                || fake.seen().clicks.len() > 5
+                || bot
+                    .log()
+                    .iter()
+                    .any(|s| s.contains("No reaction to: Crafting"))
+        });
+        let count = bot.stats().crafts_started;
+        let log = bot.log();
+        bot.stop();
+        let pressed = fake.pressed();
+        let tabs = [2, 3, 4].map(On::CraftTab);
+        assert_eq!(pressed[0], On::Button(Button::Craft));
+        assert_eq!((&pressed[1..4], pressed[4]), (&tabs[..], On::Card));
+        assert!(count > 0, "{log:?}");
     }
 
     #[test]
@@ -10438,11 +14317,78 @@ mod live_settings {
         let bot = Bot::start_with(quick(), fake.clone());
         wait_for("three presses", || fake.seen().since_shown.len() >= 3);
         bot.stop();
+        assert_eq!(fake.pressed()[..3], [On::Button(Button::Sell); 3]);
         for shown in fake.seen().since_shown {
             // (The settle time, then the stand-in's moment before a press lands.)
             assert!(
                 shown >= Duration::from_millis(340),
                 "pressed after {shown:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sells_at_the_new_price_without_waiting_for_the_greyed_price_buttons() {
+        // Discount greys out both price buttons, Sell where it was: pressed from the first look
+        // at that, not after another for the buttons to hold still. (Looks, not time: a busy
+        // machine reads too slowly to tell 80 ms.)
+        let fake = FakeGame::script(&[
+            "sell_1280x673",
+            "sell_discounted_1280x673",
+            "craft_running_1280x673",
+        ]);
+        *fake.0.blank.lock().unwrap() = Duration::ZERO;
+        let bot = Bot::start_with(
+            Settings {
+                mode: PlayMode::Idle,
+                surcharge_at_energy_pct: 0,
+                discount_below_energy_pct: 50,
+                ..quick()
+            },
+            fake.clone(),
+        );
+        wait_for("two sales", || bot.stats().customers_served >= 2);
+        // (Presses go Discount, Sell, a tap in the shop.)
+        let looks = fake.seen().looks;
+        assert_eq!((looks[1], looks[4]), (1, 1), "{looks:?}");
+        assert!(bot.stats().discounted >= 2, "{:?}", bot.log());
+        bot.stop();
+        let pressed = fake.pressed();
+        for customer in [&pressed[..2], &pressed[3..5]] {
+            let want = [Button::Discount, Button::Sell].map(On::Button);
+            assert_eq!(customer, want, "{pressed:?}");
+        }
+    }
+
+    #[test]
+    fn the_last_look_runs_within_the_click_delay() {
+        // The look right before a press doesn't come on top of the click delay; the press
+        // itself still waits for all of it.
+        let fake = FakeGame::showing("sell_1280x673");
+        *fake.0.still_wait.lock().unwrap() = Duration::ZERO;
+        // (Pictures at a game's pace, not as fast as the bot asks: less work for the machine.)
+        *fake.0.frame_gap.lock().unwrap() = Duration::from_millis(16);
+        let delay = Duration::from_millis(1000);
+        let bot = Bot::start_with(
+            Settings {
+                click_delay_ms: 1000,
+                ..quick()
+            },
+            fake.clone(),
+        );
+        // (Any one of them: a busy CI machine can be late for a look now and then.)
+        wait_for("a look within the delay", || {
+            fake.seen()
+                .since_press
+                .iter()
+                .any(|&(look, _)| look < delay)
+        });
+        bot.stop();
+        for (look, press) in fake.seen().since_press {
+            assert!(press >= delay, "pressed {press:?} after the last press");
+            assert!(
+                look + coinkeeper::bot::PRESS_LOOK >= delay,
+                "looked at {look:?}"
             );
         }
     }
@@ -10467,6 +14413,9 @@ mod live_settings {
         assert!(turned.is_some() && turned < sold, "{log:?}");
         assert_eq!(bot.stats().refused, 1, "{log:?}");
         bot.stop();
+        let pressed = fake.pressed();
+        assert_eq!(pressed[..4], REFUSED_SALE);
+        assert_eq!(pressed[4], On::Button(Button::Sell));
     }
 
     #[test]
@@ -10487,6 +14436,7 @@ mod live_settings {
             bot.status()
         );
         bot.stop();
+        assert_eq!(fake.pressed()[0], On::Bubble);
     }
 
     #[test]
@@ -10510,6 +14460,8 @@ mod live_settings {
         // past an unknown screen, no Buy.
         assert!(fake.seen().clicks.len() <= 3, "{log:?}");
         bot.stop();
+        let want = [Button::Refuse, Button::ConfirmRefuse].map(On::Button);
+        assert_eq!(fake.pressed()[..2], want);
     }
 
     #[test]
@@ -10594,6 +14546,34 @@ mod live_settings {
         );
         assert_eq!(fake.seen().clicks, [PlayMode::Background]);
         bot.stop();
+    }
+
+    #[test]
+    fn a_request_isnt_filled_once_the_settings_change_right_before_the_press() {
+        // (The game can take a while to answer between the last look and the press.) Decided on
+        // afresh by the new ones: closed if they rule it out, still filled if they don't.
+        let next = |keep: u32| {
+            let fake = FakeGame::script(&[
+                "market_requests_big_hud_960x540",
+                "fulfill_request_big_hud_960x540",
+            ]);
+            let mut s = quick();
+            let bot = Bot::start_with(s.clone(), fake.clone());
+            wait_for("the request's card", || !fake.seen().clicks.is_empty());
+            {
+                let _press = fake.0.press.lock().unwrap();
+                // Filling it has passed its last look by now, and only waits to be pressed.
+                std::thread::sleep(Duration::from_secs(2));
+                assert_eq!(fake.seen().clicks.len(), 1);
+                (s.market_keep, s.request_sell_last) = (keep, false);
+                bot.update_settings(&s);
+            }
+            wait_for("the next press", || fake.seen().clicks.len() >= 2);
+            bot.stop();
+            fake.pressed()[1]
+        };
+        assert_eq!(next(99), On::Button(Button::Close));
+        assert_eq!(next(1), On::Button(Button::FillRequest));
     }
 
     #[test]
@@ -10979,6 +14959,97 @@ mod screen {
             }
         }
         changed as f64 / total.max(1) as f64
+    }
+
+    /// Background clicks for a user whose mouse moves (without a break) until each pause, given
+    /// as (its start, its length) in ms, by the steps `screen::settle` gives: when the cursor is
+    /// asked for (after the 22 ms the stand-in cursor and lining up take) with the user still
+    /// away from the mouse, and how long they had been by the press step.
+    fn first_loan(pauses: &[(u64, u64)]) -> Option<(u64, u64)> {
+        use screen::Settle;
+        let ms = Duration::from_millis;
+        let still = |t: u64| {
+            let p = pauses
+                .iter()
+                .find(|&&(from, len)| (from..from + len).contains(&t));
+            p.map_or(0, |&(from, _)| t - from)
+        };
+        let (mut t, mut looked) = (0, None);
+        while t < 2000 {
+            match screen::settle(Some(ms(still(t))), looked.map(|l| ms(t - l))) {
+                Settle::Wait(nap) => {
+                    assert!(nap > Duration::ZERO, "waits without waiting");
+                    t += nap.as_millis() as u64;
+                }
+                Settle::Look => {
+                    looked = Some(t);
+                    t += 30;
+                }
+                Settle::Moved => looked = None,
+                Settle::Press if still(t + 22) > still(t) => return Some((t + 22, still(t))),
+                Settle::Press => (t, looked) = (t + 22, None),
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn a_short_pause_of_the_mouse_is_enough_for_a_click() {
+        // Long since still: looked, then pressed, with no wait at all.
+        let away = Some(Duration::from_secs(60));
+        assert_eq!(screen::settle(away, None), screen::Settle::Look);
+        let looked = Some(Duration::from_millis(30));
+        assert_eq!(screen::settle(away, looked), screen::Settle::Press);
+        // The cursor is lent 272 ms into a pause (it was 302 ms and more, with the look after
+        // the wait), and never before the mouse was still for the whole time asked for.
+        for from in 0..40 {
+            let (at, still) = first_loan(&[(100 + from, 295)]).expect("a 295 ms pause was missed");
+            assert!(still >= 250, "lent after only {still} ms");
+            assert!(at - 100 - from <= 295);
+        }
+        assert_eq!(first_loan(&[(100, 249), (400, 249), (700, 249)]), None);
+        // A pause too short, then a longer one: the look taken in the first doesn't count.
+        let (at, still) = first_loan(&[(100, 245), (350, 400)]).expect("the second pause");
+        assert!(
+            at >= 600 && still >= 250,
+            "lent at {at}, still for {still} ms"
+        );
+    }
+
+    #[test]
+    fn a_click_waits_while_the_user_is_busy() {
+        use screen::{Settle, settle};
+        let ms = |n| Some(Duration::from_millis(n));
+        // A button or modifier held, something fullscreen: no look, and no press after one.
+        assert!(matches!(settle(None, None), Settle::Wait(_)));
+        assert_eq!(settle(None, ms(30)), Settle::Moved);
+        // Moved during the look, even if still again by the end of a very slow one.
+        assert_eq!(settle(ms(10), ms(30)), Settle::Moved);
+        assert_eq!(settle(ms(300), ms(500)), Settle::Moved);
+        // Looked, but not yet still for long enough.
+        assert_eq!(
+            settle(ms(240), ms(20)),
+            Settle::Wait(Duration::from_millis(10))
+        );
+    }
+
+    #[test]
+    fn a_click_aimed_before_the_window_moved_or_changed_size_is_not_pressed() {
+        use screen::{Aim, in_place};
+        let aimed = Aim {
+            at: (700, 420),
+            size: (1280, 673),
+        };
+        assert!(in_place(aimed, Some(aimed)));
+        for at in [(701, 420), (700, 419), (-1220, 420)] {
+            assert!(!in_place(aimed, Some(Aim { at, ..aimed })), "moved: {at:?}");
+        }
+        // (Resized from its bottom right corner: the spot is where it was, what shows there not.)
+        for size in [(1281, 673), (1280, 640), (640, 336)] {
+            let now = Aim { size, ..aimed };
+            assert!(!in_place(aimed, Some(now)), "resized: {size:?}");
+        }
+        assert!(!in_place(aimed, None), "off the screen, or closed");
     }
 
     /// Click target and the region that should change, for the click tests. Defaults suit a
@@ -12503,5 +16574,172 @@ mod trade {
         std::fs::write(dir.join("trades.json"), "{not json").unwrap();
         assert_eq!(Trader::load(&dir), Trader::default());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The template search, on every system (each has its own way to add up a template: the
+/// screenshot tests of `bot` run on Linux alone).
+mod search {
+    use coinkeeper::bot::vision::{Canvas, Image, Rect, Template};
+
+    /// A picture with flat parts, slopes, hard edges and noise.
+    fn scene(w: u32, h: u32) -> Image {
+        let mut seed = 12345u32;
+        let px = (0..w * h).map(|i| {
+            let (x, y) = (i % w, i / w);
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let noise = (seed >> 27) as u8;
+            match (x / 40 + y / 30) % 4 {
+                0 => [30, 60, 90],
+                1 => [(x % 256) as u8, (y % 256) as u8, noise * 4],
+                2 if (x / 5 + y / 3) % 2 == 0 => [250, 240, 200],
+                2 => [20 + noise, 10, 40],
+                _ => [100 + noise, 100 + noise * 2, 100],
+            }
+        });
+        let px = px.collect();
+        Image { w, h, px }
+    }
+
+    /// Every way this CPU can add up a template (AVX2, SSE2, no vectors) scores every position
+    /// the same to the last bit: the bot decides the same on every machine.
+    #[test]
+    fn every_way_to_search_scores_the_same() {
+        let img = scene(80, 40);
+        let ways = Canvas::each_way(&img, 1.0);
+        #[cfg(target_arch = "x86_64")]
+        assert!(ways.len() >= 2, "only {}", ways[0].0);
+        assert_eq!(ways.last().unwrap().0, "Plain");
+        let bits = |c: &Canvas, t: &Template, area: Rect, floor: f32| {
+            let (at, scores) = c.scores_in(t, area, floor).expect("room for it");
+            let scores = scores.iter().map(|s| s.to_bits());
+            (at, scores.collect::<Vec<_>>())
+        };
+        for (x, y, w, h) in [(41, 15, 15, 9), (60, 28, 8, 8)] {
+            let mut look = img.crop(Rect::new(x, y, w, h));
+            for (j, p) in look.px.iter_mut().enumerate() {
+                p[j % 3] = p[j % 3].wrapping_add((j % 7 * 9) as u8);
+            }
+            let mut mask = look.clone();
+            for (j, p) in mask.px.iter_mut().enumerate() {
+                let (mx, my) = (j as u32 % w, j as u32 / w);
+                *p = [if mx > my / 3 { 255 } else { 0 }; 3];
+            }
+            for (mask, gray) in [(None, false), (Some(&mask), false), (Some(&mask), true)] {
+                let t = Template::new("piece", &look, mask, gray);
+                // The whole picture, and widths around those of the blocks positions are taken in
+                // (4 to 32), a few rows each, up against the picture's end.
+                let widths = [3, 8, 17, 33, 45];
+                let end = |n| Rect::new(80 - w + 1 - n, 40 - h + 1 - 5, n, 5);
+                for area in widths.map(end).into_iter().chain([Rect::ALL]) {
+                    // (Every score, and those a search from there on needs: a rough pass first,
+                    // which many places here get through.)
+                    for floor in [-1.0, 0.2] {
+                        let first = bits(&ways[0].1, &t, area, floor);
+                        for (way, c) in &ways[1..] {
+                            assert!(
+                                bits(c, &t, area, floor) == first,
+                                "{way} differs from {}: {w}x{h}, gray {gray}, masked {}, \
+                                 {area:?} from {floor}",
+                                ways[0].0,
+                                mask.is_some()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_wide_search_finds_what_scoring_every_position_does() {
+        let c = Canvas::new(scene(960, 540));
+        let img = c.image();
+        // (Under 12 pixels tall: searched at full size only, so the wide search has to agree
+        // with the exact score everywhere.)
+        let at = [
+            (41, 33, 23, 10),
+            (118, 61, 30, 9),
+            (203, 90, 17, 11),
+            (301, 122, 8, 8),
+        ];
+        for (i, (x, y, w, h)) in at.into_iter().enumerate() {
+            let whole = img.crop(Rect::new(x, y, w, h));
+            // The picture's own pixels, and ones off by some (a score short of 1).
+            let mut off = whole.clone();
+            for (j, p) in off.px.iter_mut().enumerate() {
+                p[j % 3] = p[j % 3].wrapping_add((j % 7 * 9) as u8);
+            }
+            // Pixels left out: a template with a hole, and rows of different lengths.
+            let mut mask = whole.clone();
+            for (j, p) in mask.px.iter_mut().enumerate() {
+                let (mx, my) = (j as u32 % w, j as u32 / w);
+                let on = mx > my / 3 && !(mx == w / 2 && my % 2 == 0);
+                *p = [if on { 255 } else { 0 }; 3];
+            }
+            for (look, mask, gray) in [
+                (&whole, None, false),
+                (&whole, None, true),
+                (&off, None, false),
+                (&off, None, true),
+                (&off, Some(&mask), false),
+                (&off, Some(&mask), true),
+            ] {
+                let t = Template::new("piece", look, mask, gray);
+                for area in [Rect::ALL, Rect::new(x - 40, y - 30, 97, 71)] {
+                    let area = area.clamp(960, 540);
+                    let starts = Rect::new(area.x, area.y, area.w - w + 1, area.h - h + 1);
+                    let best = c.best_in(&t, starts).expect("room for it");
+                    for threshold in [0.4, 0.65, 0.9] {
+                        let found = c.find_all(&t, area, threshold);
+                        assert_eq!(
+                            found.first().map(|m| m.score.to_bits()),
+                            (best.score >= threshold).then(|| best.score.to_bits()),
+                            "piece {i}, gray {gray}, masked {}, from {threshold}",
+                            mask.is_some()
+                        );
+                    }
+                }
+                // Not only the best: in the small area, each match is where it says, and no
+                // place that scores higher than those around it is left out.
+                let area = Rect::new(x.saturating_sub(40), y.saturating_sub(30), 97, 71);
+                let (cols, rows) = (area.w - w + 1, area.h - h + 1);
+                let exact = |x: u32, y: u32| c.best_in(&t, Rect::new(x, y, 1, 1)).unwrap().score;
+                let scores: Vec<f32> = (0..cols * rows)
+                    .map(|i| exact(area.x + i % cols, area.y + i / cols))
+                    .collect();
+                let at = |x: i64, y: i64| {
+                    let inside = (0..cols as i64).contains(&x) && (0..rows as i64).contains(&y);
+                    inside.then(|| scores[(y * cols as i64 + x) as usize])
+                };
+                for threshold in [0.4, 0.65, 0.9] {
+                    let found = c.find_all(&t, area, threshold);
+                    for m in &found {
+                        let there = exact(m.rect.x, m.rect.y);
+                        assert_eq!(m.score.to_bits(), there.to_bits(), "piece {i}: {m:?}");
+                    }
+                    let mut peaks: Vec<(f32, Rect)> = (0..rows as i64)
+                        .flat_map(|y| (0..cols as i64).map(move |x| (x, y)))
+                        .filter_map(|(x, y)| {
+                            let s = at(x, y).filter(|&s| s >= threshold)?;
+                            let top = (-1..=1).all(|dy| {
+                                (-1..=1).all(|dx| at(x + dx, y + dy).is_none_or(|n| n <= s))
+                            });
+                            let r = Rect::new(area.x + x as u32, area.y + y as u32, w, h);
+                            top.then_some((s, r))
+                        })
+                        .collect();
+                    // (The search follows only so many.)
+                    peaks.sort_by(|a, b| b.0.total_cmp(&a.0));
+                    for (s, r) in peaks.into_iter().take(12) {
+                        let (cx, cy) = r.center();
+                        assert!(
+                            found.iter().any(|m| m.rect.contains(cx, cy)),
+                            "piece {i}, gray {gray}, from {threshold}: none for {s} at {r:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

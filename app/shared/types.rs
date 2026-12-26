@@ -119,7 +119,7 @@ pub struct Settings {
     pub tick_ms: u64,
     /// Pause after each click so the game can react, in ms.
     pub click_delay_ms: u64,
-    /// Random extra delay (0..=this) added to each click, in ms.
+    /// Random extra delay (0..=this) added to the pause after each click, in ms.
     pub click_jitter_ms: u64,
     /// Seconds to wait for the game window after launching it before giving up.
     pub launch_timeout_secs: u64,
