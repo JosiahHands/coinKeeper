@@ -13918,9 +13918,9 @@ mod live_settings {
         assert_eq!(fake.pressed()[0], On::More);
     }
 
-    /// The first press in a game showing the shop with a free crafting slot, after `way`: when
-    /// it was asked for, from the shop at rest on, and where it went.
-    fn first_craft_press(way: &[(Arc<Frame>, Duration)]) -> (Duration, (u32, u32)) {
+    /// The first press in a game showing the shop with a free crafting slot, after `way` (the
+    /// second of all).
+    fn first_craft_press(way: &[(Arc<Frame>, Duration)]) -> Seen {
         // Warm up the templates so their loading time can't stand in for the slide.
         coinkeeper::bot::vision::Library::get();
         // (The dialog's Sell first: `way` shows after a press.)
@@ -13930,31 +13930,42 @@ mod live_settings {
             let mut ways = fake.0.on_the_way.lock().unwrap();
             ways.insert(1, way.to_vec());
         }
-        let bot = Bot::start_with(quick(), fake.clone());
+        let bot = Bot::start_with(
+            Settings {
+                mode: PlayMode::Idle,
+                ..quick()
+            },
+            fake.clone(),
+        );
         wait_for("a bar press", || fake.seen().clicks.len() >= 2);
         bot.stop();
         assert_eq!(fake.pressed()[1], On::Button(Button::Craft));
-        let seen = fake.seen();
-        (seen.requested[1], seen.at[1].0)
+        fake.seen()
     }
 
     #[test]
     fn a_bottom_bar_tap_waits_until_the_bar_is_at_rest() {
-        // Live, its clicks waited 400 ms: 73 in run 26's 1,163 gaps. 200 ms at rest do. (The
-        // quickest of a few: a machine that stalls only makes it later.)
-        let mut waits = Vec::new();
-        for _ in 0..8 {
-            let (waited, _) = first_craft_press(&[]);
+        // Live, its clicks waited 400 ms: 73 in run 26's 1,163 gaps. 200 ms at rest do.
+        let seen = first_craft_press(&[]);
+        let waited = seen.requested[1];
+        assert!(
+            waited >= Duration::from_millis(200),
+            "asked after {waited:?}"
+        );
+        // No look after those 200 ms still waits (timed by the looks, so a slow machine doesn't
+        // matter: see `a_non_sale_dialog_can_be_pressed_as_soon_as_it_settles`).
+        let (shown, asked) = (seen.landed[0], seen.asked[1]);
+        let looks: Vec<_> = (seen.looked.iter())
+            .filter(|l| l.0 > shown && l.1 < asked)
+            .collect();
+        assert!(looks.len() >= 2, "pressed at first sight");
+        if let [_, second, .., waiting, _] = looks[..] {
+            let waited = waiting.1 - second.0;
             assert!(
-                waited >= Duration::from_millis(200),
-                "asked after {waited:?}"
+                waited < Duration::from_millis(300),
+                "still waiting at {waited:?}"
             );
-            waits.push(waited);
-            if waited < Duration::from_millis(400) {
-                return;
-            }
         }
-        panic!("the whole slide waited out each time: {waits:?}");
     }
 
     #[test]
@@ -13990,7 +14001,8 @@ mod live_settings {
             .iter()
             .map(|i| (Arc::new(frame_of(i)), Duration::from_millis(100)))
             .collect();
-        let (waited, at) = first_craft_press(&way);
+        let seen = first_craft_press(&way);
+        let (waited, at) = (seen.requested[1], seen.at[1].0);
         assert!(
             waited >= Duration::from_millis(200),
             "asked after {waited:?}"
