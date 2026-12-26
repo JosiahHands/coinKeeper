@@ -2412,7 +2412,19 @@ impl Recheck {
         }
         let around = Self::area(self.at, vision::COSTLY_REACH);
         let piece = work_crop(frame, self.size, around);
-        let costly = vision::costly_at(&piece, (self.at.0 - around.x, self.at.1 - around.y));
+        let spot = (self.at.0 - around.x, self.at.1 - around.y);
+        // (A red X never costs anything, and is looked for on this frame below: only a gem button
+        // under it counts, not what looks like a gem beside it. Live, the blue tip of an offer's
+        // ribbon did, and the offer stayed open.)
+        let costly = if self
+            .target
+            .as_ref()
+            .is_some_and(|(label, _)| label == "Close")
+        {
+            vision::gem_button_at(&piece, spot)
+        } else {
+            vision::costly_at(&piece, spot)
+        };
         if costly && !self.buy.is_some_and(|b| b.gems) {
             return Err(COSTLY_HELD.into());
         }
@@ -14297,17 +14309,7 @@ pub mod vision {
     /// that spends gems seen so far), or a gem icon right by it (a gem price on any other
     /// button). Thin gem-blue trim (the quest button's ring, progress fills) doesn't count.
     pub fn costly_at(img: &Image, at: (u32, u32)) -> bool {
-        let (rx, ry) = COSTLY_REACH;
-        let near = Rect::new(
-            at.0.saturating_sub(rx),
-            at.1.saturating_sub(ry),
-            2 * rx,
-            2 * ry,
-        );
-        let button = blobs(img, near, 200, is_gem_blue)
-            .iter()
-            .any(|b| b.w >= 50 && b.h >= 18 && b.pad(8).contains(at.0, at.1));
-        if button {
+        if gem_button_at(img, at) {
             return true;
         }
         let (nx, ny) = GEM_ICON_NEAR;
@@ -14323,6 +14325,20 @@ pub mod vision {
             .gem_icons
             .iter()
             .any(|t| piece.best_in(t, Rect::ALL).is_some_and(|m| m.score >= 0.8))
+    }
+
+    /// The first half of [`costly_at`]: a gem-blue button under `at`.
+    pub fn gem_button_at(img: &Image, at: (u32, u32)) -> bool {
+        let (rx, ry) = COSTLY_REACH;
+        let near = Rect::new(
+            at.0.saturating_sub(rx),
+            at.1.saturating_sub(ry),
+            2 * rx,
+            2 * ry,
+        );
+        blobs(img, near, 200, is_gem_blue)
+            .iter()
+            .any(|b| b.w >= 50 && b.h >= 18 && b.pad(8).contains(at.0, at.1))
     }
 
     /// The light blue of gems: the gem icon, and buttons that spend gems ("Buy With Gems",

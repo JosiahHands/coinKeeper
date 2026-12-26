@@ -7936,6 +7936,64 @@ mod bot {
     }
 
     #[test]
+    fn an_x_is_pressed_with_a_gem_beside_it_but_not_with_a_gem_button_under_it() {
+        // Live, an offer for real money stayed open for minutes: the blue tip of its ribbon, by
+        // its X, passed for a gem price.
+        use coinkeeper::bot::Recheck;
+        let img = fixture("trade_slot_purchase_960x540.png");
+        let frame = |img: &Image| Frame {
+            width: img.w,
+            height: img.h,
+            rgba: (img.px.iter())
+                .flat_map(|p| [p[0], p[1], p[2], 255])
+                .collect(),
+        };
+        let r = read("trade_slot_purchase_960x540.png");
+        let x = r.button(Button::Close).expect("X");
+        // The HUD's gem icon, left of the X.
+        let shop = Canvas::new(fixture("shop_958x1000.png"));
+        let icon = shop
+            .image()
+            .crop(Rect::new(shop.image().w - 135, 0, 42, 40));
+        let mut gem = img.clone();
+        for v in 0..icon.h {
+            for u in 0..icon.w {
+                let (px, py) = (x.0 - 60 + u, x.1 - 20 + v);
+                gem.px[(py * img.w + px) as usize] = icon.get(u, v);
+            }
+        }
+        assert!(vision::costly_at(&gem, x), "a gem by the X");
+        let check = Recheck::new(&frame(&img), &r, 1.0, x);
+        assert_eq!(check.check(&frame(&gem)), Ok(()));
+        // Any other button there is held back.
+        let mut other = r.clone();
+        other.seen.iter_mut().for_each(|(label, _)| {
+            if label == "Close" {
+                *label = "Next".into();
+            }
+        });
+        let check_other = Recheck::new(&frame(&img), &other, 1.0, x);
+        let why = check_other.check(&frame(&gem)).unwrap_err();
+        assert!(why.contains("gems"), "{why}");
+        // And so is the X with a gem button in its place, or gone.
+        let mut button = img.clone();
+        for v in x.1 - 18..x.1 + 18 {
+            for u in x.0 - 60..x.0 + 60 {
+                button.px[(v * img.w + u) as usize] = [80, 215, 235];
+            }
+        }
+        let why = check.check(&frame(&button)).unwrap_err();
+        assert!(why.contains("gems"), "{why}");
+        let mut gone = img.clone();
+        for v in x.1 - 18..x.1 + 18 {
+            for u in x.0 - 60..x.0 + 60 {
+                gone.px[(v * img.w + u) as usize] = [90, 40, 70];
+            }
+        }
+        assert!(check.check(&frame(&gone)).is_err());
+    }
+
+    #[test]
     fn rechecks_the_target_right_before_clicking() {
         use coinkeeper::bot::Recheck;
         let img = fixture("goals_claim_960x540.png");
