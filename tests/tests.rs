@@ -5206,7 +5206,6 @@ mod bot {
             .filter(|(b, _)| b.on_bar())
             .for_each(|(_, p)| p.1 += 12);
         assert!(shop.same_ui(&sliding));
-        assert!(!shop.same_bar(&sliding) && shop.same_bar(&shop.clone()));
         // Customers walking about (bubbles moving) don't count.
         let mut walking = read("shop_958x1000.png");
         let still = walking.clone();
@@ -6299,29 +6298,45 @@ mod bot {
     }
 
     #[test]
-    fn a_picture_that_did_not_change_ends_the_bars_slide() {
+    fn a_bottom_bar_button_is_pressed_only_once_it_holds_still() {
         use coinkeeper::bot::BarSlide;
         let t0 = Instant::now();
         let ms = |n: u64| t0 + Duration::from_millis(n);
-        let at = |y: u32| Reading {
-            buttons: vec![(Button::Design, (250, y))],
-            ..build_shop(30_000_000)
+        let at = |craft: Option<u32>, city: Option<u32>| Reading {
+            buttons: [(Button::Craft, 880, craft), (Button::City, 60, city)]
+                .into_iter()
+                .filter_map(|(b, x, y)| Some((b, (x, y?))))
+                .collect(),
+            ..Reading::default()
         };
-        let (low, mid, up) = (at(330), at(320), at(312));
-        let mut bar = BarSlide::new(t0);
-        bar.see(Some(&low), Some(&mid), ms(1_000));
-        bar.see(Some(&mid), Some(&up), ms(1_030));
-        // One slide: waited out from its start.
-        assert_eq!(bar.rest(), ms(1_400));
-        // At rest, the same picture look after look; then it slides again: waited out afresh.
-        bar.see(None, None, ms(1_060));
-        assert_eq!(bar.rest(), ms(1_400));
-        bar.see(Some(&up), Some(&mid), ms(5_000));
-        assert_eq!(bar.rest(), ms(5_400));
-        // A look that read it in the same place ends a slide too.
-        bar.see(Some(&mid), Some(&mid), ms(5_030));
-        bar.see(Some(&mid), Some(&up), ms(9_000));
-        assert_eq!(bar.rest(), ms(9_400));
+        let mut bar = BarSlide::default();
+        let rest = |bar: &BarSlide, n| [Button::Craft, Button::City].map(|b| bar.at_rest(b, ms(n)));
+        // Craft slides in, City after it (as live): each is waited for on its own.
+        bar.see(&at(Some(330), None), ms(0));
+        bar.see(&at(Some(312), None), ms(60));
+        bar.see(&at(Some(312), Some(330)), ms(210));
+        assert_eq!(rest(&bar, 259), [false, false]);
+        assert_eq!(rest(&bar, 260), [true, false]);
+        // City looks still for 179 ms, then moves on.
+        bar.see(&at(Some(312), Some(330)), ms(389));
+        assert_eq!(rest(&bar, 389), [true, false]);
+        bar.see(&at(Some(312), Some(312)), ms(390));
+        assert_eq!(rest(&bar, 589), [true, false]);
+        assert_eq!(rest(&bar, 590), [true, true]);
+        // Creeping on by 2 px a look is no rest, however long it goes on.
+        for n in 1..=20 {
+            bar.see(
+                &at(Some(312 - 2 * n), Some(312)),
+                ms(600 + 90 * u64::from(n)),
+            );
+            assert_eq!(rest(&bar, 600 + 90 * u64::from(n)), [n < 2, true], "{n}");
+        }
+        // Gone behind a menu, then back where it was: waited for afresh.
+        bar.see(&at(None, None), ms(5_000));
+        assert_eq!(rest(&bar, 5_000), [false, false]);
+        bar.see(&at(Some(272), Some(312)), ms(9_000));
+        assert_eq!(rest(&bar, 9_199), [false, false]);
+        assert_eq!(rest(&bar, 9_200), [true, true]);
     }
 
     #[test]
@@ -13756,19 +13771,86 @@ mod live_settings {
         assert_eq!(fake.pressed()[0], On::More);
     }
 
-    #[test]
-    fn a_bottom_bar_tap_waits_out_the_slide() {
+    /// The first press in a game showing the shop with a free crafting slot, after `way`: when
+    /// it was asked for, from the shop at rest on, and where it went.
+    fn first_craft_press(way: &[(Arc<Frame>, Duration)]) -> (Duration, (u32, u32)) {
         // Warm up the templates so their loading time can't stand in for the slide.
         coinkeeper::bot::vision::Library::get();
-        let fake = FakeGame::showing("craft_slots_free_big_hud_960x540");
+        // (The dialog's Sell first: `way` shows after a press.)
+        let fake = FakeGame::script(&["sell_1280x673", "craft_slots_free_big_hud_960x540"]);
+        *fake.0.blank.lock().unwrap() = Duration::ZERO;
+        if !way.is_empty() {
+            let mut ways = fake.0.on_the_way.lock().unwrap();
+            ways.insert(1, way.to_vec());
+        }
         let bot = Bot::start_with(quick(), fake.clone());
-        wait_for("a bar press", || !fake.seen().clicks.is_empty());
+        wait_for("a bar press", || fake.seen().clicks.len() >= 2);
         bot.stop();
-        assert_eq!(fake.pressed()[0], On::Button(Button::Craft));
-        let shown = fake.seen().requested[0];
+        assert_eq!(fake.pressed()[1], On::Button(Button::Craft));
+        let seen = fake.seen();
+        (seen.requested[1], seen.at[1].0)
+    }
+
+    #[test]
+    fn a_bottom_bar_tap_waits_until_the_bar_is_at_rest() {
+        // Live, its clicks waited 400 ms: 73 in run 26's 1,163 gaps. 200 ms at rest do. (The
+        // quickest of a few: a machine that stalls only makes it later.)
+        let mut waits = Vec::new();
+        for _ in 0..8 {
+            let (waited, _) = first_craft_press(&[]);
+            assert!(
+                waited >= Duration::from_millis(200),
+                "asked after {waited:?}"
+            );
+            waits.push(waited);
+            if waited < Duration::from_millis(400) {
+                return;
+            }
+        }
+        panic!("the whole slide waited out each time: {waits:?}");
+    }
+
+    #[test]
+    fn a_bottom_bar_tap_waits_for_a_bar_still_sliding() {
+        let shop = fixture("craft_slots_free_big_hud_960x540");
+        // (Where Craft reads on `img`, in its pixels.)
+        let craft = |img: &Image| {
+            let c = Canvas::with_hud(img.clone(), vision::HUD_SIZES[1]);
+            let (w, h) = c.size();
+            let at = vision::Library::get().read(&c).button(Button::Craft)?;
+            Some((at.0 * img.w / w, at.1 * img.h / h))
+        };
+        let rest = craft(&shop).unwrap();
+        // The bar (the bottom 100 px) that much lower.
+        let lower = |by: u32| {
+            let mut img = shop.clone();
+            let (w, top) = (img.w as usize, (img.h - 100) as usize);
+            for y in (top..img.h as usize).rev() {
+                let from = y.saturating_sub(by as usize).max(top);
+                img.px.copy_within(from * w..(from + 1) * w, y * w);
+            }
+            img
+        };
+        let steps: Vec<_> = [15, 10, 5].map(lower).into();
+        for (img, by) in steps.iter().zip([15, 10, 5]) {
+            let at = craft(img).expect("Craft reads on the way");
+            assert!(
+                at.1.abs_diff(rest.1 + by) <= 1,
+                "{at:?} {by} px under {rest:?}"
+            );
+        }
+        let way: Vec<_> = steps
+            .iter()
+            .map(|i| (Arc::new(frame_of(i)), Duration::from_millis(100)))
+            .collect();
+        let (waited, at) = first_craft_press(&way);
         assert!(
-            shown >= Duration::from_millis(400),
-            "requested after {shown:?}"
+            waited >= Duration::from_millis(200),
+            "asked after {waited:?}"
+        );
+        assert!(
+            at.0.abs_diff(rest.0) < 30 && at.1.abs_diff(rest.1) < 15,
+            "{at:?}"
         );
     }
 

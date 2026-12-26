@@ -784,39 +784,42 @@ impl Repriced {
     }
 }
 
-/// The shop's bottom bar slides back in when a dialog or menu closes (measured live: some
-/// 260 ms): a click on it waits until this long after it began to move. Clicks elsewhere
-/// don't wait for it.
-const BAR_SLIDE: Duration = Duration::from_millis(400);
+/// A button on the shop's bottom bar, which slides back in when a dialog or menu closes, is
+/// pressed once it has held still this long. (Measured live, 299 slides: Craft comes in first and
+/// last moved 142 ms at most after it first read; City, Goals and Design come in some 210 ms later
+/// and last moved up to 263 ms after that, once after looking still for 179 ms.)
+const BAR_STILL: Duration = Duration::from_millis(200);
 
-/// When the shop's bottom bar last began to move (see [`BAR_SLIDE`]).
+/// Where each button of the shop's bottom bar holds still, and since when. Each on its own:
+/// waiting 400 ms from when any of them last began to move held Craft back until some 600 ms
+/// after it showed, though it was at rest within 142.
+#[derive(Default)]
 pub struct BarSlide {
-    moved: Instant,
-    still: bool,
+    spots: Vec<(vision::Button, (u32, u32), Instant)>,
 }
 
 impl BarSlide {
-    pub fn new(now: Instant) -> Self {
-        Self {
-            moved: now,
-            still: true,
-        }
+    /// The screen, seen at `now`, read as `r`. (The very same picture again isn't read again:
+    /// nothing on it moved.)
+    pub fn see(&mut self, r: &Reading, now: Instant) {
+        let was = std::mem::take(&mut self.spots);
+        let on_bar = r.buttons.iter().filter(|(b, _)| b.on_bar());
+        self.spots = on_bar
+            .map(|&(b, p)| {
+                // (Held against where it came to rest, not the last look: a slow creep adds up.)
+                let held = was
+                    .iter()
+                    .find(|(c, q, _)| *c == b && p.0.abs_diff(q.0) <= 2 && p.1.abs_diff(q.1) <= 2);
+                held.copied().unwrap_or((b, p, now))
+            })
+            .collect();
     }
 
-    /// A look at `now`: the screen read `before` and now `read` (none: the very same picture,
-    /// not read again, so the bar held still too; not counting that left the next slide with
-    /// the last one's start, its wait long over).
-    pub fn see(&mut self, before: Option<&Reading>, read: Option<&Reading>, now: Instant) {
-        let still = read.is_none_or(|r| before.is_some_and(|b| b.same_bar(r)));
-        if !still && self.still {
-            self.moved = now;
-        }
-        self.still = still;
-    }
-
-    /// From when a click on the bar may go in.
-    pub fn rest(&self) -> Instant {
-        self.moved + BAR_SLIDE
+    /// Whether `button` had held still for [`BAR_STILL`] by the last look, at `seen`.
+    pub fn at_rest(&self, button: vision::Button, seen: Instant) -> bool {
+        self.spots
+            .iter()
+            .any(|&(b, _, since)| b == button && seen.duration_since(since) >= BAR_STILL)
     }
 }
 
@@ -953,7 +956,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
     // When a customer's dialog last opened (see `SALE_DIALOG_LOCK`).
     let mut dialog_opened = Instant::now();
     let mut repriced = Repriced::default();
-    let mut bar = BarSlide::new(Instant::now());
+    let mut bar = BarSlide::default();
     let mut view = ViewStill::new(Instant::now());
     let mut moving_since: Option<Instant> = None;
     let mut pending: Option<Pending> = None;
@@ -1309,7 +1312,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
             if reading.selling() && last.as_ref().is_none_or(|(_, r)| !r.selling()) {
                 dialog_opened = seen_at;
             }
-            bar.see(last.as_ref().map(|(_, r)| r), Some(&reading), seen_at);
+            bar.see(&reading, seen_at);
             repriced.look(last.as_ref().map(|(_, r)| r), &reading, seen_at);
             if stable {
                 still_looks += 1;
@@ -1322,7 +1325,6 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
         } else {
             // Nothing moved at all: the UI is as still as it gets.
             still_looks += 1;
-            bar.see(None, None, seen_at);
             last.take().map(|(_, r)| r).unwrap_or_default()
         };
         // Kept as read: a still frame reuses it, and only a real reading of the energy counter
@@ -1449,18 +1451,17 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                     ctl.record_screen(&frame, "trade-gold");
                 }
                 ctl.set(BotStatus::Running(why.clone()));
-                // A click on the bottom bar while it slides in waits for it to come to rest,
-                // then looks again: only then is the button where it will be pressed. (Nothing
-                // was pressed: the step decided on is undone.)
-                let rest = bar.rest();
-                if Instant::now() < rest
-                    && reading.buttons.iter().any(|&(b, p)| b.on_bar() && p == at)
-                {
-                    while Instant::now() < rest && !ctl.stopped() {
+                // A button on the bottom bar still sliding in waits until it is at rest: only then
+                // is it where it will be pressed. Looking again meanwhile tells when it is, and
+                // serves whoever shows up. (Nothing was pressed: the step decided on is undone.)
+                let on_bar = reading.buttons.iter().find(|(b, p)| b.on_bar() && *p == at);
+                if on_bar.is_some_and(|&(b, _)| !bar.at_rest(b, seen_at)) {
+                    brain.click_failed();
+                    let until = Instant::now() + WAIT_LOOK;
+                    while Instant::now() < until && !ctl.stopped() {
                         live.refresh(ctl, &mut screen);
                         std::thread::sleep(Duration::from_millis(4));
                     }
-                    brain.click_failed();
                     continue;
                 }
                 // Click no faster than a person would, with a little randomness.
@@ -10358,7 +10359,7 @@ pub mod vision {
         }
 
         /// On the shop's bottom bar, which slides back in whenever a dialog or menu closes:
-        /// only a click on the bar waits for it (see [`Reading::same_bar`]).
+        /// only a click on the bar waits for it (see [`super::BarSlide`]).
         pub fn on_bar(self) -> bool {
             matches!(
                 self,
@@ -10598,14 +10599,9 @@ pub mod vision {
         /// (a finished craft, a finished upgrade) bob up and down and come and go as they do:
         /// they don't count (measured live: one bobbing held every click back until the
         /// longest wait for a still screen ran out). Nor does the bottom bar sliding in: a
-        /// click on it waits for it on its own (see [`Reading::same_bar`]).
+        /// click on it waits for it on its own (see [`super::BarSlide`]).
         pub fn same_ui(&self, other: &Reading) -> bool {
             self.same_buttons(other, |b| !b.floats() && !b.on_bar())
-        }
-
-        /// The shop's bottom bar where it was in `other` (see [`Button::on_bar`]).
-        pub fn same_bar(&self, other: &Reading) -> bool {
-            self.same_buttons(other, Button::on_bar)
         }
 
         /// The same as in `other`, as [`Reading::same_ui`] has it, but for Surcharge and Discount
