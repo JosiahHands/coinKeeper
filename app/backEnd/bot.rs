@@ -1674,7 +1674,8 @@ fn press<W: GameWindow>(
     live: &mut Live,
 ) -> Result<(), Press> {
     let mode = screen.mode();
-    let cancel = || ctl.stopped() || ctl.mode_changed(mode);
+    // (The settings too: the game can take a while to answer between the last look and the press.)
+    let cancel = || ctl.stopped() || ctl.mode_changed(mode) || still_wanted().is_err();
     let mut held = None;
     // (The live view is shown the frame checked, and pictures while the click runs.)
     let mut check = |fresh: &Frame, meanwhile: &mut dyn FnMut()| match still_wanted()
@@ -1702,7 +1703,10 @@ fn press<W: GameWindow>(
         // (Stopped with the press perhaps sent, e.g. as the game stalled: failed, so that what it
         // may have paid is still charged.)
         Err(e) if ctl.stopped() && screen::never_sent(&e) => Err(Press::Stopped),
-        Err(e) if e == screen::CLICK_CANCELLED_ERR => Err(Press::ModeChanged),
+        Err(e) if e == screen::CLICK_CANCELLED_ERR => Err(match still_wanted() {
+            Err(why) if !ctl.mode_changed(mode) => Press::Held(why),
+            _ => Press::ModeChanged,
+        }),
         Err(e) if e == screen::CLICK_STALE_ERR => Err(Press::Held(held.unwrap_or(e))),
         Err(e) => Err(Press::Failed(e)),
     }
@@ -5181,6 +5185,10 @@ impl Brain {
         // paid for. The look for one starts over.)
         self.build = None;
         self.slot_trip = None;
+        // (Nor is an item, a buyer's request or an offer on the market bought, filled or put up.)
+        self.trade_look = None;
+        self.requests = None;
+        self.listing = None;
     }
 
     /// The game was restarted: forget screen-specific memory.
@@ -6577,6 +6585,10 @@ impl Brain {
         }
         if !screen {
             return None;
+        }
+        // (Turned off since: the rest of the offer isn't walked through, nor confirmed.)
+        if !self.settings.use_market {
+            return self.stop_listing(now, "the market is turned off");
         }
         let keep = self.settings.market_keep as u64;
         // What a sale at `price` brings after tax; an offer of `q` that brings too little in

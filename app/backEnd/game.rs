@@ -1429,7 +1429,8 @@ pub mod screen {
                     Err(e) => {
                         drop(veil);
                         deactivate();
-                        return Err(e);
+                        // (Called off as the game stalled: nothing was sent, so it says so.)
+                        return Err(guard.cancelled().err().unwrap_or(e));
                     }
                 };
                 let _veil = veil.and_then(PendingVeil::finish);
@@ -1438,7 +1439,7 @@ pub mod screen {
                 if pumped.elapsed() >= wait {
                     if let Err(e) = game.next_frame(SLOW_FRAME) {
                         deactivate();
-                        return Err(e);
+                        return Err(guard.cancelled().err().unwrap_or(e));
                     }
                     pumped = Instant::now();
                 }
