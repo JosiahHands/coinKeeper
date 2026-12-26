@@ -9866,6 +9866,23 @@ missing_requirements_960x540 1.6 |
         // Its X closes it whatever it reads.
         let close = Recheck::new(&frame(&img), &r, hud, r.button(Button::Close).unwrap());
         assert_eq!(close.check(&frame(&later)), Ok(()));
+        // Only filling it is held back when the settings (how many to keep) change meanwhile.
+        assert!(fill.gives_away() && !close.gives_away());
+    }
+
+    #[test]
+    fn a_click_that_may_have_been_sent_isnt_taken_for_one_called_off() {
+        // (Stop pressed while the game stalls on a market buy: its price is still charged.)
+        use coinkeeper::game::screen;
+        for e in [
+            screen::CLICK_CANCELLED_ERR,
+            screen::CLICK_STALE_ERR,
+            screen::USER_BUSY_ERR,
+            screen::USER_ACTIVE_ERR,
+        ] {
+            assert!(screen::never_sent(e), "{e}");
+        }
+        assert!(!screen::never_sent("The game isn't answering."));
     }
 
     #[test]
@@ -10555,6 +10572,15 @@ missing_requirements_960x540 1.6 |
             assert_eq!(at_dialog(&mut b, t), (pay, intent));
             b.click_failed();
             let a = b.decide(before, t + ms(500));
+            assert!(begins(&a), "{intent:?}: {a:?}");
+            // Never sent, for the user took the PC: a dialog open once they're done may be one
+            // they opened. Closed, not paid for; then looked for again.
+            let mut b = start();
+            assert_eq!(at_dialog(&mut b, t), (pay, intent));
+            b.click_failed();
+            b.paused();
+            assert_eq!(at_dialog(&mut b, t + ms(13_000)), (close, Intent::Close));
+            let a = b.decide(before, t + ms(20_000));
             assert!(begins(&a), "{intent:?}: {a:?}");
         }
         // Held back (the price or gold no longer read the same): closed, and looked at again

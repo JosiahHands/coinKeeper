@@ -1493,6 +1493,10 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
                             Err("the building settings changed".to_string())
                         }
                         (_, Some(_)) => brain.still_buys(&now),
+                        // (How many to keep, what to sell for: decided on by the old ones.)
+                        _ if recheck.gives_away() && ctl.settings_rev() != rev => {
+                            Err("the settings changed".to_string())
+                        }
                         _ => Ok(()),
                     }
                 };
@@ -1694,7 +1698,9 @@ fn press<W: GameWindow>(
     let res = screen.click_checked(xy.0, xy.1, &cancel, &mut check, &mut view);
     match res {
         Ok(()) => Ok(()),
-        Err(_) if ctl.stopped() => Err(Press::Stopped),
+        // (Stopped with the press perhaps sent, e.g. as the game stalled: failed, so that what it
+        // may have paid is still charged.)
+        Err(e) if ctl.stopped() && screen::never_sent(&e) => Err(Press::Stopped),
         Err(e) if e == screen::CLICK_CANCELLED_ERR => Err(Press::ModeChanged),
         Err(e) if e == screen::CLICK_STALE_ERR => Err(Press::Held(held.unwrap_or(e))),
         Err(e) => Err(Press::Failed(e)),
@@ -2344,6 +2350,11 @@ impl Recheck {
     /// something priced in gems at its spot, and only with all of that holding.
     pub fn buying(self, buy: Option<MarketPay>) -> Self {
         Self { buy, ..self }
+    }
+
+    /// The click is a step of a market offer, or fills a buyer's request.
+    pub fn gives_away(&self) -> bool {
+        self.offer.is_some() || self.request.is_some()
     }
 
     /// `at` in the work space of `frame`, the frame the click was decided on, as `reading`
@@ -4286,7 +4297,9 @@ impl Brain {
     pub fn pay_maybe_sent(&mut self, now: Instant) {
         self.unpaid = None;
         if let (Some(pay), Some(b)) = (self.trade_pay, self.trade_buy) {
-            self.trader.ledger.charge(pay.price, pay.gems, b.at, b.gold);
+            self.trader
+                .ledger
+                .charge(pay.price, pay.gems, unix_secs(), b.gold);
             self.trader_changed = true;
             self.trade_paused = Some(now + TRADE_PAUSE);
         }
@@ -4644,7 +4657,9 @@ impl Brain {
             && b.sent.is_none()
         {
             b.sent = Some(now);
-            self.trader.ledger.charge(pay.price, pay.gems, b.at, b.gold);
+            self.trader
+                .ledger
+                .charge(pay.price, pay.gems, unix_secs(), b.gold);
             self.trader_changed = true;
         }
         // A buyer's request card: opened (only now; one held back is tried again).
@@ -5127,6 +5142,10 @@ impl Brain {
         self.slots_last = None;
         self.slots_agreed = None;
         self.slots_waited = false;
+        // (An upgrade, expansion or trade slot dialog open now may be one they opened: closed, not
+        // paid for. The look for one starts over.)
+        self.build = None;
+        self.slot_trip = None;
     }
 
     /// The game was restarted: forget screen-specific memory.

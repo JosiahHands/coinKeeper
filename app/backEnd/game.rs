@@ -797,6 +797,17 @@ pub mod screen {
     /// taken right before the press (the game changed while the click waited).
     pub const CLICK_STALE_ERR: &str = "Click skipped: the game changed before it was pressed.";
 
+    /// Did a click that failed with `err` end before anything was sent to the game?
+    pub fn never_sent(err: &str) -> bool {
+        [
+            CLICK_CANCELLED_ERR,
+            CLICK_STALE_ERR,
+            USER_BUSY_ERR,
+            USER_ACTIVE_ERR,
+        ]
+        .contains(&err)
+    }
+
     /// The live view, kept moving while a click runs (see [`Screen::click_viewed`]): a click
     /// takes several of the game's frames (in Background mode: lining up with its frames,
     /// lending the cursor, press, release), too long for the picture to stand still (live,
@@ -977,9 +988,8 @@ pub mod screen {
             guard.cancelled()?;
             let (w, h) = self.win.client_size()?;
             if x >= w || y >= h {
-                return Err(format!(
-                    "click ({x}, {y}) is outside the {w}x{h} game window"
-                ));
+                // (The window got smaller since the click was decided on: nothing was sent.)
+                return Err(CLICK_STALE_ERR.into());
             }
             match self.mode {
                 PlayMode::Background => self.win.background_click(x, y, &mut guard),
@@ -1355,6 +1365,8 @@ pub mod screen {
                     // SAFETY: valid window handle.
                     if unsafe { IsIconic(hwnd) }.as_bool() {
                         restore_quietly(hwnd);
+                        // (The game went on meanwhile: what was looked at may be gone.)
+                        looked = None;
                     }
                     let target = match guard.cancelled().and_then(|()| aim(hwnd, x, y)) {
                         Ok(target) => target,
