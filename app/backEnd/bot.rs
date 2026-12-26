@@ -4473,6 +4473,11 @@ impl Brain {
                 self.build = None;
             }
         }
+        // (Nor the "+" in the market, so a trade slot dialog open next isn't the bot's.)
+        if let Some((_, before)) = self.armed.take_if(|(t, _)| matches!(t, Timer::Slot)) {
+            self.slot_next = before;
+            self.slot_trip = None;
+        }
     }
 
     /// The click decided on for `at` was held back (the spot changed, or something costly is
@@ -4513,6 +4518,9 @@ impl Brain {
         }
         self.untap();
         if let Some((t, before)) = self.armed.take() {
+            if matches!(t, Timer::Slot) {
+                self.slot_trip = None;
+            }
             // Not done after all: try again soon (once the spot cooled), not in minutes.
             *self.timer(t) = match t {
                 Timer::Market => before,
@@ -5167,7 +5175,8 @@ impl Brain {
     pub fn paused(&mut self) {
         self.unknown_since = None;
         self.text_since = None;
-        self.no_sell_since = None;
+        // (Whoever is at the counter now may be someone else.)
+        self.next_customer();
         self.customer_seen = None;
         self.last_customer = None;
         self.steady_since = None;
@@ -12599,6 +12608,7 @@ pub mod vision {
                         .iter()
                         .min_by(|a, b| (a.0 - s).abs().total_cmp(&(b.0 - s).abs()));
                     let kind = match talk {
+                        _ if medal(img, center, s) => BubbleKind::Medal,
                         Some((_, _, _, _, top)) => {
                             let (tw, th) = top.size();
                             let area = Rect::new(l, y, len + tw, (seen + th).min(h - y));

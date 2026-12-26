@@ -1933,6 +1933,28 @@ mod bot {
     }
 
     #[test]
+    fn the_shopkeepers_medal_reads_as_one_with_its_tail_under_the_bar() {
+        // The camera low: the medal that much further down, its tail behind the bottom bar.
+        // (Further still, the bar hides its ribbons too, and nothing tells it from an item.)
+        let img = fixture("crafts_ready_960x540");
+        for down in [298, 306, 314] {
+            let mut low = img.clone();
+            for y in (down..480).rev() {
+                for x in 386..486 {
+                    let at = |y: u32| (y * img.w + x) as usize;
+                    low.px[at(y)] = img.px[at(y - down)];
+                }
+            }
+            let r = Library::get().read(&Canvas::new(low));
+            let b = (r.bubbles.iter())
+                .find(|b| b.center.0.abs_diff(436) < 6 && b.center.1 > 440)
+                .unwrap_or_else(|| panic!("{down}: {:?}", r.bubbles));
+            // (No score: found by its paper, not its tail.)
+            assert_eq!((b.score, b.kind), (0.0, BubbleKind::Medal), "{down}: {b:?}");
+        }
+    }
+
+    #[test]
     fn the_shopkeepers_medal_is_never_tapped_and_customers_are() {
         // Live, runs 22 to 26: it was tapped three times in a row, again and again, and each
         // time did nothing.
@@ -3353,6 +3375,41 @@ mod bot {
             // The next customer afresh; the two kinds of miss count together.
             assert_eq!(presses(20_000, &[0]), want);
             assert_eq!(presses(40_000, &[1]), want);
+        }
+        // The user takes the PC with Sell next: another customer may be there once they're done.
+        for paused in [false, true] {
+            let mut b = real_brain(Settings {
+                surcharge_at_energy_pct: 10,
+                ..Settings::default()
+            });
+            let next = |b: &mut Brain, from: u64| {
+                (from..from + 10_000)
+                    .step_by(50)
+                    .find_map(|t| match b.decide(&lit, ms(t)) {
+                        Action::Click { at, intent, .. } => Some((at, intent, t)),
+                        Action::Wait(_) => None,
+                    })
+                    .expect("a click")
+            };
+            let mut from = 0;
+            for _ in 0..2 {
+                let (at, intent, t) = next(&mut b, from);
+                assert_eq!(intent, Intent::Surcharge);
+                b.clicked(at, ms(t));
+                b.no_reaction(at, ms(t + 40));
+                from = t + 50;
+            }
+            assert_eq!(next(&mut b, from).1, Intent::Sell);
+            b.click_failed();
+            if paused {
+                b.paused();
+            }
+            let want = if paused {
+                Intent::Surcharge
+            } else {
+                Intent::Sell
+            };
+            assert_eq!(next(&mut b, 60_000).1, want);
         }
     }
 
@@ -8072,6 +8129,21 @@ mod bot {
         }
         let (at, _) = clicked(real_brain(Settings::default()).decide(&dialog, s(0)));
         assert_eq!(Some(at), dialog.button(Button::Close));
+        // Nor one open after the "+" wasn't pressed (the user busy with the mouse, or the click
+        // held back): it's one they opened. Not pressed, the "+" is as due as it was before.
+        for held in [false, true] {
+            let (mut b, a) = buy(Settings::default());
+            let (at, _) = clicked(a);
+            if held {
+                b.held_briefly(at, s(1_000));
+            } else {
+                b.click_failed();
+                assert_eq!(clicked(b.decide(&full, s(1_500))).0, at);
+                b.click_failed();
+            }
+            let (at, why) = clicked(b.decide(&dialog, s(2_000)));
+            assert_eq!(Some(at), dialog.button(Button::Close), "held {held}: {why}");
+        }
         // Never even looked at with building off, or no slot buying.
         for settings in [
             Settings {
