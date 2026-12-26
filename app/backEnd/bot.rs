@@ -4778,8 +4778,14 @@ impl Brain {
                 if !trip.seen.contains(&(tab, kind)) {
                     trip.seen.push((tab, kind));
                 }
+                // (At most one look a trip: on the way to a recipe a kind is tapped up to
+                // `CRAFT_NAV_TRIES` times, and the third miss counted as a second look.)
                 let i = self.craft_locked.iter().position(|l| l.0 == (tab, kind));
-                let looks = i.map_or(0, |i| self.craft_locked.swap_remove(i).1) + 1;
+                let (looks, counted) = i.map_or((0, false), |i| {
+                    let (_, looks, at) = self.craft_locked.swap_remove(i);
+                    (looks, at >= trip.since)
+                });
+                let looks = looks + u32::from(!counted);
                 self.craft_locked.push(((tab, kind), looks, now));
                 // (Not locked: one the trip couldn't get to.)
                 trip.skipped |= looks < CRAFT_LOCKED_LOOKS;
@@ -4798,6 +4804,16 @@ impl Brain {
                 .is_some_and(|d| d.at == at && d.intent == Intent::StartCraft)
         {
             self.recent.retain(|&(q, _)| q != at);
+        }
+        // A Surcharge or Discount that did nothing at all is a price that didn't change, as much
+        // as one that passed for a reaction (see `judge`). (Uncounted, it would be pressed over
+        // and over, the customer never sold to. Not seen live yet: none of 1,781 presses without a
+        // reaction was one of these.)
+        if self
+            .decided
+            .is_some_and(|d| d.at == at && matches!(d.intent, Intent::Surcharge | Intent::Discount))
+        {
+            self.price_unchanged();
         }
         // A Refuse that did nothing at all is pressed once more at once (live: 5.3 s waiting for
         // its spot to cool; the other 157 presses were answered within 237 ms). Only where the
@@ -4831,6 +4847,12 @@ impl Brain {
         }
         self.bubble_missed = true;
         self.missed_bubble(at, now);
+    }
+
+    /// Surcharge or Discount didn't change the price: once more, then sell at the asking price.
+    fn price_unchanged(&mut self) {
+        self.plain_price = self.price_missed;
+        self.price_missed = true;
     }
 
     /// A tap on the bubble at `at` served no one: after [`DEAD_BUBBLE_AFTER`] such taps in a
@@ -5543,9 +5565,7 @@ impl Brain {
             if !late && !missed {
                 self.attempt = Some(a);
             } else if price {
-                // The price didn't change: once more, then sell at the asking price.
-                self.plain_price = self.price_missed;
-                self.price_missed = true;
+                self.price_unchanged();
             }
             return;
         }

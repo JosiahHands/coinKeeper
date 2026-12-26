@@ -3315,6 +3315,48 @@ mod bot {
     }
 
     #[test]
+    fn a_price_press_with_no_reaction_is_made_once_more_then_sold_at_the_asking_price() {
+        let lit = read("sell_1280x673.png");
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        for (surcharge, price) in [(10, Intent::Surcharge), (0, Intent::Discount)] {
+            let mut b = real_brain(Settings {
+                surcharge_at_energy_pct: surcharge,
+                discount_below_energy_pct: 50,
+                ..Settings::default()
+            });
+            // Presses on the dialog, which never changes, until Sell. `seen`: which of them
+            // passed for a reaction all the same.
+            let mut presses = |from: u64, seen: &[usize]| {
+                let mut got = Vec::new();
+                for t in (from..from + 10_000).step_by(50) {
+                    if let Action::Click { at, intent, .. } = b.decide(&lit, ms(t)) {
+                        b.clicked(at, ms(t));
+                        if intent == Intent::Sell {
+                            b.reacted(at);
+                            b.decide(&read("craft_running_1280x673.png"), ms(t + 1_000));
+                            got.push(intent);
+                            break;
+                        }
+                        if seen.contains(&got.len()) {
+                            b.reacted(at);
+                        } else {
+                            b.no_reaction(at, ms(t + 40));
+                        }
+                        got.push(intent);
+                    }
+                }
+                got
+            };
+            let want = [price, price, Intent::Sell];
+            assert_eq!(presses(0, &[]), want);
+            // The next customer afresh; the two kinds of miss count together.
+            assert_eq!(presses(20_000, &[0]), want);
+            assert_eq!(presses(40_000, &[1]), want);
+        }
+    }
+
+    #[test]
     fn a_refusal_the_game_dropped_is_pressed_again_at_once() {
         // Live: Refuse did nothing (1 of 158), and the customer sat there 5.3 s more.
         let oos = read("sell_out_of_stock_1280x673.png");
@@ -5934,6 +5976,60 @@ mod bot {
     }
 
     #[test]
+    fn a_kind_ignored_three_times_in_one_trip_counts_as_one_look() {
+        // On the way to a recipe a kind is tapped three times. All three ignored, that kind was
+        // locked for an hour in a single trip: two trips are meant to find it so.
+        let mut shop = big("craft_slots_free_big_hud_960x540");
+        shop.craft_slots = Some(1);
+        // A trip that opens on another kind of weapon, the only recipe being in the swords: how
+        // many taps on the swords (`ignored`, or not), and how many crafts.
+        let trip = |b: &mut Brain, t0: Instant, read: bool, ignored: bool| {
+            open_craft_menu(b, &shop, t0);
+            let mut menu = CraftMenu::on(1);
+            menu.kind[1] = 3;
+            let mut taps = 0;
+            for n in 1..200 {
+                menu.bare = menu.tab != 1;
+                let mut r = menu.screen();
+                if menu.tab == 1 && !read {
+                    r.craft_kind = None;
+                }
+                let now = t0 + Duration::from_secs(n);
+                let (at, _) = clicked(b.decide(&r, now));
+                b.clicked(at, now);
+                if menu.tab == 1 && r.craft_kinds.first() == Some(&at) {
+                    taps += 1;
+                    if ignored {
+                        b.no_reaction(at, now + Duration::from_millis(700));
+                        continue;
+                    }
+                }
+                b.reacted(at);
+                menu.press(&r, at);
+                if menu.closed {
+                    return (taps, menu.taps.len());
+                }
+            }
+            panic!("never closed the menu");
+        };
+        let t0 = Instant::now();
+        let at = |n: u64| t0 + Duration::from_secs(n * 300);
+        for works in [true, false] {
+            let mut b = real_brain(no_market());
+            // Found while no kind read as selected: the swords aren't known to work.
+            assert_eq!(trip(&mut b, at(0), false, false).1, 1);
+            assert_eq!(trip(&mut b, at(1), true, true), (3, 0));
+            if works {
+                assert_eq!(trip(&mut b, at(2), true, false).1, 1, "locked by one trip");
+            } else {
+                assert_eq!(trip(&mut b, at(2), true, true), (2, 0));
+                // (Nothing to craft: the next look is ten minutes later.)
+                assert_eq!(trip(&mut b, at(5), true, true), (0, 0), "found so twice");
+            }
+        }
+    }
+
+    #[test]
     fn a_locked_first_kind_does_not_hide_the_others() {
         // The first enchantment is locked, and which one shows doesn't read: the others are
         // looked at all the same (the whole category used to be passed over).
@@ -7315,6 +7411,88 @@ mod bot {
                 .unwrap_err()
                 .contains("numbers")
         );
+    }
+
+    #[test]
+    fn confirm_is_held_back_once_any_row_of_the_offer_changed() {
+        use coinkeeper::bot::Recheck;
+        let frame = |img: &Image| Frame {
+            width: img.w,
+            height: img.h,
+            rgba: img
+                .px
+                .iter()
+                .flat_map(|p| [p[0], p[1], p[2], 255])
+                .collect(),
+        };
+        let hud = vision::HUD_SIZES[1];
+        let offer = |f: &Frame| {
+            let r = Library::get().read(&Canvas::from_frame_hud(f, hud));
+            r.offer.expect("the summary")
+        };
+        // 6 at 3,780 gold each after tax, for 12 hours.
+        let img = fixture("offer_summary_big_hud_960x540");
+        let shown = frame(&img);
+        let r = big("offer_summary_big_hud_960x540");
+        let confirm = r.button(Button::Confirm).expect("Confirm");
+        let recheck = Recheck::new(&shown, &r, hud, confirm);
+        assert_eq!(recheck.check(&shown), Ok(()));
+        let was = offer(&shown);
+        // One row at a time, by its own digits: the price's 3 as the quantity, its 7 over the 8
+        // (all the summary shows of the price is what each brings after tax), the 1 of 12 hours
+        // gone; and the gold coin turned into a gem's blue.
+        let copied = |(x, y): (u32, u32), (to_x, to_y): (u32, u32), w: u32, h: u32| {
+            let mut other = img.clone();
+            for (dx, dy) in (0..h).flat_map(|dy| (0..w).map(move |dx| (dx, dy))) {
+                let to = (to_y + dy) * img.w + to_x + dx;
+                other.px[to as usize] = img.get(x + dx, y + dy);
+            }
+            other
+        };
+        let mut hours = img.clone();
+        wipe(&mut hours, Rect::new(549, 325, 8, 14));
+        let mut coin = img.clone();
+        for y in 295..314 {
+            for x in 546..562 {
+                let p = &mut coin.px[y * 960 + x];
+                let [r, g, b] = p.map(i32::from);
+                if r > 190 && g > 80 && r - b > 120 {
+                    *p = [60, 160, 230];
+                }
+            }
+        }
+        for (what, other, want) in [
+            (
+                "quantity",
+                copied((567, 297), (593, 268), 9, 14),
+                OfferForm {
+                    value: Some(3),
+                    ..was
+                },
+            ),
+            (
+                "proceeds",
+                copied((579, 297), (585, 297), 6, 14),
+                OfferForm {
+                    info: [Some(3_770), None],
+                    ..was
+                },
+            ),
+            (
+                "duration",
+                hours,
+                OfferForm {
+                    hours: Some(2),
+                    ..was
+                },
+            ),
+            ("price in gold", coin, OfferForm { gold: false, ..was }),
+        ] {
+            let other = frame(&other);
+            assert_eq!(offer(&other), want, "{what}");
+            let held = recheck.check(&other).expect_err(what);
+            assert!(held.contains("numbers"), "{what}: {held}");
+        }
     }
 
     #[test]
@@ -12783,6 +12961,8 @@ mod live_settings {
         since_press: Vec<(Duration, Duration)>,
         /// Where each press landed (window pixels), and when.
         at: Vec<((u32, u32), Instant)>,
+        /// ...and on which of [`Fake::screens`].
+        on: Vec<usize>,
         /// Where the press [`Fake::moves_on`] waited for was to go.
         moved_on_at: Option<(u32, u32)>,
         closes: u32,
@@ -12849,6 +13029,52 @@ mod live_settings {
         record: Mutex<Option<PathBuf>>,
     }
 
+    /// What a press landed on.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum On {
+        Button(Button),
+        /// A craftable card of the crafting menu, or one of its tabs.
+        Card,
+        CraftTab(usize),
+        Bubble,
+        /// The "more" marker of a dialog.
+        More,
+        Nothing,
+    }
+
+    impl On {
+        /// What `r` shows at `at`.
+        fn of(r: &Reading, at: (u32, u32)) -> Self {
+            let near = |p: (u32, u32)| p.0.abs_diff(at.0) <= 3 && p.1.abs_diff(at.1) <= 3;
+            if r.craft_cards.iter().any(|c| c.craftable && near(c.at)) {
+                Self::Card
+            } else if let Some(&(b, _)) = r.buttons.iter().find(|b| near(b.1)) {
+                Self::Button(b)
+            } else if r.offer_cards.iter().any(|c| near(c.at)) {
+                Self::Button(Button::OfferItem)
+            } else if let Some(t) = (0..5)
+                .filter(|_| r.craft_menu)
+                .find(|&t| near(vision::craft_tab_at(r.size, t)))
+            {
+                Self::CraftTab(t)
+            } else if r.bubbles.iter().any(|b| near(b.center)) {
+                Self::Bubble
+            } else if r.more.is_some_and(near) {
+                Self::More
+            } else {
+                Self::Nothing
+            }
+        }
+    }
+
+    /// The customer the game won't sell to, turned away: Sell, the popup's X, Refuse, Yes.
+    const REFUSED_SALE: [On; 4] = [
+        On::Button(Button::Sell),
+        On::Button(Button::Close),
+        On::Button(Button::Refuse),
+        On::Button(Button::ConfirmRefuse),
+    ];
+
     fn frame_of(img: &Image) -> Frame {
         Frame {
             width: img.w,
@@ -12908,6 +13134,25 @@ mod live_settings {
 
         fn seen(&self) -> Seen {
             self.0.seen.lock().unwrap().clone()
+        }
+
+        /// What each press so far landed on. This game moves on whatever is pressed: a test
+        /// that means a particular button has to look here.
+        fn pressed(&self) -> Vec<On> {
+            let seen = self.seen();
+            let mut read = HashMap::new();
+            let on = seen.at.iter().zip(&seen.on);
+            on.map(|(&(at, _), &screen)| {
+                let f = &self.0.screens[screen];
+                let r = read.entry(screen).or_insert_with(|| {
+                    let read = |hud| Library::get().read(&Canvas::from_frame_hud(f, hud));
+                    // (The usual size, unless the bigger one shows more.)
+                    let read = vision::HUD_SIZES.map(read).into_iter().rev();
+                    read.max_by_key(|r| (r.recognized(), r.seen.len())).unwrap()
+                });
+                On::of(r, (at.0 * r.size.0 / f.width, at.1 * r.size.1 / f.height))
+            })
+            .collect()
         }
     }
 
@@ -13108,6 +13353,8 @@ mod live_settings {
                 seen.since_press.push((looked - last, now - last));
             }
             seen.at.push(((x, y), now));
+            seen.on
+                .push(fake.shown.load(Ordering::SeqCst) % fake.screens.len());
             drop(seen);
             let to = (fake.shown.fetch_add(1, Ordering::SeqCst) + 1) % fake.screens.len();
             let mut until = Instant::now();
@@ -13293,6 +13540,11 @@ mod live_settings {
         assert_eq!(seen.attached, [PlayMode::Background], "re-attached");
         assert_eq!((seen.found.len(), seen.launches, seen.closes), (1, 0, 0));
         bot.stop();
+        let mut prices = fake.pressed();
+        let dialog = [Button::Sell, Button::Surcharge, Button::Discount].map(On::Button);
+        prices.retain(|p| dialog.contains(p));
+        prices.dedup();
+        assert_eq!(prices, dialog);
     }
 
     #[test]
@@ -13396,6 +13648,10 @@ mod live_settings {
             "{log:?}"
         );
         bot.stop();
+        assert_eq!(
+            fake.pressed()[1..4],
+            [Button::MarketSlot, Button::CreateOffer, Button::OfferItem].map(On::Button)
+        );
         let looks = fake.seen().looks;
         [4, 6, 7].map(|i| looks[i + 1])
     }
@@ -13429,6 +13685,10 @@ mod live_settings {
             "{log:?}"
         );
         bot.stop();
+        let pressed = fake.pressed();
+        for customer in [&pressed[..4], &pressed[5..9]] {
+            assert_eq!(customer, REFUSED_SALE, "{pressed:?}");
+        }
     }
 
     #[test]
@@ -13476,6 +13736,9 @@ mod live_settings {
             bot.log()
         );
         bot.stop();
+        let pressed = fake.pressed();
+        let sell = |p: &On| *p == On::Button(Button::Sell);
+        assert!(pressed.iter().all(sell), "{pressed:?}");
     }
 
     #[test]
@@ -13490,6 +13753,7 @@ mod live_settings {
         });
         bot.stop();
         assert!(fake.seen().clicks.len() >= 2);
+        assert_eq!(fake.pressed()[0], On::More);
     }
 
     #[test]
@@ -13500,6 +13764,7 @@ mod live_settings {
         let bot = Bot::start_with(quick(), fake.clone());
         wait_for("a bar press", || !fake.seen().clicks.is_empty());
         bot.stop();
+        assert_eq!(fake.pressed()[0], On::Button(Button::Craft));
         let shown = fake.seen().requested[0];
         assert!(
             shown >= Duration::from_millis(400),
@@ -13514,6 +13779,7 @@ mod live_settings {
         let bot = Bot::start_with(quick(), fake.clone());
         wait_for("the second Sell", || fake.seen().clicks.len() >= 2);
         bot.stop();
+        assert_eq!(fake.pressed()[..2], [On::Button(Button::Sell); 2]);
         let shown = fake.seen().requested[1];
         assert!(
             shown >= Duration::from_millis(380),
@@ -13594,7 +13860,13 @@ mod live_settings {
             let bot = Bot::start_recording(s, fake.clone(), Some(dir));
             wait_for("the unanswered tap", || patience(&fake.seen(), i).is_some());
             bot.stop();
-            fake.seen()
+            let (seen, pressed) = (fake.seen(), fake.pressed());
+            // (Not where it gave up on Close itself, see below: it may have pressed that again.)
+            if i == 0 || patience(&seen, 0).is_none() {
+                assert_eq!(pressed[i], On::Bubble);
+                assert!(i == 0 || pressed[0] == On::Button(Button::Close));
+            }
+            seen
         };
         let seen = until_missed(&FakeGame::direct(&["shop_958x1000"]), 0);
         let (more_than, at_most) = patience(&seen, 0).unwrap();
@@ -13641,6 +13913,7 @@ mod live_settings {
         // (No upper limit: a busy machine only adds time.)
         let waited = fake.seen().landed[0].elapsed();
         bot.stop();
+        assert_eq!(fake.pressed()[0], On::More);
         assert!(waited >= Duration::from_millis(700), "{waited:?}");
     }
 
@@ -13656,6 +13929,7 @@ mod live_settings {
         );
         wait_for("Close", || !fake.seen().clicks.is_empty());
         bot.stop();
+        assert_eq!(fake.pressed()[0], On::Button(Button::Close));
         // The bot counts from its first look's picture, some time before its second look, to the
         // picture of the look that sent the press. No look after 80 ms should still wait.
         let seen = fake.seen();
@@ -13680,34 +13954,61 @@ mod live_settings {
     fn a_customer_whose_sell_shows_while_the_press_waits_is_not_refused() {
         // Out of stock, so Refuse; while that press waits for the user's mouse, the next
         // customer's dialog takes the place of this one, its Refuse in the same spot and Sell
-        // on it.
-        let screens = [
-            "sell_out_of_stock_1280x673",
-            "sell_1280x673",
-            "craft_running_1280x673",
-        ];
-        let fake = FakeGame::script(&screens);
-        fake.0.moves_on.store(true, Ordering::SeqCst);
+        // on it (or a gift's Accept).
+        let mut no_sell = fixture("sell_hero_960x540");
+        wipe(&mut no_sell, Rect::new(520, 322, 180, 50));
+        for (none, next, want) in [
+            (
+                fixture("sell_out_of_stock_1280x673"),
+                "sell_1280x673",
+                Button::Sell,
+            ),
+            (no_sell, "gift_960x540", Button::Accept),
+        ] {
+            let read = |img: &Image| Library::get().read(&Canvas::new(img.clone()));
+            let (before, after) = (read(&none), read(&fixture(next)));
+            assert!(!before.sellable() && after.button(want).is_some());
+            let screens = [none, fixture(next), fixture("craft_running_1280x673")];
+            let fake = FakeGame::script_of(screens.iter().map(frame_of).collect());
+            fake.0.moves_on.store(true, Ordering::SeqCst);
+            let bot = Bot::start_with(
+                Settings {
+                    surcharge_at_energy_pct: 0,
+                    discount_below_energy_pct: 0,
+                    ..quick()
+                },
+                fake.clone(),
+            );
+            wait_for("a press", || !fake.seen().at.is_empty());
+            bot.stop();
+            // The press that waited was for Refuse, there on both dialogs.
+            let (x, y) = fake.seen().moved_on_at.expect("a press to wait");
+            for (r, img) in [(&before, &screens[0]), (&after, &screens[1])] {
+                let at = (x * r.size.0 / img.w, y * r.size.1 / img.h);
+                assert_eq!(On::of(r, at), On::Button(Button::Refuse), "{at:?}");
+            }
+            assert_eq!(fake.pressed()[0], On::Button(want));
+        }
+    }
+
+    #[test]
+    fn a_price_press_the_game_ignores_twice_ends_in_a_plain_sale() {
+        // The dialog stays just as it was after each press on Surcharge: no reaction, twice.
+        let dialog = "sell_1280x673";
+        let fake = FakeGame::direct(&[dialog, dialog, dialog, "craft_running_1280x673"]);
         let bot = Bot::start_with(
             Settings {
-                surcharge_at_energy_pct: 0,
-                discount_below_energy_pct: 0,
+                surcharge_at_energy_pct: 10,
                 ..quick()
             },
             fake.clone(),
         );
-        wait_for("a press", || !fake.seen().at.is_empty());
+        wait_for("three presses", || fake.seen().at.len() >= 3);
+        let (log, surcharged) = (bot.log(), bot.stats().surcharged);
         bot.stop();
-        let r = Library::get().read(&Canvas::new(fixture("sell_1280x673")));
-        let on = |b: Button, (x, y): (u32, u32)| {
-            let (bx, by) = r.button(b).expect("both on the dialog");
-            let (bx, by) = (bx * 1280 / r.size.0, by * 673 / r.size.1);
-            bx.abs_diff(x) <= 10 && by.abs_diff(y) <= 10
-        };
-        let seen = fake.seen();
-        let refuse = seen.moved_on_at.expect("a press to wait");
-        assert!(on(Button::Refuse, refuse), "{refuse:?}");
-        assert!(on(Button::Sell, seen.at[0].0), "pressed {:?}", seen.at);
+        let want = [Button::Surcharge, Button::Surcharge, Button::Sell];
+        assert_eq!(fake.pressed()[..3], want.map(On::Button), "{log:?}");
+        assert_eq!(surcharged, 0);
     }
 
     #[test]
@@ -13760,6 +14061,10 @@ mod live_settings {
         let count = bot.stats().crafts_started;
         let log = bot.log();
         bot.stop();
+        let pressed = fake.pressed();
+        let tabs = [2, 3, 4].map(On::CraftTab);
+        assert_eq!(pressed[0], On::Button(Button::Craft));
+        assert_eq!((&pressed[1..4], pressed[4]), (&tabs[..], On::Card));
         assert!(count > 0, "{log:?}");
     }
 
@@ -13771,6 +14076,7 @@ mod live_settings {
         let bot = Bot::start_with(quick(), fake.clone());
         wait_for("three presses", || fake.seen().since_shown.len() >= 3);
         bot.stop();
+        assert_eq!(fake.pressed()[..3], [On::Button(Button::Sell); 3]);
         for shown in fake.seen().since_shown {
             // (The settle time, then the stand-in's moment before a press lands.)
             assert!(
@@ -13806,6 +14112,11 @@ mod live_settings {
         assert_eq!((looks[1], looks[4]), (1, 1), "{looks:?}");
         assert!(bot.stats().discounted >= 2, "{:?}", bot.log());
         bot.stop();
+        let pressed = fake.pressed();
+        for customer in [&pressed[..2], &pressed[3..5]] {
+            let want = [Button::Discount, Button::Sell].map(On::Button);
+            assert_eq!(customer, want, "{pressed:?}");
+        }
     }
 
     #[test]
@@ -13861,6 +14172,9 @@ mod live_settings {
         assert!(turned.is_some() && turned < sold, "{log:?}");
         assert_eq!(bot.stats().refused, 1, "{log:?}");
         bot.stop();
+        let pressed = fake.pressed();
+        assert_eq!(pressed[..4], REFUSED_SALE);
+        assert_eq!(pressed[4], On::Button(Button::Sell));
     }
 
     #[test]
@@ -13881,6 +14195,7 @@ mod live_settings {
             bot.status()
         );
         bot.stop();
+        assert_eq!(fake.pressed()[0], On::Bubble);
     }
 
     #[test]
@@ -13904,6 +14219,8 @@ mod live_settings {
         // past an unknown screen, no Buy.
         assert!(fake.seen().clicks.len() <= 3, "{log:?}");
         bot.stop();
+        let want = [Button::Refuse, Button::ConfirmRefuse].map(On::Button);
+        assert_eq!(fake.pressed()[..2], want);
     }
 
     #[test]
