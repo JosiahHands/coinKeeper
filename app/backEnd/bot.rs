@@ -6309,7 +6309,10 @@ impl Brain {
                 .slot_trip
                 .is_some_and(|t| now.duration_since(t) < SLOT_TRIP_MAX);
             self.slot_trip = None;
-            self.slot_next = Some(now + SLOT_EVERY);
+            // (One the user opened, or left open, says nothing about when to look next.)
+            if ours {
+                self.slot_next = Some(now + SLOT_EVERY);
+            }
             let (price, gold) = (r.slot_price, self.gold_on_hand(r));
             if ours
                 && let (Some(price), Some(gold)) = (price, gold)
